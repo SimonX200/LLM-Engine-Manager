@@ -21,8 +21,9 @@ Required outcome:
 11. **Everything extracted from engine logs is configured, not coded** — timestamps, levels, error detection, structured fields, metrics.
 12. The server also speaks **MCP**, so AI agents can read status, configs and logs and **auto-tune configs** — through the same API the GUI uses, never around it.
 13. Auto-tuning is **bounded and auditable**: the agent proposes, the **server** executes the sweep as a job, and every candidate ends up as its own commit, run record and comparable number.
+14. **MCP is optional, discoverability is not.** The same tool surface must also be an ordinary, directly executable command an agent can find at **one place** and self-describe like an MCP manifest — no MCP client required.
 
-Requirements 9–13 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–14 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -59,6 +60,7 @@ Stateful. One per host or one per cluster. Responsibilities:
 - **Run/log store**: append-only artifact store for timestamped JSONL logs, plus the index that makes them searchable.
 - **API + UI**: HTTP JSON API and a static web UI; the API is the only way in, so CLI, UI and MCP stay equivalent.
 - **MCP facade** (§12): the same API exposed as MCP tools, resources and prompts for AI agents — scoped tokens, budgets, named actors. A translation layer, never a second implementation.
+- **Tool registry** (§12.5): the one table of tool records every door renders — CLI, MCP, OpenAPI, `AGENTS.md`.
 - **Tune jobs** (§12.4): server-side sweeps over a declarative search space, producing ordinary revisioned runs.
 - **Scheduler-lite**: decides *which* bridge owns *which* engine; no general container scheduling.
 - **Allocator**: hands out GPUs per engine with policy (`exclusive`, `shared`, `count`, `uuid`, `min_free_mib`).
@@ -169,6 +171,7 @@ bundle = { definition(rev), desired_config(rev), extraction_spec(rev), model ref
 One git repository per **namespace** (default: one per host cluster, `lem/manager`). Layout:
 
 ```
+interface/tools.json                        # tool registry, rendered to CLI/MCP/OpenAPI/docs (§12.5)
 definitions/<name>/definition.toml          # engine-independent-of-instance, revisioned
 engines/<engine-id>/
 ├── desired.toml                            # the ONLY mutable file for this engine instance
@@ -388,7 +391,7 @@ Accepted consequence: an engine that needs bespoke logic is **not supported in v
 decision point is a sandboxed expression language inside the bridge, deliberately scoped — and that becomes a
 plan, not a patch.
 
-## 12. MCP: agents that read, propose and auto-tune (requirements 12 + 13)
+## 12. Agent interface: MCP plus one executable, self-describing tool surface (requirements 12–14)
 
 `lem-mcp` is a thin facade over the HTTP API the GUI and CLI already use. No capability exists only behind MCP,
 and nothing that arrives through MCP skips validation, revision checks, the plan/execute split or the git commit.
@@ -476,6 +479,57 @@ against that schema before it becomes a commit.
 - A report always names the host, GPU set, engine build sha256, `other_engines_running`, and what was not
   measured. A better number on a colder box or an idle machine is not a win, and the report cannot hide that.
 
+### 12.5 One place, MCP optional (requirement 14)
+
+MCP is a *rendering*. The **tool registry** is the truth: one table of tool records — `name`, `description`,
+JSON Schema input, output schema, `mutating`, `cost_class`, `requires_role`, `example` — and every door renders
+that same record: CLI subcommand and help, MCP `tools/list`, `tools.json`, OpenAPI, and `AGENTS.md`.
+
+Canonical location, one folder an agent can be pointed at and nothing else:
+
+```
+<install>/bin/lem                     one static binary, also on PATH
+<install>/share/lem/AGENTS.md         what each tool does, when to use it, what it costs, what it refuses
+<install>/share/lem/tools.json        machine-readable surface — identical payload to MCP tools/list
+<install>/share/lem/TOOLS.md          the same table as prose, for agents that only read files
+<install>/share/lem/tools/<name>      one generated wrapper per tool (parse argv, call the API, print JSON)
+<install>/share/lem/skills/<name>/    optional skill folder: SKILL.md + wrapper, for assistants that load skills
+```
+
+Discovery and invocation, all stable and machine-readable:
+
+| Need | Command |
+| --- | --- |
+| list | `lem tools list --json` |
+| inspect one | `lem tools describe tune.start --json` |
+| call | `lem engine status --engine qwen4 --json` |
+| generic call | `lem tools run engine.status '{"engine":"qwen4"}'` |
+| preview a write | `lem config apply --engine qwen4 --file c.toml --dry-run --json` → diff, cost, rollback |
+| capabilities | `lem info --json` → `schema_version`, `manifest_hash`, role, remaining budget, writes allowed? |
+| shell completion | `lem completions bash` (also zsh, fish) |
+| no binary at all | `GET /.well-known/lem-tools.json`; `lem tools export --format md` |
+| self-bootstrap | `lem agent bootstrap --target agents-md` writes the pointer file into the agent's own project; `--target mcp-config` prints the MCP entry instead |
+
+**The contract that makes a script trustworthy to call blind**, because an agent that has to guess will guess wrong:
+
+- `--json` on every command; NDJSON for streams; no ANSI escapes when stdout is not a TTY.
+- Stable exit codes: `0` ok, `2` usage, `3` precondition failed (e.g. `if_config_rev` mismatch), `4` refused by
+  budget or lease, `5` transport, `6` engine-side failure.
+- Errors are records, not prose: `{"ok":false,"error":{"code":"stale_review","message":"…","hint":"re-run config.plan"}}`
+  — the `hint` is written for the caller that has to recover from it.
+- `--idempotency-key` on mutating calls, so a retried tool call cannot restart an engine twice.
+- `--cursor` pagination, UTC RFC 3339 timestamps, `seq` ordering exactly as §6.
+- Limits are named when they bite: a refusal says which budget, from which policy, and what would satisfy it.
+
+Two properties worth stating on their own:
+
+- **The manifest is versioned in the store.** `interface/tools.json` is committed next to the configs, so "which
+  interface did that agent have on 2026-12-20?" is answerable, and `manifest_hash` in every response turns a
+  client/server mismatch into a loud error instead of a silently missing tool.
+- **Wrappers and docs are generated, never hand-written.** `tools/<name>`, `AGENTS.md`, `TOOLS.md`, the MCP
+  surface and OpenAPI all come out of the registry; CI regenerates them and fails on a diff. Nobody fixes a tool
+  by editing its documentation.
+
 ## 13. Milestones
 
 | # | Deliverable | Acceptance |
@@ -488,7 +542,7 @@ against that schema before it becomes a commit.
 | **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
 | **M7** | GPU allocator + load/unload actions | Two engines share one card under `shared`; a `count = 2` start is refused with the reason when VRAM is short |
-| **M8** | MCP facade (§12): read tools, plan/execute writes, resources, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" and "what changed since the good revision?" using MCP only; every write it made is a commit with its actor id |
+| **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
 | **M10** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
 | **M11** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
@@ -505,6 +559,7 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Secrets stay out of git, out of argv when the definition can use a file instead, and out of log records via `[redact.*]`.
 - Raw log bytes are never lost to a parsing rule.
 - No agent-only capability: every MCP tool is an API route, every agent write is a commit with `Lem-Actor: mcp:<actor>`, and an agent's token can do nothing its role does not already allow a human to allow.
+- The tool registry (§12.5) is the single source. CLI help, MCP `tools/list`, `tools.json`, OpenAPI and `AGENTS.md` are generated from it; CI regenerates and fails on a diff, so nobody fixes a tool by editing its documentation.
 - The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
 - Language/stack fixed at M0 (§15); the bridge must stay one static binary either way.
 
@@ -521,6 +576,7 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 9. **Naming**: `LLM Engine Manager` is a working title; the CLI still needs a short name.
 10. **Tuner reach**: should a tune job be allowed to change `gpus` or the model reference, or only args/env marked `tunable` in v1?
 11. **MCP transport**: streamable HTTP with a scoped token, plus stdio for local one-shot use (the Strata `strata_mcp.py` pattern) — or one of the two?
+12. **Where the tool folder lives**: `$HOME/.local/share/lem`, a versioned `/opt/lem`, or a read-only mount into the agent's sandbox — and do per-tool skill folders earn more than one shared `AGENTS.md`?
 
 ## 16. First concrete step
 
@@ -532,6 +588,6 @@ M0, one afternoon, no scaffolding:
 4. Push the bundle to the bridge, persist it, kill the server, restart the bridge, and confirm the engine returns from the cached copy.
 5. `git init` the store, commit the definition and the config, commit the run record referencing the JSONL by sha256.
 6. Prove the two failure cases: an engine that writes no timestamps at all, and a log that goes silent for 60 s.
-7. Wrap the store in three read-only MCP tools — `engines.list`, `config.get`, `logs.search` — and answer a real question about that run through them, before any write path exists.
+7. Expose the store through a three-tool registry — `engines.list`, `config.get`, `logs.search` — and render it twice: as `lem` subcommands with a `tools.json` beside them, and as MCP `tools/list`. Answer the same real question about that run through both doors, before any write path exists. If the two descriptions ever differ, the registry is wrong.
 
 If step 6's output is pleasant to read afterwards, the rest of the plan is worth building.

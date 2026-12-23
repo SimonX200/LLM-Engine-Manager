@@ -52,7 +52,8 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   engine — as an action with its own entry in history, not a restart by hand.
 - **Agents can drive it, safely.** The server also speaks **MCP**, so a coding agent can read live status,
   search logs and propose config changes — always as a plan carrying a diff, a cost estimate and a rollback,
-  applied only inside a budget, and committed as `agent:<id>` exactly like a human change.
+  applied only inside a budget, and committed as `agent:<id>` exactly like a human change. No MCP client? The
+  same tools sit in one folder as self-describing, directly executable commands.
 - **Auto-tune by agents.** Point an agent at an engine with an objective (tokens/s, load time, p99 first token,
   error rate) and a budget. The **server** runs the sweep as a job — one candidate, one run, one commit, one
   record — so every experiment stays attributable, comparable and revertible, and a tuner can never quietly
@@ -153,6 +154,34 @@ the tools it already has. Three doors, one set of rules:
   config is re-measured at the start and end to establish the noise floor, and a report always names the host,
   the GPU set, the engine build hash and what was *not* measured.
 
+### One place, MCP optional
+
+MCP is one rendering of the tool table, not a requirement. The same tools are ordinary commands an agent can just
+run — one folder to point it at, one binary on `PATH`:
+
+```
+~/.local/share/lem/            (or /opt/lem, mounted read-only into the agent's sandbox)
+├── AGENTS.md                  what each tool does, when to use it, what it costs, what it refuses
+├── tools.json                 the machine-readable surface — the same payload as MCP tools/list
+├── TOOLS.md                   the same table as prose, for agents that only read files
+├── tools/<name>               one generated wrapper per tool
+└── ../../bin/lem              the binary; every tool is also `lem <group> <tool>`
+```
+
+An agent with no MCP support still gets the whole picture:
+
+| It can | How |
+| --- | --- |
+| discover | `lem tools list --json` — name, description, JSON Schema input, `mutating`, cost class |
+| inspect | `lem tools describe tune.start --json`, or just read `AGENTS.md` |
+| call | `lem engine status --engine qwen4 --json` or `lem tools run engine.status '{"engine":"qwen4"}'` |
+| preview a write | `--dry-run` on anything mutating: diff, restart cost, exact rollback |
+| bootstrap itself | `lem agent bootstrap --target agents-md` drops the pointer file into its own project; `--target mcp-config` emits the MCP entry instead |
+| work without the binary | `GET /.well-known/lem-tools.json`, or `lem tools export --format md` |
+
+So the interface an agent sees is **one committed artifact**, rendered as CLI help, MCP tools, OpenAPI and markdown
+from a single registry — there is no second, drift-prone description of "how to talk to the manager" anywhere.
+
 ## Deep links
 
 | URL                                        | Shows                                          |
@@ -182,7 +211,8 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | Engine definitions | design, with Strata + llama.cpp + generic `exec` as the first three |
 | GUI               | design |
 | GPU allocator     | design |
-| MCP + auto-tune   | design |
+| Agent interface (MCP + CLI tools) | design |
+| Auto-tune jobs    | design |
 
 ## Repository layout
 
