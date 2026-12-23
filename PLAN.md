@@ -25,8 +25,10 @@ Required outcome:
 15. Every bridge has a **custom name** chosen by the operator. It is how the bridge is addressed, and it is shown everywhere next to the engine type and the model. Arbitrarily many identical bridges may run at once — including on the same model.
 16. The server **finds free GPU VRAM** across hosts by itself, and several bridges/models may share one GPU — a 3B model is the normal case, not an exception.
 17. **CPU cores are managed too.** The operator configures only a **count** (plus whether hyperthread siblings are permitted); the server finds free cores. The bridge starts the engine under `taskset` when that mode is selected — or applies the same mask itself — and HT cores are used only where the host allows it and the engine declares it SMT-safe.
+18. The **HTTP layer is a module of its own** — a transport crate that only decodes, calls one core entry point and encodes. No domain logic, no allocation arithmetic, no store access inside it, and no other crate may depend on it.
+19. The server works across **several machines (k3s nodes)**. Allocation therefore runs through **one arbiter per host**, which owns the ledger of that host's GPUs, VRAM and CPU cores.
 
-Requirements 9–17 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–19 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -55,22 +57,23 @@ The Strata workspace already contains the primitives this project generalises, s
 
 ### 4.1 Server (`lem-server`)
 
-Stateful. One per host or one per cluster. Responsibilities:
+Stateful control plane. **One per cluster, not one per node** (§4.7). Responsibilities:
 
 - **Definition store**: the engine definitions (§4.3), git-versioned, validated, served to bridges.
 - **Config store**: a **local git repository** is the source of truth for desired state (§5).
 - **Registry**: hosts, engines, models, GPU inventory, allocation table, run records.
 - **Run/log store**: append-only artifact store for timestamped JSONL logs, plus the index that makes them searchable.
-- **API + UI**: HTTP JSON API and a static web UI; the API is the only way in, so CLI, UI and MCP stay equivalent.
+- **API + UI**: HTTP JSON API and a static web UI; the API is the only way in, so CLI, UI and MCP stay equivalent. The HTTP layer itself is a separate crate — transport only (§4.6).
 - **MCP facade** (§12): the same API exposed as MCP tools, resources and prompts for AI agents — scoped tokens, budgets, named actors. A translation layer, never a second implementation.
 - **Tool registry** (§12.5): the one table of tool records every door renders — CLI, MCP, OpenAPI, `AGENTS.md`.
 - **Tune jobs** (§12.4): server-side sweeps over a declarative search space, producing ordinary revisioned runs.
-- **Scheduler-lite**: decides *which* bridge owns *which* engine; no general container scheduling.
-- **Allocator**: hands out GPUs per engine with policy (`exclusive`, `shared`, `count`, `uuid`, `min_free_mib`).
+- **Scheduler-lite**: decides *which* bridge owns *which* engine and **which host** is asked for placement — by labels, model-path visibility and §9 headroom; no general container scheduling.
+- **Allocator client**: the server does not hold a global VRAM/core ledger. It asks the **arbiter of each candidate host** for a grant (§4.7) and commits the result.
 
 Persistence split: git holds **desired state + records**, an embedded pure-Rust store (`redb` first, §15)
 holds **observed state and the index** (live telemetry, last-seen, log offsets, GPU measurements). Observed
-state is rebuildable from bridge reports; desired state never is, which is why it lives in git.
+state is rebuildable from bridge reports; desired state never is, which is why it lives in git. **Only the server
+writes git** — arbiters and bridges never do, so a multi-node fleet still has exactly one writer for history (§4.7).
 
 ### 4.2 Bridge (`lem-bridge`)
 
@@ -79,7 +82,8 @@ hot path, low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts 
 
 **Contains zero engine knowledge.** Its behaviour is fully determined by the bundle it was given (§4.4):
 
-- Connects **outbound only** to the server (WebSocket or gRPC stream; NATS also acceptable) with reconnect + local buffering.
+- Connects **outbound only** to the server (HTTPS + WebSocket, §15) with reconnect + local buffering. It never
+  talks to another node, and it never talks to git.
 - **Receives, validates and persists** that bundle, then stays self-sufficient: it renders argv/env and supervises
   the engine from the on-disk copy even if the server never answers again.
 - **Spawns** the engine: argv array built from the definition's template, env map, cwd, user, ulimits, CPU
@@ -206,6 +210,65 @@ That custom name is the instance's identity and its address — not the definiti
   name.
 - **Contention is not an identity problem**: duplicates collide only at the GPU (§9) and at the tune lease
   (§12.4), and both of those key on the bridge name too.
+
+### 4.6 Crate layering — the HTTP layer is its own module (requirement 18)
+
+Transport is a leaf, not the place where logic accumulates:
+
+```
+lem-http       routing, auth, serialisation, WebSocket framing, static UI  ← the only web-facing crate
+   │ depends on ↓   (nothing depends on lem-http)
+lem-core       engines, bridges, revisions, run records, tune jobs, placement requests
+lem-registry   the tool registry (§12.5): one table, rendered by every door
+lem-store      git + artifact access
+lem-allocator  fit math, ledgers, placement policy — used by the arbiter, testable alone
+lem-arbiter    one per host (§4.7): sole writer of that host's ledger
+lem-bridge     per engine (§4.2): depends on none of the server crates
+lem            CLI + `lem mcp`, reaching lem-core through the same trait the HTTP handlers use
+```
+
+The rules that make the diagram true instead of aspirational:
+
+- **`lem-http` holds no domain logic.** A handler decodes, calls exactly one `lem-core` entry point, encodes. No
+  git access, no fit arithmetic, no store calls in a handler file.
+- **Dependency direction is one-way.** `lem-core` and the crates below it never depend on `lem-http`; the CLI,
+  the MCP shim and the tests reach `lem-core` directly, which makes "works over HTTP, broken from the CLI"
+  unrepresentable instead of unlikely.
+- **Web frameworks are banned outside `lem-http`** — `axum`/`hyper`/`tower` in a scoped `deny.toml`, so a
+  framework cannot creep into a domain crate through a convenient helper. CI fails; nobody has to remember.
+- **The transport is replaceable, the contract is not.** OpenAPI comes from the registry (§12.5), so a second
+  transport is another leaf beside `lem-http`, not a rewrite of the core.
+
+### 4.7 Multi-host operation and the per-host arbiter (requirement 19)
+
+One server for the cluster, **one `lem-arbiter` per host**. VRAM and CPU cores are per-machine facts, and acting
+as if they were globally consistent state is exactly how two engines get booked onto the same memory.
+
+- **Who owns what.** The server owns desired state (git) plus the fleet view; each arbiter owns the **authority**
+  over its own host's ledger. One writer per machine means no distributed lock to lose and no cross-node merge
+  to resolve.
+- **Placement is reserve → commit → release, with a TTL.** The server sends `reserve(bridge, need, policy)`; the
+  arbiter answers a grant (`cards + UUIDs`, `cpulist`, the ledger row it came from, the estimate basis, an
+  **epoch**) or a refusal carrying its numbers. Commit happens when the bridge reports the engine running under
+  that grant; an uncommitted reservation expires and returns its VRAM and cores to the pool.
+- **Epoch fencing.** Every arbiter restart bumps its epoch, and a bridge refuses to start under an older grant.
+  Without this, an arbiter returning from a stale snapshot would re-hand-out cards that are already busy — the
+  precise failure the ledger exists to prevent.
+- **Locality before asking.** A host is only a candidate if it can actually read the model paths and mounts in the
+  bundle, and matches `host = { match = { gpu = "a100", zone = "lab" } }`. "The weights live on the other node's
+  NVMe" becomes a refusal naming the host, not a pod stuck in `ContainerCreating`.
+- **Failure matrix.**
+
+  | Lost | Effect |
+  | --- | --- |
+  | Server unreachable | nothing moves: bridges keep running, arbiters honour leases, **only new placements stop**. The UI is dark, the engines are not |
+  | Arbiter unreachable | its host's ledger freezes; bridges there keep running (they boot from the cached grant, §4.4); new starts on that host are refused with `arbiter_unreachable` |
+  | Host gone | its reservations expire with the TTL, affected runs are marked `host_lost`, the next start re-places elsewhere |
+  | Both return | the arbiter rebuilds its ledger from live processes, the server reconciles, and any grant without a matching bridge is released — the ledger is derived from processes, never the other way round |
+
+- **Artifacts stay local, the index is global.** A run's bytes live on the host that produced them, mirrored to
+  the shared roots of §5.3; the server's index knows both, so opening a log resolves to a fetch from that node —
+  or from the mirror after the node is gone for good.
 
 ## 5. Versioning model (git as the source of truth)
 
@@ -398,7 +461,9 @@ Deep links carry the anchor the user needs to come back to: a line number, a byt
 ## 9. Compute allocation and load/unload: GPU VRAM, CPU cores, SMT
 
 Requirements 6, 16 and 17: the **server**, not the operator, decides where a bridge lands — GPU memory and CPU
-cores alike. Placement is one decision, written as one commit and reported as one plan.
+cores alike. Placement is one decision, written as one commit and reported as one plan. The numbers themselves
+live with the **arbiter of the host** (§4.7): it is the only writer of that machine's ledger, and the server asks
+it and commits the answer.
 
 ### 9.1 GPU placement (requirements 6, 16)
 
@@ -410,10 +475,12 @@ cores alike. Placement is one decision, written as one commit and reported as on
 - **Request** in `desired.toml` asks for memory and a sharing rule, not a card:
   `gpus = { vram_mib = 14000, placement = "any" }`. Alternatives: `placement = "exclusive"`, `"pin"` with uuids,
   `"host"` with a host id, and `count = 2` when a model has to span cards.
-- **Free-VRAM search**: the allocator scans every reachable host, builds a per-card ledger of
-  `measured_used + reserved (placed, not yet loaded) + safety_margin`, and places the bridge where its need fits.
-  Cards are ranked by real headroom, then topology (same socket/NUMA first), then least disturbance to bridges
-  already placed there. No operator picks a GPU unless they asked to pin one.
+- **Free-VRAM search**: the server asks every candidate host, and each **arbiter answers from its own per-card
+  ledger** of `measured_used + reserved (placed, not yet loaded) + safety_margin` — one writer per machine, so two
+  concurrent starts cannot read the same free memory twice. Inside a host, cards are ranked by real headroom, then
+  topology (same socket/NUMA first), then least disturbance to bridges already placed there; across hosts the
+  server ranks by label match, model-path visibility and the answers it received (§4.7). No operator picks a GPU
+  unless they asked to pin one.
 - **Need is measured, not guessed**: weights at their quant + KV cache for the configured context per slot +
   graph/buffer reserve + the observed peak of previous runs of the same model. First run uses the estimate with a
   `first_run_uncertain` margin; a 3B model's number comes out small enough that co-location is the natural
@@ -690,8 +757,9 @@ Two properties worth stating on their own:
 | **M7** | Compute allocator (§9): free-VRAM packing, CPU cores + SMT, load/unload | Three 3B bridges co-locate on one card; two bridges with the same definition and model run under different names; a bridge launched under `taskset -c` reports the exact mask it got; a 16-core request beside a GPU on a socket with 11 free cores is refused with the socket named; a `count = 2` start is refused with the reason when VRAM is short |
 | **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
-| **M10** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
-| **M11** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
+| **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
+| **M11** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, arbiter per node, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed, on a two-node cluster |
+| **M12** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
 
@@ -711,6 +779,8 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
 - Stack and transport are already locked (§15); the bridge stays one static binary either way.
 - No backtracking regex engine anywhere in the dependency tree (`cargo-deny`), and every extraction rule carries a compiled-size limit — a user pattern must never be able to cost more than linear time (§7, §15).
+- `lem-http` is a leaf: framing, auth and serialisation only. A domain crate that imports a web framework, or a handler that touches git or the allocator, fails CI (§4.6).
+- Ledger authority is per host (one arbiter, one writer); git authority is singular (the server). Nodes never write git (§4.7).
 
 ## 15. Locked decisions (v1)
 
@@ -727,6 +797,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | SMT | Two keys required: `threads_on_ht = true` in the definition **and** `allow_ht = true` in host policy | Same rule as every risky capability: nobody gets to be optimistic alone (§9.2) |
 | Interface | One registry, rendered; MCP is a subcommand (`lem mcp`), not a separate deployable | §12.5's whole claim is that exactly one description of the interface exists — a third binary to keep in step would contradict it |
 | Core meaning | `cpu.cores` = logical threads, `ht` decides the physical spread | A count that can mean two things is a bug waiting in every config (§9.2) |
+| Layering | HTTP/transport is its own crate (`lem-http`), a leaf above `lem-core`; nothing depends on it, and web frameworks are banned everywhere else | "Works over HTTP, broken from the CLI" is a bug class that should be unrepresentable, and transport mixed into domain logic is how it becomes normal (§4.6) |
+| Allocation authority | One arbiter per host owns that host's ledger (reserve → commit → release, TTL, epoch fencing); the server owns desired state and is the sole writer of git | VRAM and cores are per-machine facts: one writer per node answers them without distributed consensus, and one writer for history keeps git conflict-free (§4.7) |
 
 ## 16. Open questions
 
@@ -741,6 +813,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 9. **Rename policy**: aliases kept forever, or retired after a grace period?
 10. **CPU oversubscription**: strictly exclusive cores, or an opt-in `sharing = "share"` for busy hosts (two bridges dividing one core set)?
 11. **Artifact durability**: how many mirror roots, on what media, and who is told when a `keep = true` artifact fails its hash check (§5.3)?
+12. **Arbiter packaging**: DaemonSet pod, systemd unit, or both — and does it co-locate with the first bridge pod on a node?
+13. **Model distribution**: does the manager copy weights to a host that lacks them (question 4), or is a host that cannot see the path simply un-placeable in v1?
 
 ## 17. First concrete step
 
@@ -802,7 +876,7 @@ m0-spike/
     └── silent-60s.sh        # a 60 s pause → gap marker
 ```
 
-Three notes the tree itself cannot say:
+Four notes the tree itself cannot say:
 
 - **`store/`, `artifacts/` and `bridge-state/` are git-ignored by the source repo.** A nested git repository
   inside the tree is a trap that springs on the first `git add -A`, and the run history would end up as a
@@ -813,3 +887,6 @@ Three notes the tree itself cannot say:
 - **Two bridge directories, not one.** `qwen4-eval-a` and `qwen4-eval-b` are there because the duplicate-instance
   requirement (15) is the cheapest thing in this plan to break and the most expensive to notice later: same
   definition, same model, and neither the store path, the index, the WAL nor the status may collide.
+- **No `lem-http` and no `lem-arbiter` here yet, and that is the point.** M0 has no transport and one host, so the
+  registry and store must already be reachable without HTTP — requirement 18 verified by the shape of the spike,
+  not by a review comment. Both crates join the workspace at M4 and M10 (§13).

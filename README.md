@@ -48,6 +48,13 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   may be used); the server finds free cores, preferring the socket/NUMA node beside the bridge's GPU. The bridge
   starts the engine under `taskset -c <cores>` when asked — or applies the same mask itself where no `taskset`
   exists in a container — and reports the mask it actually got.
+- **Many machines, one arbiter each.** The server is one control plane for a fleet of k3s nodes or bare boxes,
+  and every host runs an **arbiter** that owns the ledger for its own GPUs and cores. A placement is reserved,
+  committed once the engine really started, and fenced by an epoch — so a restarted arbiter cannot hand out cards
+  that are already busy, and losing the server never stops a running engine.
+- **Transport is a leaf, not a layer cake.** The HTTP/WebSocket/MCP surface is its own Rust crate that decodes,
+  calls one core function and encodes. No domain crate may import a web framework, and CI enforces it, because
+  "works over HTTP, broken from the CLI" is a bug class worth designing out.
 - **GUI-editable configuration, versioned by git.** Parameters and env variables are edited in the web UI,
   validated against the definition's schema, and written as a **commit** in a local git repository. No config
   ever lives only in memory or in a shell history line.
@@ -76,19 +83,22 @@ reconstructing "what was running when this happened" means grepping timestamps, 
 
 ## Architecture
 
-Three parts, and only one of them is per-engine.
+Four parts — control-plane server, one arbiter per host, one bridge per engine, and the definitions — and only
+one of them knows anything about a specific engine.
 
 ```
                  ┌────────────────────────────────────────────┐
-   Browser  ───▶│  Server                                    │
+   Browser  ────▶│  Server                                    │
    GUI / URLs    │  · definitions + configs = local git repo  │
-  Agent ──MCP──▶│  · one API behind GUI, CLI and MCP         │
-                 │  · registry (engines, hosts, GPUs, runs)   │
+  Agent ──MCP───▶│  · one API behind GUI, CLI and MCP         │
+                 │  · registry (hosts, bridges, GPUs, cores)  │
                  │  · log store + index  · tune jobs          │
+                 │  · asks each host arbiter for a grant      │
                  └───────────────▲────────────────────────────┘
                                  │ dial-out (one connection, no inbound port)
                                  │  ▸ push: definition + desired config (revisioned)
                                  │  ▸ report: runs, timestamped logs, telemetry
+                                 │  ▸ placement: reserve / commit / release
                  ┌───────────────┴────────────────────────────┐
                  │  Bridge  (one per engine, custom name)     │
                  │  · persists the config it was given locally│
@@ -104,11 +114,17 @@ Three parts, and only one of them is per-engine.
                          └───────┬──────┘
 ```
 
-- **Server** — the stateful part. Owns the git repository holding both the **engine definitions** and the
-  **engine configs**, plus run records, the log store and its index, and the API the UI reads. One per cluster or box.
+- **Server** — the stateful control plane, **one per cluster**. Owns the git repository holding both the **engine
+  definitions** and the **engine configs**, plus run records, the log store and its index, and the API every client
+  reads. Its HTTP/WebSocket layer is a crate of its own that only decodes, calls one core function and encodes:
+  GUI, CLI and MCP are three clients of the same core, so they cannot drift apart.
+- **Arbiter** — one per host, and the **only writer of that host's GPU, VRAM and CPU-core ledger**. The server asks
+  for a grant; the arbiter answers with cards, cores and an epoch — or refuses with the numbers behind it. Two
+  engines can never be booked into the same memory, because two processes never decide about the same machine.
 - **Bridge** — the stateless-by-design part. A single small binary with **no engine knowledge built in**: it
   runs whatever the definition describes, next to the engine — as a sidecar container in the same k3s pod, as
   a systemd unit, or as a plain child process. It dials out, so it needs no inbound port and can sit behind NAT.
+  It never talks to another node, and it never touches git.
 - **Definition** — the per-engine part, and it is data. `argv` template, argument and env schema, health
   probe, log-format rules, metric rules, capability flags, load/unload action mapping.
 
@@ -170,6 +186,22 @@ share (`any`, `exclusive`, `pin`, `host`), and the server searches every host's 
 finish or time out, the model is released, and the process either stays warm and idle or stops, per policy.
 Which mechanism an engine uses for load/unload (an HTTP endpoint, a signal, or a restart) is declared in the
 definition — not hardcoded.
+
+### Across machines
+
+One control plane for a cluster — k3s nodes, bare boxes, or a mix. Each host runs one **arbiter**, the single
+writer of that host's GPU/VRAM/core ledger; the server asks arbiters for grants and writes history to git. Nodes
+never write git, so there is exactly one writer for history and one per machine for resources.
+
+- **Reservations expire.** A grant that is never committed (the engine did not start) returns its VRAM and cores to
+  the pool after its TTL — a crash mid-start cannot leak memory forever.
+- **Epochs fence stale answers.** Every arbiter restart raises its epoch, and a bridge refuses an older grant
+  rather than starting on cards that are already busy.
+- **Locality is checked before asking.** A host that cannot read the model path, or does not match the label
+  request, is not a candidate — so "the weights are on the other node" is a refusal that names the host, not a pod
+  stuck in `ContainerCreating`.
+- **Nothing dies with the server.** Bridges keep running from their cached bundle, arbiters keep their leases, and
+  the only thing that stops is new placement.
 
 ## Agents, MCP and auto-tune
 
@@ -261,7 +293,8 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | Bridge            | design |
 | Engine definitions | design, with Strata + llama.cpp + generic `exec` as the first three |
 | GUI               | design |
-| GPU allocator     | design |
+| Compute allocator (GPU + cores) | design |
+| Multi-host (arbiter per node) | design |
 | Agent interface (MCP + CLI tools) | design |
 | Auto-tune jobs    | design |
 
