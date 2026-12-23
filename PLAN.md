@@ -24,8 +24,9 @@ Required outcome:
 14. **MCP is optional, discoverability is not.** The same tool surface must also be an ordinary, directly executable command an agent can find at **one place** and self-describe like an MCP manifest — no MCP client required.
 15. Every bridge has a **custom name** chosen by the operator. It is how the bridge is addressed, and it is shown everywhere next to the engine type and the model. Arbitrarily many identical bridges may run at once — including on the same model.
 16. The server **finds free GPU VRAM** across hosts by itself, and several bridges/models may share one GPU — a 3B model is the normal case, not an exception.
+17. **CPU cores are managed too.** The operator configures only a **count** (plus whether hyperthread siblings are permitted); the server finds free cores. The bridge starts the engine under `taskset` when that mode is selected — or applies the same mask itself — and HT cores are used only where the host allows it and the engine declares it SMT-safe.
 
-Requirements 9–16 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–17 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -81,7 +82,8 @@ low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts and no pri
 - Connects **outbound only** to the server (WebSocket or gRPC stream; NATS also acceptable) with reconnect + local buffering.
 - **Receives, validates and persists** that bundle, then stays self-sufficient: it renders argv/env and supervises
   the engine from the on-disk copy even if the server never answers again.
-- **Spawns** the engine: argv array built from the definition's template, env map, cwd, user, ulimits, optional cgroup memory limit.
+- **Spawns** the engine: argv array built from the definition's template, env map, cwd, user, ulimits, CPU
+  affinity (§9.2, as `taskset -c` or its own `sched_setaffinity`), optional cgroup CPU/memory limits.
 - **Supervises**: start/stop/restart, graceful drain, kill-after-timeout, restart-with-backoff, crash classification by exit signal.
 - **Reads stdout+stderr** line by line, assigns timestamps (§6), applies the extraction spec (§7), writes local JSONL, forwards.
 - **Telemetry**: process RSS, HTTP poll of the engine's metrics/health path, GPU util/VRAM/temperature/power.
@@ -366,9 +368,12 @@ GUI exactly like a human's, because it *is* a human-visible sequence of commits 
 Deep links carry the anchor the user needs to come back to: a line number, a byte offset, or a `ts=` filter, so
 "look at this error" is one paste.
 
-## 9. GPU management and load/unload
+## 9. Compute allocation and load/unload: GPU VRAM, CPU cores, SMT
 
-Requirements 6 and 16: the **server**, not the operator, decides where a bridge lands.
+Requirements 6, 16 and 17: the **server**, not the operator, decides where a bridge lands — GPU memory and CPU
+cores alike. Placement is one decision, written as one commit and reported as one plan.
+
+### 9.1 GPU placement (requirements 6, 16)
 
 - **Inventory** per host from NVML / AMD SMI / sysfs, plus CPU/NUMA/RAM. Reported by the bridge, cached by the
   server, with a `stale` flag; UUIDs are the stable identifier, bus ids are not.
@@ -401,6 +406,42 @@ Requirements 6 and 16: the **server**, not the operator, decides where a bridge 
 - **Contention**: the server serialises unload/load across bridges sharing a card and refuses a load that would
   evict one marked `pinned`; a tune job's lease (§12.4) is what stops a sweep from re-placing its own bridge
   mid-run.
+
+### 9.2 CPU cores and SMT (requirement 17)
+
+Same ledger shape as the GPU, with one difference: cores are exclusive by default, since CPU threads are not a
+pool the way VRAM is.
+
+- **Inventory** per host from sysfs topology (`online`, `core_id`, `thread_siblings`, `package`, NUMA node),
+  plus the cgroup/cpuset mask, isolated cores and the OS reserve. Reported by the bridge next to the GPU
+  inventory, cached by the server with the same `stale` flag.
+- **Request** in `desired.toml`: `cpu = { cores = 16, ht = "no" }`. `ht` is `no | yes | prefer | any`; absent ⇒
+  the definition default; `cores = 0` ⇒ no affinity at all. **The count is the operator's decision; the cores are
+  the server's.**
+- **HT policy**: sibling pairs come from topology. `no` hands out one thread per physical core. `yes` / `prefer`
+  may hand out sibling threads — but only when (a) the host policy `allow_ht` is on **and** (b) the definition
+  claims `threads_on_ht` (SMT-safe) or the operator explicitly set it on an instance. Without both, the allocator
+  refuses to hand out siblings instead of silently halving throughput.
+- **Free-core search**: per-core ledger of
+  `measured_busy (from /proc/stat plus non-managed processes seen pinned there) + reserved by placed bridges + os_reserve_cores`.
+  Candidates are ranked by NUMA/socket proximity to the bridge's GPU placement, then least disturbance to other
+  bridges, then core-id order so the result is predictable and diffable between revisions.
+- **Joint placement**: GPU first, then cores on the socket/NUMA node where the GPU landed — locality matters when
+  the engine's threads touch host memory beside the card. If that socket cannot supply `cores`, the plan says so
+  and offers the knobs: allow HT, fewer cores, a GPU on the other socket, or another host.
+- **Enforcement**: `launch.affinity = "taskset"` ⇒ the bridge prepends `taskset -c <cpulist>` to argv;
+  `"self"` ⇒ the bridge calls `sched_setaffinity(0, mask)` before exec (same mask, no `taskset` binary needed
+  inside a container); `"cpuset"` ⇒ the pod's cgroup cpuset is set and the bridge verifies what it inherited. The
+  **applied mask is reported back** and compared with what the server sent: a container that silently inherited a
+  wider mask becomes drift, not a hidden assumption.
+- **Observation**: per-core CPU time of each bridge, its actual thread count against its allocated cores, and load
+  spread across its own cores. `threads_overshoot` fires when an engine spawns more threads than it was given;
+  `skew` fires when one core carries most of the load. "16 cores but 3 threads" becomes visible instead of a
+  mystery.
+- **Change semantics**: `cores` and `ht` are never hot. A placement change is a commit plus a planned restart, in
+  the same plan that shows drain time and the rollback — nothing grows or shrinks live.
+- **Refusal is arithmetic**: "needs 16 physical cores, host `l40-1` has 22 free, but only 11 on socket 1 beside
+  CUDA1" — with the knobs, never a silent cross-socket placement.
 
 ## 10. Applying config changes
 
@@ -585,7 +626,7 @@ Two properties worth stating on their own:
 | **M4** | API + web UI: overview, engine page, live view, config form from schema, deep links | Every view openable by URL and reproducible in a fresh browser |
 | **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
-| **M7** | GPU allocator (free-VRAM search, packing) + load/unload | Three 3B bridges co-locate on one card; two bridges with the same definition and model run under different names; a `count = 2` start is refused with the reason when VRAM is short |
+| **M7** | Compute allocator (§9): free-VRAM packing, CPU cores + SMT, load/unload | Three 3B bridges co-locate on one card; two bridges with the same definition and model run under different names; a bridge launched under `taskset -c` reports the exact mask it got; a 16-core request beside a GPU on a socket with 11 free cores is refused with the socket named; a `count = 2` start is refused with the reason when VRAM is short |
 | **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
 | **M10** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
@@ -605,6 +646,7 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - No agent-only capability: every MCP tool is an API route, every agent write is a commit with `Lem-Actor: mcp:<actor>`, and an agent's token can do nothing its role does not already allow a human to allow.
 - The tool registry (§12.5) is the single source. CLI help, MCP `tools/list`, `tools.json`, OpenAPI and `AGENTS.md` are generated from it; CI regenerates and fails on a diff, so nobody fixes a tool by editing its documentation.
 - Identity is the bridge name, never `(definition, model)`: two bridges that look alike are still two bridges, and `engine-17` is not a name.
+- Placement is one decision with one report: GPU VRAM and CPU cores are allocated together, justified by ledger rows, committed together and verified by the bridge (masks, reservations) rather than assumed.
 - The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
 - Language/stack fixed at M0 (§15); the bridge must stay one static binary either way.
 
@@ -624,6 +666,8 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 12. **Where the tool folder lives**: `$HOME/.local/share/lem`, a versioned `/opt/lem`, or a read-only mount into the agent's sandbox — and do per-tool skill folders earn more than one shared `AGENTS.md`?
 13. **Co-location cap**: a hard maximum of owners per card, or purely VRAM-driven packing (which could put ten 3B bridges on one card and hurt latency)?
 14. **Rename policy**: aliases kept forever, or retired after a grace period?
+15. **CPU oversubscription**: strictly exclusive cores, or an opt-in `sharing = "share"` for busy hosts (two bridges dividing one core set)?
+16. **Who owns the SMT claim**: `threads_on_ht` declared by the definition alone, or must the operator confirm it per instance before the allocator hands out siblings?
 
 ## 16. First concrete step
 

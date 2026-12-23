@@ -44,6 +44,10 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   share a card — not which card it gets. The allocator scans every host for free VRAM and co-locates small
   models (two 3B bridges on one card, a 3B in the leftover of a big one) while honouring `exclusive` requests.
   What it can prove fits, it places; what it cannot, it refuses with numbers.
+- **Cores, too.** The same allocator hands out **CPU cores**: you configure only a count (and whether HT siblings
+  may be used); the server finds free cores, preferring the socket/NUMA node beside the bridge's GPU. The bridge
+  starts the engine under `taskset -c <cores>` when asked — or applies the same mask itself where no `taskset`
+  exists in a container — and reports the mask it actually got.
 - **GUI-editable configuration, versioned by git.** Parameters and env variables are edited in the web UI,
   validated against the definition's schema, and written as a **commit** in a local git repository. No config
   ever lives only in memory or in a shell history line.
@@ -89,6 +93,7 @@ Three parts, and only one of them is per-engine.
                  │  Bridge  (one per engine, custom name)    │
                  │  · persists the config it was given locally │
                  │  · renders argv/env → spawns + supervises   │
+                 │  · taskset / affinity · cgroups · GPU pins  │
                  │  · line reader → timestamps → JSONL log     │
                  │  · applies the definition's extraction rules│
                  │  · telemetry · load / unload / restart      │
@@ -121,7 +126,7 @@ Three parts, and only one of them is per-engine.
 A new engine is therefore a data entry, and the same rule applies when an engine project renames a flag or
 changes its log format: edit the definition, commit, done.
 
-## GPU allocation and load/unload
+## Compute allocation: GPU VRAM, CPU cores, load and unload
 
 Each host reports its GPUs (count, UUID, memory, driver, topology), and each bridge reports what it actually uses.
 The allocator — not the operator — picks the card: a request states how much VRAM a bridge needs and how it may
@@ -143,6 +148,23 @@ share (`any`, `exclusive`, `pin`, `host`), and the server searches every host's 
   knob to turn — smaller context, fewer layers on GPU, `count = 2`, another host, or unload a named bridge.
 - **Many alike**: identical bridges (same definition, same model file) are independent instances; the custom
   name is what separates them in the ledger, the UI, the log header and the deep link.
+
+**CPU cores** follow the same rule, jointly with the GPU placement:
+
+- **You configure only a count**: `cpu = { cores = 16, ht = "no" }`. The server finds free cores on the chosen
+  host, preferring the socket/NUMA node where the bridge's GPU landed.
+- **HT is optional, never assumed**: `ht = "no"` hands out one thread per physical core; `"yes"` / `"prefer"`
+  allows sibling threads of the same core — only where the host policy allows it *and* the definition declares
+  the engine SMT-safe (or the operator set it explicitly). Without both, the allocator hands out distinct
+  physical cores or refuses.
+- **Cores are exclusive** (unlike VRAM, which packs): a core belongs to one bridge plus an OS reserve, and cores
+  busy with non-managed processes are skipped from measured state rather than guessed.
+- **The bridge enforces it**: `taskset -c <cpulist>` is prepended to argv when that mode is configured; otherwise
+  the bridge sets its own affinity before `exec` — the same mask, with no `taskset` needed inside a container.
+  The applied mask is reported back and compared with what the server sent; an engine spawning more threads than
+  cores it was given raises `threads_overshoot`.
+- **Visible and reversible**: chosen cores, the ledger row, and measured per-core load live on the bridge page.
+  Changing the count is a commit plus a planned restart, never a live tweak.
 
 `load` and `unload` are per-bridge actions with their own history entries. Unload is a graceful drain: requests
 finish or time out, the model is released, and the process either stays warm and idle or stops, per policy.
