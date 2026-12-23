@@ -19,8 +19,10 @@ Required outcome:
 9. The bridge **receives its engine config from the server and persists it**. That config is authored in the server GUI or handed to the server by other means (API, CLI, file import, git).
 10. **No code per engine.** Not in the bridge, not in the server. An engine is fully described by declarative data.
 11. **Everything extracted from engine logs is configured, not coded** — timestamps, levels, error detection, structured fields, metrics.
+12. The server also speaks **MCP**, so AI agents can read status, configs and logs and **auto-tune configs** — through the same API the GUI uses, never around it.
+13. Auto-tuning is **bounded and auditable**: the agent proposes, the **server** executes the sweep as a job, and every candidate ends up as its own commit, run record and comparable number.
 
-Requirements 9–11 are the ones that decide the architecture: the engine-facing half of the system is a
+Requirements 9–13 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -55,7 +57,9 @@ Stateful. One per host or one per cluster. Responsibilities:
 - **Config store**: a **local git repository** is the source of truth for desired state (§5).
 - **Registry**: hosts, engines, models, GPU inventory, allocation table, run records.
 - **Run/log store**: append-only artifact store for timestamped JSONL logs, plus the index that makes them searchable.
-- **API + UI**: HTTP JSON API and a static web UI; the API is the only way in, so CLI and UI stay equivalent.
+- **API + UI**: HTTP JSON API and a static web UI; the API is the only way in, so CLI, UI and MCP stay equivalent.
+- **MCP facade** (§12): the same API exposed as MCP tools, resources and prompts for AI agents — scoped tokens, budgets, named actors. A translation layer, never a second implementation.
+- **Tune jobs** (§12.4): server-side sweeps over a declarative search space, producing ordinary revisioned runs.
 - **Scheduler-lite**: decides *which* bridge owns *which* engine; no general container scheduling.
 - **Allocator**: hands out GPUs per engine with policy (`exclusive`, `shared`, `count`, `uuid`, `min_free_mib`).
 
@@ -117,6 +121,8 @@ min = 2048
 max = 1048576
 default = 131072
 hot = false                      # true ⇒ applyable without restart
+tunable = true                   # an agent may sweep this within min..max (§12.4); default false
+step = 2048                      # grid the tuner walks; absent ⇒ derive a grid from min..max
 help = "from --help: --max-context N"
 
 [[schema.env]]
@@ -211,7 +217,7 @@ Logs are kept always (requirement 3 says *always*, not *until it is inconvenient
   (`first_good`/`first_bad` heuristic). Everything else stays in the artifact store, referenced by sha256 from
   git. The repo stays cloneable in seconds while every line remains reachable from a commit.
 
-Open decision (§14): git-lfs vs. plain blobs vs. external artifact store referenced by hash.
+Open decision (§15): git-lfs vs. plain blobs vs. external artifact store referenced by hash.
 
 ## 6. Log timestamps at ingest (requirement 8)
 
@@ -312,6 +318,8 @@ Routes (SPA, all state in the URL, every view linkable and shareable):
 /hosts/{host}/gpus
 /definitions
 /definitions/{name}     schema, probe, extraction spec, preview pane, which engines use it
+/engines/{id}/tune      tunable surface, objectives, budgets, the sweep in progress
+/tune/{job_id}          one job: actor, candidates, revisions, numbers, noise floor, promote button
 /search?q=              log search across runs
 ```
 
@@ -320,6 +328,11 @@ GUI musts, all reachable by URL: live status with per-engine state (`stopped`, `
 **pre-commit diff**, history browser with revision graph, log viewer with a per-line timestamp-source indicator
 (`native` vs `ingest`) and jump-to-run, load/unload/restart buttons behind a confirm step that shows the plan,
 and a definition editor with the extraction preview of §7.
+
+The tune view (§12.4) is what keeps agents supervisable from the same place they act: it shows which actor started
+the job, the search space it was given, every candidate as a link to its own run, the measured noise floor, and a
+single **promote** button that turns the winner into an ordinary config commit. An agent's work is reviewed in the
+GUI exactly like a human's, because it *is* a human-visible sequence of commits and runs.
 
 Deep links carry the anchor the user needs to come back to: a line number, a byte offset, or a `ts=` filter, so
 "look at this error" is one paste.
@@ -375,7 +388,95 @@ Accepted consequence: an engine that needs bespoke logic is **not supported in v
 decision point is a sandboxed expression language inside the bridge, deliberately scoped — and that becomes a
 plan, not a patch.
 
-## 12. Milestones
+## 12. MCP: agents that read, propose and auto-tune (requirements 12 + 13)
+
+`lem-mcp` is a thin facade over the HTTP API the GUI and CLI already use. No capability exists only behind MCP,
+and nothing that arrives through MCP skips validation, revision checks, the plan/execute split or the git commit.
+
+### 12.1 Transport, identity, roles
+
+- **Streamable HTTP** with a scoped bearer token for a shared server; **stdio** as an optional local one-shot on
+  the same machine — the precedent is Strata's `terminal/tools/strata_mcp.py`: one file, standard library only,
+  useful before anything is installed.
+- Every agent gets a **named actor id**. Anything it causes carries `Lem-Actor: mcp:<actor>` plus the job id in
+  the commit message and in the event log, so history always answers "who did this" the same way for a human and
+  for a model.
+- Roles, in increasing reach: `observer` (read tools) → `tuner` (read + plan + tune jobs within a budget) →
+  `operator` (direct apply within policy). Default for a freshly issued agent token: `tuner`.
+
+### 12.2 Tool surface
+
+| Group | Tools | Notes |
+| --- | --- | --- |
+| Read | `hosts.list`, `engines.list`, `engine.status`, `config.get`, `definition.get`, `gpu.inventory`, `runs.list`, `run.get`, `logs.search`, `metrics.get` | No side effects. This is most of what an agent needs to answer "why is it slow?" |
+| Plan | `config.plan`, `restart.plan`, `load.plan`, `unload.plan`, `tune.plan` | Returns diff, predicted change flags, drain/reload cost, exact rollback, and a short-lived single-use **review token** |
+| Apply | `config.apply`, `engine.restart`, `engine.load`, `engine.unload` | Requires the token **and** `if_config_rev` / `if_definition_rev` (optimistic concurrency, as Strata's protocol uses `if_profile_revision` / `if_source_sha256`). A stale token is refused, never retried blindly |
+| Tune | `tune.start`, `tune.status`, `tune.stop`, `tune.report`, `tune.apply_best` | §12.4 |
+| Evidence | `run.evidence`, `compare.revs` | Two revisions with their logs and numbers side by side |
+
+MCP **resources** mirror the URLs 1:1 — `engine://<id>/config`, `engine://<id>/live`, `engine://<id>/history`,
+`run://<run_id>/log`, `host://<host>/gpus` — so a deep link and a resource resolve to the same object.
+MCP **prompts** cover what operators keep pasting into assistants: `diagnose-crash`, `explain-slowdown`,
+`shrink-to-fit-gpu`, `compare-two-revisions`. Each prompt template injects the relevant resources, so the agent
+starts from evidence rather than from a guess.
+
+### 12.3 Why the read side is unusually good here
+
+Because §7 already turns raw lines into levels, errors, events and metrics, an agent gets structured answers
+instead of a log dump: *"the last run emitted 3 `oom` events, `vram_used_gib` peaked at 23.6, the load took
+214 s"* — and every such answer carries `run_id`, `config_rev`, `definition_rev`, which is a working deep link a
+reviewer can open to check the claim. Uncertainty stays visible: an engine with no metrics endpoint reports
+`metrics_format = "none"`, so the agent is told what cannot be known rather than being handed an empty number.
+
+### 12.4 Auto-tune: the agent proposes, the server executes
+
+The sweep runs as a **server-side job**, not as an agent firing N restarts by hand:
+
+1. `tune.plan` — objective, search space, budget. Refused if the space names anything not marked `tunable` in the
+   definition schema, or any combination the GPU fit check (§9) rejects.
+2. `tune.start` — creates the job and takes a **lease** on the engine: one tuner at a time; a second request gets
+   the live job id back rather than joining a queue.
+3. Per candidate: render config → commit → run → measure → record. Each candidate is an ordinary run with its own
+   `run_id`, `config_rev` and artifact, so a tune job is nothing but a list of normal, comparable runs — there is
+   no second-class "experiment" data to explain later.
+4. `tune.status` streams `candidate i/n`, current best, budget spent — enough for the agent to stop early.
+5. `tune.report` returns ranked candidates with the objective value, confidence (repeat count vs. measured noise),
+   the log evidence behind each number, and the exact command that promotes the winner.
+6. `tune.apply_best` promotes it as a plain config commit with `Lem-Actor: mcp:<actor>` — which is why a
+   machine-tuned production engine looks exactly like a human-tuned one in history, diff included.
+
+**The search space is data, which is what bounds it.** `min`, `max`, `step`, `type` from §4.3 plus
+`tunable = false` as the default for everything that must not be swept: the exe, file paths, secrets, GPU
+requests. An agent cannot invent a flag the schema does not declare, because the config it submits is validated
+against that schema before it becomes a commit.
+
+**Guardrails belong to the server, never to the prompt** (all declarable per engine and per agent):
+
+| Knob | Why it exists |
+| --- | --- |
+| `max_candidates` | bounds cost per unit of information |
+| `wall_clock_budget_s` | a model load costs minutes; a sweep must not outlive its usefulness |
+| `min_between_restarts_s` | protects RAM/VRAM and anyone else using that GPU |
+| `stop_on_error_events` | a candidate that OOMs ends the branch, not the afternoon |
+| `max_concurrent_jobs` per agent + host | one misbehaving agent cannot take the fleet |
+| `refit_check_each_round` | GPU state changes while a sweep runs |
+| `apply = "manual"` on production engines | the job then ends at a proposed commit, and a human promotes it |
+
+**Keeping the numbers honest (anti-Goodhart):**
+
+- A job pins the extraction-spec revision it scored with, and stores it in the report. Two jobs scored under
+  different rules are marked **non-comparable**, not averaged.
+- An agent may not edit `extract.toml`, `[metric.*]` or `probe.toml` of the engine it is tuning inside its own
+  job. Metric and probe definitions change through review, by a different actor than the tuner.
+- An objective must be one of: a declared `[metric.*]`, a declared `probe` value, or a declarative benchmark
+  suite stored in the repo (`bench/`: workload, prompts, repeat count, timeout — the same shape as Strata's
+  benchmark protocol). Free-form "make it faster" is not an objective.
+- The **noise floor** is measured, not assumed: the job re-runs the current config at the start and at the end,
+  and an improvement smaller than that span is reported as *no change*.
+- A report always names the host, GPU set, engine build sha256, `other_engines_running`, and what was not
+  measured. A better number on a colder box or an idle machine is not a win, and the report cannot hide that.
+
+## 13. Milestones
 
 | # | Deliverable | Acceptance |
 | --- | --- | --- |
@@ -387,12 +488,14 @@ plan, not a patch.
 | **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
 | **M7** | GPU allocator + load/unload actions | Two engines share one card under `shared`; a `count = 2` start is refused with the reason when VRAM is short |
-| **M8** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
-| **M9** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth token, docs | Fresh machine → working manager in one script, ≤ 30 min |
+| **M8** | MCP facade (§12): read tools, plan/execute writes, resources, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" and "what changed since the good revision?" using MCP only; every write it made is a commit with its actor id |
+| **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
+| **M10** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
+| **M11** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
 
-## 13. Working agreements
+## 14. Working agreements
 
 - Engine-agnostic means the core has **no engine knowledge at all**: definitions are data, loaded, validated, versioned.
 - **No mutating action without a plan step; no plan step without a printed rollback.**
@@ -401,9 +504,11 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Logs are append-only artifacts; git is append-only history. Neither is edited after the fact.
 - Secrets stay out of git, out of argv when the definition can use a file instead, and out of log records via `[redact.*]`.
 - Raw log bytes are never lost to a parsing rule.
-- Language/stack fixed at M0 (§14); the bridge must stay one static binary either way.
+- No agent-only capability: every MCP tool is an API route, every agent write is a commit with `Lem-Actor: mcp:<actor>`, and an agent's token can do nothing its role does not already allow a human to allow.
+- The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
+- Language/stack fixed at M0 (§15); the bridge must stay one static binary either way.
 
-## 14. Open questions
+## 15. Open questions
 
 1. **Stack**: Go for both server and bridge, vs. Rust bridge + Go server. Decides M0 timing.
 2. **Transport**: HTTPS/WebSocket vs. gRPC stream vs. NATS (a `nats-server` is already in the fleet).
@@ -414,8 +519,10 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 7. **Hot reload reach**: how many target engines actually support it, or is restart-with-fast-reload good enough?
 8. **Model files**: manage weights too (download, dedupe, hash, pin) or only reference existing paths in v1?
 9. **Naming**: `LLM Engine Manager` is a working title; the CLI still needs a short name.
+10. **Tuner reach**: should a tune job be allowed to change `gpus` or the model reference, or only args/env marked `tunable` in v1?
+11. **MCP transport**: streamable HTTP with a scoped token, plus stdio for local one-shot use (the Strata `strata_mcp.py` pattern) — or one of the two?
 
-## 15. First concrete step
+## 16. First concrete step
 
 M0, one afternoon, no scaffolding:
 
@@ -425,5 +532,6 @@ M0, one afternoon, no scaffolding:
 4. Push the bundle to the bridge, persist it, kill the server, restart the bridge, and confirm the engine returns from the cached copy.
 5. `git init` the store, commit the definition and the config, commit the run record referencing the JSONL by sha256.
 6. Prove the two failure cases: an engine that writes no timestamps at all, and a log that goes silent for 60 s.
+7. Wrap the store in three read-only MCP tools — `engines.list`, `config.get`, `logs.search` — and answer a real question about that run through them, before any write path exists.
 
 If step 6's output is pleasant to read afterwards, the rest of the plan is worth building.

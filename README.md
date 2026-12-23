@@ -50,6 +50,13 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   a fit check before start, and observed utilisation and VRAM afterwards.
 - **Load / unload.** Warm a model into memory before the first request, drop it to free VRAM for another
   engine — as an action with its own entry in history, not a restart by hand.
+- **Agents can drive it, safely.** The server also speaks **MCP**, so a coding agent can read live status,
+  search logs and propose config changes — always as a plan carrying a diff, a cost estimate and a rollback,
+  applied only inside a budget, and committed as `agent:<id>` exactly like a human change.
+- **Auto-tune by agents.** Point an agent at an engine with an objective (tokens/s, load time, p99 first token,
+  error rate) and a budget. The **server** runs the sweep as a job — one candidate, one run, one commit, one
+  record — so every experiment stays attributable, comparable and revertible, and a tuner can never quietly
+  redefine the metric it is being scored on.
 - **Timestamps on everything.** The bridge stamps every stdout/stderr line with a receive timestamp and a
   sequence number, so an engine that writes bare `warning: out of memory` still lands on a precise timeline,
   in order, interleaved correctly with engines that do write their own timestamps.
@@ -62,8 +69,9 @@ Three parts, and only one of them is per-engine.
                  ┌──────────────────────────────────────────┐
    Browser  ─────▶│  Server                                  │
    GUI / URLs     │  · definitions + configs = local git repo │
+  Agent ──MCP────▶│  · one API behind GUI, CLI and MCP       │
                  │  · registry (engines, hosts, GPUs, runs)  │
-                 │  · log store + index  · HTTP API + UI     │
+                 │  · log store + index  · tune jobs         │
                  └───────────────▲──────────────────────────┘
                                  │ dial-out (one connection, no inbound port)
                                  │  ▸ push: definition + desired config (revisioned)
@@ -114,6 +122,37 @@ finish or time out, the model is released, and the process either stays warm and
 Which mechanism an engine uses for load/unload (an HTTP endpoint, a signal, or a restart) is declared in the
 definition — not hardcoded.
 
+## Agents, MCP and auto-tune
+
+The same API that drives the GUI is exposed as an **MCP server**, so an AI assistant can operate the fleet with
+the tools it already has. Three doors, one set of rules:
+
+| Door | Who | Notes |
+| --- | --- | --- |
+| GUI | a human at a screen | forms built from the definition's schema |
+| CLI (`lem`) | a human in a terminal | scriptable, identical surface |
+| MCP | an AI agent | scoped token, named actor, budgeted |
+
+- **Nothing exists only behind MCP.** Every tool is an API route, every write is a git commit, and every
+  commit caused by an agent carries `Lem-Actor: mcp:<id>` plus the job id — so history says who did it, always.
+- **Plan before touching anything.** `config.plan` returns the diff, what will change on restart, how long the
+  drain and reload cost, and the exact rollback. `config.apply` needs that plan's short-lived token *and* the
+  revision it was computed against, so an agent racing a human gets refused rather than silently winning.
+- **Structured answers, not log dumps.** Because log extraction is configuration, an agent reads
+  `3 oom events · peak vram_used_gib 23.6 · load took 214 s` with the run id and revision attached — and the
+  reviewer can open the deep link to check the claim.
+- **Auto-tune is a server-side job.** The agent supplies the objective and the budget; the server renders each
+  candidate, commits it, runs it, measures it, records it, and ranks the results. Candidates may only touch
+  arguments the definition explicitly marks `tunable`, within their declared `min`/`max`, and any candidate the
+  GPU fit check rejects is refused before it burns a model reload.
+- **Guardrails are the server's, not the agent's.** `max_candidates`, wall-clock budget, minimum seconds between
+  restarts (a reload costs minutes and tens of GB), stop-on-error-events, one tuner per engine via a lease, and
+  `apply = "manual"` for engines declared production — there the job stops at a proposed commit.
+- **Numbers stay honest.** A job pins the extraction-spec revision it scored with (jobs using different rules
+  are marked non-comparable), an agent cannot edit the metric that scores it inside its own job, the current
+  config is re-measured at the start and end to establish the noise floor, and a report always names the host,
+  the GPU set, the engine build hash and what was *not* measured.
+
 ## Deep links
 
 | URL                                        | Shows                                          |
@@ -127,6 +166,8 @@ definition — not hardcoded.
 | `/models/{model}`                           | Every engine serving this model, on which GPU   |
 | `/hosts/{host}/gpus`                        | GPU inventory and current allocation            |
 | `/definitions/{definition}`                 | The definition itself: schema, log rules, edits  |
+| `/engines/{engine}/tune`                    | Tuning objectives, budgets, the sweep in progress |
+| `/tune/{job_id}`                            | One tuning job: candidates, revisions, outcome     |
 
 ## Status
 
@@ -141,6 +182,7 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | Engine definitions | design, with Strata + llama.cpp + generic `exec` as the first three |
 | GUI               | design |
 | GPU allocator     | design |
+| MCP + auto-tune   | design |
 
 ## Repository layout
 
