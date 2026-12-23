@@ -22,8 +22,10 @@ Required outcome:
 12. The server also speaks **MCP**, so AI agents can read status, configs and logs and **auto-tune configs** — through the same API the GUI uses, never around it.
 13. Auto-tuning is **bounded and auditable**: the agent proposes, the **server** executes the sweep as a job, and every candidate ends up as its own commit, run record and comparable number.
 14. **MCP is optional, discoverability is not.** The same tool surface must also be an ordinary, directly executable command an agent can find at **one place** and self-describe like an MCP manifest — no MCP client required.
+15. Every bridge has a **custom name** chosen by the operator. It is how the bridge is addressed, and it is shown everywhere next to the engine type and the model. Arbitrarily many identical bridges may run at once — including on the same model.
+16. The server **finds free GPU VRAM** across hosts by itself, and several bridges/models may share one GPU — a 3B model is the normal case, not an exception.
 
-Requirements 9–14 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–16 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -151,9 +153,9 @@ bundle = { definition(rev), desired_config(rev), extraction_spec(rev), model ref
 
 - **Authoring paths, all equivalent**: GUI form → `POST/PATCH /engines/{id}`; `lem set` CLI; file import
   (`lem import file.toml`); or a commit pushed into the store. Every path ends in the same committed object.
-- **Pull or push**: the server pushes a new bundle on commit; the bridge also pulls on connect by its engine id.
-  Either way the bridge validates against the definition schema **before** applying.
-- **Persisted at**: `<bridge-state>/engines/<engine-id>/bundle.json` (canonical, atomic write + fsync),
+- **Pull or push**: the server pushes a new bundle on commit; the bridge also pulls on connect, presenting its
+  bridge name (§4.5). Either way the bridge validates against the definition schema **before** applying.
+- **Persisted at**: `<bridge-state>/bridges/<name>/bundle.json` (canonical, atomic write + fsync),
   `…/bundle.prev.json`, `…/rendered.argv.json`, `…/wal/*.jsonl`. The copy is a *cache* and never edited on the
   bridge — git is authoritative, so a diverged cache is detected and reported as drift.
 - **Boot policy**: bridge starts → loads its persisted bundle → launches the engine after `start_delay_s`
@@ -166,6 +168,29 @@ bundle = { definition(rev), desired_config(rev), extraction_spec(rev), model ref
 - **Integrity**: bundles are content-addressed (sha256) and the running revision is reported in every status
   frame, so "the GUI says X, the process runs Y" becomes a visible state instead of a mystery.
 
+### 4.5 The bridge name — identity, multiplicity, addressing (requirements 15 + 16)
+
+An engine *instance* is called a **bridge**, and the operator names it: `qwen4-eval`, `box1-fast`, `strata-3b-a`.
+That custom name is the instance's identity and its address — not the definition name, not the model name.
+
+- **Always displayed as three facts together**: `name · definition · model`, e.g.
+  `qwen4-eval · strata · Qwen4-35B-A3B-UD-IQ4_XS` — in the GUI header, every history entry, every log record's
+  header, CLI output and MCP answers. A reader never has to guess which of five identical qwen bridges they see.
+- **Addressing**: `/engines/{name}`, `lem engine status --bridge {name}`, `engine://{name}/live`,
+  `config.plan {bridge: "qwen4-eval"}`. `engine_id` in records *is* this name. Deep links and MCP resources
+  resolve to the same objects as §8 and §12.2 — the name replaces the surrogate id.
+- **Shape**: unique per namespace, lowercase slug `[a-z0-9][a-z0-9._-]{1,62}`, reserved words refused
+  (`list`, `new`, `tune`). No auto-naming with a counter suffix: a name is chosen on purpose by a human or an
+  agent, otherwise `engine-17` is just another anonymous instance.
+- **Rename**: a rename is a commit, not an edit of history. The instance keeps an `aliases` list, old links keep
+  resolving, and old run records keep the name they ran under — so renaming cannot rewrite what happened.
+- **Multiplicity**: `(definition, model)` has **no** uniqueness constraint. Five bridges may run the same
+  definition and the same model bytes at once, on one host or many; they differ only in the name and in what the
+  allocator gave them. Nothing in the store, the log index or the allocator keys off definition+model — always the
+  name.
+- **Contention is not an identity problem**: duplicates collide only at the GPU (§9) and at the tune lease
+  (§12.4), and both of those key on the bridge name too.
+
 ## 5. Versioning model (git as the source of truth)
 
 One git repository per **namespace** (default: one per host cluster, `lem/manager`). Layout:
@@ -173,8 +198,8 @@ One git repository per **namespace** (default: one per host cluster, `lem/manage
 ```
 interface/tools.json                        # tool registry, rendered to CLI/MCP/OpenAPI/docs (§12.5)
 definitions/<name>/definition.toml          # engine-independent-of-instance, revisioned
-engines/<engine-id>/
-├── desired.toml                            # the ONLY mutable file for this engine instance
+bridges/<name>/                             # <name> = the bridge's custom name (§4.5) — the path IS the address
+├── desired.toml                            # the ONLY mutable file for this bridge instance
 ├── history/
 │   ├── index.jsonl                         # one line per run, appended by the server
 │   └── runs/<run-id>/meta.json             # what ran, when, where, on which GPUs
@@ -188,7 +213,7 @@ map, `model` reference, `gpus` request, restart/unload policy, and a `revision` 
 
 ### 5.1 Commit rules
 
-- Any GUI/API mutation → **one commit** with `engine_id`, actor, free-text reason, and `Lem-Revision: <16 hex>`.
+- Any GUI/API mutation → **one commit** with `engine_id` (= the bridge name), actor, free-text reason, and `Lem-Revision: <16 hex>`.
 - **A definition edit is also one commit**, tagged `Lem-Definition: <name>@<rev>`, and the server lists the
   engines that must be re-pushed or restarted because of it — a schema change is an operational event.
 - Env values are committed **as written**. A secret is stored as `env_file: <path>` or `secret: <name>`, never
@@ -238,8 +263,8 @@ The bridge is the **only** place a line enters the system, so ordering is decide
 Also at ingest: a line-length cap with an explicit `[truncated N bytes]`, a hard cap per run (`max_log_bytes`)
 with rotation, and a **gap marker** — if the reader produced nothing for `heartbeat_s`, emit
 `{"level":"gap","idle_s":N}`, so a silent 40 s during a 55 GiB model load is visible rather than looking like a
-dead log. Every record carries `run_id`, `engine_id`, `config_rev`, `definition_rev`, `seq`, `ingest_ts`, so an
-exported or committed log still self-describes its provenance.
+dead log. Every record carries `run_id`, `engine_id` (= the bridge name), `config_rev`, `definition_rev`, `seq`,
+`ingest_ts`, so an exported or committed log still self-describes its provenance.
 
 ## 7. Declarative log & metric extraction (requirements 10 + 11)
 
@@ -305,7 +330,8 @@ counted. Extraction is an enhancement; it can never be the reason a log line is 
 
 ## 8. URLs and GUI
 
-Routes (SPA, all state in the URL, every view linkable and shareable):
+Routes (SPA, all state in the URL, every view linkable and shareable). `{id}` is the bridge's **custom name**
+(§4.5); every engine view's header shows `name · definition · model` side by side:
 
 ```
 /                       overview: engines × hosts × GPUs, anything red on top
@@ -342,21 +368,39 @@ Deep links carry the anchor the user needs to come back to: a line number, a byt
 
 ## 9. GPU management and load/unload
 
+Requirements 6 and 16: the **server**, not the operator, decides where a bridge lands.
+
 - **Inventory** per host from NVML / AMD SMI / sysfs, plus CPU/NUMA/RAM. Reported by the bridge, cached by the
   server, with a `stale` flag; UUIDs are the stable identifier, bus ids are not.
-- **Request** in `desired.toml`: `gpus = { count = 2 }`, or `{ uuids = [...] }`, or
-  `{ match = { min_free_mib = 20480 } }`.
-- **Policy**: `exclusive` (default for serving), `shared` (co-tenancy with observed VRAM accounting), `pin` (fixed uuids).
-- **Fit check before start**: needs ≈ model bytes on disk × quant factor + KV cache for the configured context +
-  graph/buffer reserve, compared against free VRAM now and the observed peak of previous runs of the same model.
-  Refuse with a reason and offer the fix (fewer layers on GPU, smaller context, second card).
-- **Observation**: measured peak VRAM/util per run against the estimate — the estimate improves from real runs,
-  which is what the Strata `gpu_fit` tooling has always wanted.
+- **Request** in `desired.toml` asks for memory and a sharing rule, not a card:
+  `gpus = { vram_mib = 14000, placement = "any" }`. Alternatives: `placement = "exclusive"`, `"pin"` with uuids,
+  `"host"` with a host id, and `count = 2` when a model has to span cards.
+- **Free-VRAM search**: the allocator scans every reachable host, builds a per-card ledger of
+  `measured_used + reserved (placed, not yet loaded) + safety_margin`, and places the bridge where its need fits.
+  Cards are ranked by real headroom, then topology (same socket/NUMA first), then least disturbance to bridges
+  already placed there. No operator picks a GPU unless they asked to pin one.
+- **Need is measured, not guessed**: weights at their quant + KV cache for the configured context per slot +
+  graph/buffer reserve + the observed peak of previous runs of the same model. First run uses the estimate with a
+  `first_run_uncertain` margin; a 3B model's number comes out small enough that co-location is the natural
+  outcome, never a special case.
+- **Several bridges/models per GPU is first-class**: a card's ledger has **many owners**, not one. Two 3B bridges,
+  a 3B beside the leftovers of a big model, a small model beside an idle one — all accepted. `exclusive` is
+  something a model requests, not the default.
+- **Packing stays honest**: after each run the observed peak replaces the estimate for that
+  `(model, config_rev)`, and a bridge that peaked above its estimate gets its reservation raised. Nothing is
+  packed into a card whose *observed* headroom is negative.
+- **Refusal is arithmetic and actionable**: need, per-host free VRAM after reservations, where it almost fit,
+  and the knobs — smaller context, fewer layers on GPU, `count = 2`, another host, unload a pinned bridge by name.
+- **Placement is visible**: the chosen card set, the ledger row it came from, and estimate vs. observed live on
+  the bridge page and in the run record, so "why is it on GPU 1" has an answer with numbers.
+- **Multiplicity**: identical bridges (same definition, same model bytes) are independent placements; the custom
+  name (§4.5) distinguishes them in the ledger, the UI, the log header and the deep link.
 - **`load`**: put the model in memory/VRAM and be ready before the first request; report the seconds it took,
   captured as the `model_loaded` event of §7 — a measured number, not a guess.
 - **`unload`**: graceful drain → release → keep idle or stop, per policy. Always reversible, always a history event.
-- **Contention**: the server serialises unload/load across engines sharing a GPU and refuses a load that would
-  evict an engine marked `pinned`.
+- **Contention**: the server serialises unload/load across bridges sharing a card and refuses a load that would
+  evict one marked `pinned`; a tune job's lease (§12.4) is what stops a sweep from re-placing its own bridge
+  mid-run.
 
 ## 10. Applying config changes
 
@@ -502,9 +546,9 @@ Discovery and invocation, all stable and machine-readable:
 | --- | --- |
 | list | `lem tools list --json` |
 | inspect one | `lem tools describe tune.start --json` |
-| call | `lem engine status --engine qwen4 --json` |
-| generic call | `lem tools run engine.status '{"engine":"qwen4"}'` |
-| preview a write | `lem config apply --engine qwen4 --file c.toml --dry-run --json` → diff, cost, rollback |
+| call | `lem engine status --bridge qwen4-eval --json` |
+| generic call | `lem tools run engine.status '{"bridge":"qwen4-eval"}'` |
+| preview a write | `lem config apply --bridge qwen4-eval --file c.toml --dry-run --json` → diff, cost, rollback |
 | capabilities | `lem info --json` → `schema_version`, `manifest_hash`, role, remaining budget, writes allowed? |
 | shell completion | `lem completions bash` (also zsh, fish) |
 | no binary at all | `GET /.well-known/lem-tools.json`; `lem tools export --format md` |
@@ -541,7 +585,7 @@ Two properties worth stating on their own:
 | **M4** | API + web UI: overview, engine page, live view, config form from schema, deep links | Every view openable by URL and reproducible in a fresh browser |
 | **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
-| **M7** | GPU allocator + load/unload actions | Two engines share one card under `shared`; a `count = 2` start is refused with the reason when VRAM is short |
+| **M7** | GPU allocator (free-VRAM search, packing) + load/unload | Three 3B bridges co-locate on one card; two bridges with the same definition and model run under different names; a `count = 2` start is refused with the reason when VRAM is short |
 | **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
 | **M10** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
@@ -560,6 +604,7 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Raw log bytes are never lost to a parsing rule.
 - No agent-only capability: every MCP tool is an API route, every agent write is a commit with `Lem-Actor: mcp:<actor>`, and an agent's token can do nothing its role does not already allow a human to allow.
 - The tool registry (§12.5) is the single source. CLI help, MCP `tools/list`, `tools.json`, OpenAPI and `AGENTS.md` are generated from it; CI regenerates and fails on a diff, so nobody fixes a tool by editing its documentation.
+- Identity is the bridge name, never `(definition, model)`: two bridges that look alike are still two bridges, and `engine-17` is not a name.
 - The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
 - Language/stack fixed at M0 (§15); the bridge must stay one static binary either way.
 
@@ -577,6 +622,8 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 10. **Tuner reach**: should a tune job be allowed to change `gpus` or the model reference, or only args/env marked `tunable` in v1?
 11. **MCP transport**: streamable HTTP with a scoped token, plus stdio for local one-shot use (the Strata `strata_mcp.py` pattern) — or one of the two?
 12. **Where the tool folder lives**: `$HOME/.local/share/lem`, a versioned `/opt/lem`, or a read-only mount into the agent's sandbox — and do per-tool skill folders earn more than one shared `AGENTS.md`?
+13. **Co-location cap**: a hard maximum of owners per card, or purely VRAM-driven packing (which could put ten 3B bridges on one card and hurt latency)?
+14. **Rename policy**: aliases kept forever, or retired after a grace period?
 
 ## 16. First concrete step
 
@@ -585,7 +632,7 @@ M0, one afternoon, no scaffolding:
 1. Take one existing deployment config (`strata-<model>.json`) and its `.log`.
 2. Write the bridge line reader against the live stdout of that engine; emit JSONL with `seq` + `ingest_ts` + `ts_native` + `ts_source`.
 3. Describe that engine in **one** `definition.toml` + `extract.toml` pair — including its mixed timestamp formats, its OOM wording and a VRAM metric.
-4. Push the bundle to the bridge, persist it, kill the server, restart the bridge, and confirm the engine returns from the cached copy.
+4. Push the bundle to the bridge (give it a name, `qwen4-eval`), persist it, kill the server, restart the bridge, and confirm the engine returns from the cached copy.
 5. `git init` the store, commit the definition and the config, commit the run record referencing the JSONL by sha256.
 6. Prove the two failure cases: an engine that writes no timestamps at all, and a log that goes silent for 60 s.
 7. Expose the store through a three-tool registry — `engines.list`, `config.get`, `logs.search` — and render it twice: as `lem` subcommands with a `tools.json` beside them, and as MCP `tools/list`. Answer the same real question about that run through both doors, before any write path exists. If the two descriptions ever differ, the registry is wrong.

@@ -36,6 +36,14 @@ reconstructing "what was running when this happened" means grepping timestamps, 
 - **Config comes from the server, and the bridge keeps it.** The bridge receives its engine definition and
   its desired state from the server, persists it locally, and starts from that copy. It keeps running with
   the last known good config through a server outage or its own restart.
+- **A name you choose, and as many as you want.** Every bridge has a **custom name**, and that name is how you
+  address it (`/engines/{name}`, `lem engine status --bridge {name}`, `engine://{name}/live`). It is shown
+  everywhere next to the engine type and the model — `qwen4-eval · strata · Qwen4-35B-A3B`. Ten bridges, one
+  definition, the same model file, ten names: all legal, nothing collides.
+- **The server finds the VRAM; cards get packed.** You say how much memory a bridge needs and whether it may
+  share a card — not which card it gets. The allocator scans every host for free VRAM and co-locates small
+  models (two 3B bridges on one card, a 3B in the leftover of a big one) while honouring `exclusive` requests.
+  What it can prove fits, it places; what it cannot, it refuses with numbers.
 - **GUI-editable configuration, versioned by git.** Parameters and env variables are edited in the web UI,
   validated against the definition's schema, and written as a **commit** in a local git repository. No config
   ever lives only in memory or in a shell history line.
@@ -78,7 +86,7 @@ Three parts, and only one of them is per-engine.
                                  │  ▸ push: definition + desired config (revisioned)
                                  │  ▸ report: runs, timestamped logs, telemetry
                  ┌───────────────┴──────────────────────────┐
-                 │  Bridge  (one per engine, lightweight)     │
+                 │  Bridge  (one per engine, custom name)    │
                  │  · persists the config it was given locally │
                  │  · renders argv/env → spawns + supervises   │
                  │  · line reader → timestamps → JSONL log     │
@@ -106,7 +114,8 @@ Three parts, and only one of them is per-engine.
 2. Preview it: paste or capture real log lines from the engine, and the GUI shows what your timestamp, level,
    field and metric rules extract from them — before anything is deployed.
 3. Commit: the definition gets a revision, like any other config change.
-4. Bind an engine to it: choose host, GPUs, model, parameters, env — also a commit.
+4. Bind a bridge to it: choose the **custom name** you will address it by, the model, parameters, env, and
+   either a host or "wherever VRAM is free" — also a commit.
 5. The server pushes both to the bridge; the bridge persists them and starts the engine.
 
 A new engine is therefore a data entry, and the same rule applies when an engine project renames a flag or
@@ -114,11 +123,28 @@ changes its log format: edit the definition, commit, done.
 
 ## GPU allocation and load/unload
 
-Each host reports its GPUs (count, UUID, memory, driver, topology). The allocator keeps an explicit table of
-which engine holds which GPU and refuses a start that cannot fit — based on a measured estimate per model plus
-the observed VRAM of previous runs of the same revision, not on a guess.
+Each host reports its GPUs (count, UUID, memory, driver, topology), and each bridge reports what it actually uses.
+The allocator — not the operator — picks the card: a request states how much VRAM a bridge needs and how it may
+share (`any`, `exclusive`, `pin`, `host`), and the server searches every host's free VRAM before placing it.
 
-`load` and `unload` are per-engine actions with their own history entries. Unload is a graceful drain: requests
+- **Free-VRAM search**: the ledger of each card is `measured used + reserved by placed bridges + safety margin`.
+  Cards are ranked by real headroom, then by topology (same socket/NUMA first), then by least disturbance to
+  bridges already placed there.
+- **Need is measured, not guessed**: weights at their quant + KV cache for the configured context per slot +
+  graph/buffer reserve, plus the observed peak of previous runs of that model. A 3B model's need comes out small
+  enough that co-location is the normal outcome, not an exception.
+- **Co-location is first-class**: the ledger has many owners per card. Two 3B bridges, a 3B beside the leftovers
+  of a big model, a small model beside an idle one — all fit and are placed. `exclusive` is a request a model
+  makes, not the default.
+- **Packing stays honest**: after each run the observed peak replaces the estimate for that `(model, config)`,
+  and a bridge that peaked above its estimate gets a higher reservation. Nobody is packed into a card whose
+  *observed* headroom is negative.
+- **Refusal is arithmetic**: a start that will not fit says how much it needs, where it almost fit, and which
+  knob to turn — smaller context, fewer layers on GPU, `count = 2`, another host, or unload a named bridge.
+- **Many alike**: identical bridges (same definition, same model file) are independent instances; the custom
+  name is what separates them in the ledger, the UI, the log header and the deep link.
+
+`load` and `unload` are per-bridge actions with their own history entries. Unload is a graceful drain: requests
 finish or time out, the model is released, and the process either stays warm and idle or stops, per policy.
 Which mechanism an engine uses for load/unload (an HTTP endpoint, a signal, or a restart) is declared in the
 definition — not hardcoded.
@@ -174,7 +200,7 @@ An agent with no MCP support still gets the whole picture:
 | --- | --- |
 | discover | `lem tools list --json` — name, description, JSON Schema input, `mutating`, cost class |
 | inspect | `lem tools describe tune.start --json`, or just read `AGENTS.md` |
-| call | `lem engine status --engine qwen4 --json` or `lem tools run engine.status '{"engine":"qwen4"}'` |
+| call | `lem engine status --bridge qwen4-eval --json` or `lem tools run engine.status '{"bridge":"qwen4-eval"}'` |
 | preview a write | `--dry-run` on anything mutating: diff, restart cost, exact rollback |
 | bootstrap itself | `lem agent bootstrap --target agents-md` drops the pointer file into its own project; `--target mcp-config` emits the MCP entry instead |
 | work without the binary | `GET /.well-known/lem-tools.json`, or `lem tools export --format md` |
@@ -183,6 +209,9 @@ So the interface an agent sees is **one committed artifact**, rendered as CLI he
 from a single registry — there is no second, drift-prone description of "how to talk to the manager" anywhere.
 
 ## Deep links
+
+`{engine}` in every URL below is that bridge's **custom name** — the same name the CLI takes as `--bridge` and MCP
+takes as `bridge`. Engine type and model appear in the page header beside it, never instead of it.
 
 | URL                                        | Shows                                          |
 | ------------------------------------------ | ---------------------------------------------- |
