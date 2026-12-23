@@ -79,29 +79,29 @@ reconstructing "what was running when this happened" means grepping timestamps, 
 Three parts, and only one of them is per-engine.
 
 ```
-                 ┌──────────────────────────────────────────┐
-   Browser  ─────▶│  Server                                  │
-   GUI / URLs     │  · definitions + configs = local git repo │
-  Agent ──MCP────▶│  · one API behind GUI, CLI and MCP       │
-                 │  · registry (engines, hosts, GPUs, runs)  │
-                 │  · log store + index  · tune jobs         │
-                 └───────────────▲──────────────────────────┘
+                 ┌────────────────────────────────────────────┐
+   Browser  ────▶│  Server                                    │
+   GUI / URLs    │  · definitions + configs = local git repo  │
+  Agent ──MCP───▶│  · one API behind GUI, CLI and MCP         │
+                 │  · registry (engines, hosts, GPUs, runs)   │
+                 │  · log store + index  · tune jobs          │
+                 └───────────────▲────────────────────────────┘
                                  │ dial-out (one connection, no inbound port)
                                  │  ▸ push: definition + desired config (revisioned)
                                  │  ▸ report: runs, timestamped logs, telemetry
-                 ┌───────────────┴──────────────────────────┐
-                 │  Bridge  (one per engine, custom name)    │
-                 │  · persists the config it was given locally │
-                 │  · renders argv/env → spawns + supervises   │
-                 │  · taskset / affinity · cgroups · GPU pins  │
-                 │  · line reader → timestamps → JSONL log     │
-                 │  · applies the definition's extraction rules│
-                 │  · telemetry · load / unload / restart      │
-                 └───────────────┬──────────────────────────┘
+                 ┌───────────────┴────────────────────────────┐
+                 │  Bridge  (one per engine, custom name)     │
+                 │  · persists the config it was given locally│
+                 │  · renders argv/env → spawns + supervises  │
+                 │  · taskset / affinity · cgroups · GPU pins │
+                 │  · line reader → timestamps → JSONL log    │
+                 │  · applies the definition's extraction spec│
+                 │  · telemetry · load / unload / restart     │
+                 └───────────────┬────────────────────────────┘
                                  │ exec + stdio
-                          ┌──────┴───────┐
-                          │ LLM engine   │  llama.cpp · Strata · vLLM · your script
-                          └──────────────┘
+                         ┌───────┴──────┐
+                         │  LLM engine  │  llama.cpp · Strata · vLLM · your script
+                         └───────┬──────┘
 ```
 
 - **Server** — the stateful part. Owns the git repository holding both the **engine definitions** and the
