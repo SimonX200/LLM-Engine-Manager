@@ -55,6 +55,8 @@ reconstructing "what was running when this happened" means grepping timestamps, 
 - **Set up once, then only commits.** On k3s the cluster gets three objects — server, operator, and a node-agent
   DaemonSet — plus one `lem host enroll` per machine. Every engine after that is added by a commit: no new
   Deployment, no ConfigMap, no Secret, no `kubectl`.
+- **Works without k3s.** systemd units on a bare host, or `lem up` as one process on a single machine — the same
+  registration protocol, the same git store, the same allocator, and no container runtime anywhere.
 - **You can see what the hardware is doing.** Per bridge: its own VRAM and CPU time. Per GPU and host — read by
   one sampler per device, the arbiter: power draw and total energy, clocks and *why* they were throttled, PCIe and
   NVLink throughput, GPU memory-busy where the hardware reports it, host package power and pressure stall
@@ -129,7 +131,7 @@ one of them knows anything about a specific engine.
 - **Arbiter** — one per host, and the **only writer of that host's GPU, VRAM and CPU-core ledger**. The server asks
   for a grant; the arbiter answers with cards, cores and an epoch — or refuses with the numbers behind it. Two
   engines can never be booked into the same memory, because two processes never decide about the same machine.
-  On k3s the arbiter and its bridges share one node-agent pod (§Setup on k3s).
+  On k3s the arbiter and its bridges share one node-agent pod (§Setup: k3s, systemd, or a single box).
 - **Bridge** — the stateless-by-design part. A single small binary with **no engine knowledge built in**: it
   runs whatever the definition describes, next to the engine — as a sidecar container in the same k3s pod, as
   a systemd unit, or as a plain child process. It dials out, so it needs no inbound port and can sit behind NAT.
@@ -151,7 +153,7 @@ one of them knows anything about a specific engine.
 A new engine is therefore a data entry, and the same rule applies when an engine project renames a flag or
 changes its log format: edit the definition, commit, done.
 
-## Setup on k3s
+## Setup: k3s, systemd, or a single box
 
 Three objects for the whole cluster — and then never again:
 
@@ -181,6 +183,23 @@ One honest cost: because bridges are children of the node agent, an agent rollou
 after draining each one first. Where a model reload is too expensive to pay for an upgrade,
 `agent.detach_engines = true` starts engines in a detached scope so they outlive the agent, at the price of
 node-level process rights and having to stop them explicitly rather than implicitly.
+
+### And without k3s
+
+All of the above has exactly one dependency: the node-agent registration, not Kubernetes. The same design therefore
+runs on plain machines:
+
+- `lem-server.service` and `lem-node.service` on a systemd host — same binaries, different role. No container
+  runtime, no device plugin, `/dev/nvidia*` directly, secrets from the read-only `0400` directory.
+- `lem up` on one machine: control plane and node agent in a single process, wired in-process, so there is no HTTP,
+  no TLS and no inbound port at all — while the git store, the arbiter, the ledger and the grants behave identically.
+- `supervision = "systemd"` starts each engine as its own transient scope and lets the **bridge adopt** it rather
+  than own it. `CPUAffinity=`, `MemoryMax=` and `OOMPolicy=` become systemd's job, and an agent restart costs no
+  model reload. Exactly one supervisor per engine is a rule, not advice: two supervisors double-restart, and none
+  leaves a zombie engine holding a grant.
+
+Mixed fleets are ordinary — a k3s node and a systemd-only host register through the identical handshake and are
+placed by the same allocator with the same rules.
 
 ## Compute allocation: GPU VRAM, CPU cores, load and unload
 
@@ -340,6 +359,7 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | Compute allocator (GPU + cores) | design |
 | Multi-host (arbiter per node) | design |
 | k3s setup (node agent, enrolment) | design |
+| Non-k3s install (systemd, `lem up`) | design |
 | Resource telemetry | design |
 | Agent interface (MCP + CLI tools) | design |
 | Auto-tune jobs    | design |

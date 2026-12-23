@@ -29,15 +29,16 @@ Required outcome:
 19. The server works across **several machines (k3s nodes)**. Allocation therefore runs through **one arbiter per host**, which owns the ledger of that host's GPUs, VRAM and CPU cores.
 20. **Real resource usage is measured, not inferred** — per bridge, per GPU and per host: VRAM, GPU power and clocks (incl. throttling reasons), CPU time and package power, PCIe and NVLink throughput, and GPU/CPU memory bandwidth wherever the hardware exposes it. Telemetry feeds placement decisions, it is not decoration.
 21. **Setting up bridges and arbiters on k3s is centrally simple.** One node agent per host (arbiter plus its bridges), one-time host enrolment, and every further engine added by a commit — no per-bridge manifests, no manual kubectl.
+22. **All of it also runs without k3s.** A systemd host and a single-box install with no container runtime at all are first-class targets — the same registration protocol, the same git store, the same allocator.
 
-Requirements 9–21 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–22 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
 
 - Not an inference server, not a router/proxy in the request path. Traffic may go straight to the engine.
 - No multi-tenant accounts, no organisation/RBAC model. Owner-local, single trust domain, like the Strata management bridge today.
-- No cluster autoscaler, no general container platform. k3s is a *supported deployment target*, not a dependency.
+- No cluster autoscaler, no general container platform. k3s is a *supported deployment target*, not a dependency: systemd hosts and a single-box install are equally first-class (§4.9).
 - No reimplementation of engine-specific tuning (expert caches, layer splits, quantisation choices). Those are parameters a definition exposes.
 - **No embedded scripting** (Lua/JS/WASM) in v1. If regex + field extraction + declarative actions cannot describe an engine, that engine is out of scope for v1 and gets recorded as such (§11).
 
@@ -337,6 +338,57 @@ With bridges as children of the node agent, a `lem-node` rollout restarts the en
 The default is the drain-on-restart behaviour; detaching is gated behind an explicit
 `agent.detach_engines = true` in the node config, because "an engine the manager cannot stop" is a worse failure
 than a slow rollout.
+
+### 4.9 Without k3s: systemd hosts and single-box installs (requirement 22)
+
+The contract between a machine and the control plane is the registration handshake of §4.8 — not Kubernetes. k3s
+is one way to supervise a fleet; a systemd host is the same protocol with a different supervisor.
+
+**Same three roles, three shapes**
+
+| Shape | Server | Node agent | Engines |
+| --- | --- | --- | --- |
+| k3s fleet | Deployment | `lem-node` DaemonSet | children of the agent, drained on rollout (§4.8) |
+| bare metal / VM | `lem-server.service` | `lem-node.service` — same binary, different role | systemd transient scopes started by the agent, or children where a reload is cheap |
+| one box, no runtime | `lem up` | the same agent, in-process | children, supervised by the bridge |
+
+`lem up` is affordable only because of §4.6: the node agent reaches `lem-core` through a trait, so a standalone
+install calls it directly instead of over a socket — no HTTP, no TLS, no inbound port anywhere — while keeping the
+same git store, the same arbiter, the same ledger and the same grants.
+
+**Exactly one supervisor per engine**
+
+If systemd owns the unit that runs the engine *and* the bridge retries that process, the two supervisors fight:
+double restarts, doubled backoff, and two different answers to "who killed this". So ownership is declared, never
+inferred by what happens to be installed:
+
+- `supervision = "bridge"` (default): the bridge spawns and supervises the engine; systemd or the kubelet
+  supervises only the agent. One kill produces exactly one restart, from the bridge.
+- `supervision = "systemd"`: the agent starts each engine as a transient scope (`systemd-run --unit lem-<bridge>…`)
+  and the **bridge adopts** the process through the definition's `pid_match` (§4.3) instead of owning it.
+  `CPUAffinity=`, `MemoryMax=`, `TasksMax=` and `OOMPolicy=` become systemd's job — where they belong on a machine
+  without a container runtime — and an agent restart costs no model reload, so §4.8's honest cost simply does not
+  exist in this mode.
+- `supervision = "k8s"`: the kubelet owns the pod, the bridge supervises the engine inside it, and the §4.8 drain
+  rule applies.
+
+The node reports its mode at registration, and the server refuses a combination that would leave an engine
+unsupervised or supervised twice instead of quietly choosing one.
+
+**What k3s actually gave, and what replaces it**
+
+| k3s gives | Without it |
+| --- | --- |
+| Object store and a reconcile loop | the git store, plus the operator's rendering loop running against registrations instead of an API server |
+| Node identity and labels | enrolment keys plus `labels = { gpu = "a100", zone = "lab" }` in `node.toml` (§4.8) |
+| `Secret` objects | the read-only `0400` secret directory the bridge already resolves from (§4.4) |
+| Device plugin handing out `/dev/nvidia*` | the device nodes directly — no plugin, no scheduler extension, no NVIDIA runtime |
+| Image distribution | run-tree rollouts (`lem engine roll`), which were the plan anyway (§4.8) |
+| Readiness and liveness probes | the definition's own probe config (§4.3), which is what a pod probe would have had to point at regardless |
+| `kubectl` as the ops surface | `lem`, generated from the same registry as the GUI and MCP (§12.5) |
+
+Mixed fleets are the normal case: a k3s node and a systemd-only host register through the identical handshake,
+land in the same allocator and are placed by the same rules. Nothing in §5–§12 reads a kube API.
 
 ## 5. Versioning model (git as the source of truth)
 
@@ -875,7 +927,7 @@ Two properties worth stating on their own:
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
 | **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
 | **M11** | Resource telemetry (§9.3): one device sampler per host, process/device/link/socket scopes, multi-axis headroom in the ledger | A bridge page shows its own VRAM and CPU time next to device power, clocks and throttle reasons, PCIe/NVLink throughput and host package power, each labelled with scope and source; a co-located pair is refused or moved because of measured `dram_util`, not because of VRAM alone |
-| **M12** | k3s packaging (§4.8): `lem-server` + `lem-operator` + one `lem-node` DaemonSet, host enrolment with per-host keys, no per-bridge YAML | Adding a 5th engine is one commit and zero new k8s objects; a node agent with a revoked certificate is refused **and reported**; no `kubectl` is needed to add a host, roll an engine build or restart a bridge |
+| **M12** | Deployment targets (§4.8, §4.9): k3s (server, operator, node-agent DaemonSet) **and** systemd hosts **and** single-box `lem up`, with host enrolment | The same bundle starts the same engine on a k3s node and on a systemd-only host; adding a 5th engine is one commit and zero new k8s objects; a machine with no container runtime reaches a working manager in ≤ 30 min; `supervision` is declared, and a doubly-supervised or unsupervised engine is refused at registration |
 | **M13** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
@@ -901,6 +953,8 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Device counters are read by exactly one process per device — the arbiter. A bridge that samples NVML device fields fails review, not production (§9.3).
 - A metric series states its scope and its source. Device-scope values are never summed as if they were per-bridge (§9.3).
 - Cluster objects are rendered from git by the operator and never hand-edited; bridges and arbiters hold no kubeconfig and read no ConfigMap for engine config (§4.8).
+- One node contract — the §4.8 registration handshake — with several supervisors: k8s, systemd, or in-process. Nothing in §5–§12 reads a kube API (§4.9).
+- Exactly one supervisor per engine: either the bridge spawns it, or systemd owns the unit and the bridge adopts it through `pid_match` — never both (§4.9).
 
 ## 15. Locked decisions (v1)
 
@@ -921,6 +975,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Allocation authority | One arbiter per host owns that host's ledger (reserve → commit → release, TTL, epoch fencing); the server owns desired state and is the sole writer of git | VRAM and cores are per-machine facts: one writer per node answers them without distributed consensus, and one writer for history keeps git conflict-free (§4.7) |
 | Telemetry sampling | NVML / AMD-SMI through `libloading`, plus sysfs, RAPL and PSI; **one reader per device, and it is the arbiter**. DCGM is an optional extra source, never a dependency | Profiling and link counters are device-exclusive, so per-bridge sampling would race the driver; and a DCGM requirement would break the single-box "working manager in ≤ 30 min" install (§9.3, M11) |
 | Deployment shape | k3s gets three objects: `lem-server`, `lem-operator`, and a `lem-node` DaemonSet (arbiter + bridge children). No CRDs, no per-bridge manifests | The cluster should learn about the fleet once. Git is already the API, so a CRD or a manifest per engine only adds a second source of truth (§4.8) |
+| Node contract | The control plane speaks only the node-agent protocol of §4.8. k3s, systemd and a single-process `lem up` are three ways to *run* that agent, never a requirement | Requirement 22 and the ≤ 30 min single-box install both break the moment "k8s is how you get in" leaks into the design (§4.9) |
+| Engine supervision | Declared per host: `bridge` (default: bridge spawns and supervises), `systemd` (agent starts a scope, bridge adopts), `k8s` (kubelet owns the pod) | Two supervisors for one process means double restarts and two stories about who killed it; zero supervisors means a zombie engine that still holds a grant (§4.9) |
 
 ## 16. Open questions
 
@@ -941,6 +997,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 15. **Series retention**: 1-minute aggregates forever plus raw series for `keep = true` runs, or a shorter raw window for everything?
 16. **CRDs anyway?** the operator renders from git — is there a real case where a `Bridge` CRD beats a commit, e.g. a platform team that insists on owning `kubectl`?
 17. **Detached engines (§4.8 opt-in)**: `systemd-run --scope` or double-fork reparenting, and who reaps an orphan scope after a node agent crash?
+18. **Standalone install (`lem up`)**: wire the node agent to the core in-process (one binary, no TLS, fastest) or over a loopback socket (closer to a real fleet's code path, slightly heavier)?
 
 ## 17. First concrete step
 
