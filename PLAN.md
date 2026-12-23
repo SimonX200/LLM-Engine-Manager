@@ -27,8 +27,9 @@ Required outcome:
 17. **CPU cores are managed too.** The operator configures only a **count** (plus whether hyperthread siblings are permitted); the server finds free cores. The bridge starts the engine under `taskset` when that mode is selected — or applies the same mask itself — and HT cores are used only where the host allows it and the engine declares it SMT-safe.
 18. The **HTTP layer is a module of its own** — a transport crate that only decodes, calls one core entry point and encodes. No domain logic, no allocation arithmetic, no store access inside it, and no other crate may depend on it.
 19. The server works across **several machines (k3s nodes)**. Allocation therefore runs through **one arbiter per host**, which owns the ledger of that host's GPUs, VRAM and CPU cores.
+20. **Real resource usage is measured, not inferred** — per bridge, per GPU and per host: VRAM, GPU power and clocks (incl. throttling reasons), CPU time and package power, PCIe and NVLink throughput, and GPU/CPU memory bandwidth wherever the hardware exposes it. Telemetry feeds placement decisions, it is not decoration.
 
-Requirements 9–19 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–20 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -90,7 +91,9 @@ hot path, low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts 
   affinity (§9.2, as `taskset -c` or its own `sched_setaffinity`), optional cgroup CPU/memory limits.
 - **Supervises**: start/stop/restart, graceful drain, kill-after-timeout, restart-with-backoff, crash classification by exit signal.
 - **Reads stdout+stderr** line by line, assigns timestamps (§6), applies the extraction spec (§7), writes local JSONL, forwards.
-- **Telemetry**: process RSS, HTTP poll of the engine's metrics/health path, GPU util/VRAM/temperature/power.
+- **Telemetry**: its own CPU time and RSS, the VRAM it holds, per-process SM utilisation where the driver allows
+  it, and the engine's own `/metrics`/health poll. Device-wide counters (power, clocks, PCIe/NVLink, bandwidth)
+  come from the host's arbiter, which is the single reader per GPU (§9.3).
 - **Actions**: `load`, `unload`, `restart`, `stop`, `collect-evidence`, each mapped declaratively in the definition.
 - **Reports drift**: returns the argv/env it actually launched so the server can compare against what it sent.
 - Owns nothing durable beyond a local WAL and its config copy, so logs survive a server outage and replay by run id.
@@ -266,6 +269,9 @@ as if they were globally consistent state is exactly how two engines get booked 
   | Host gone | its reservations expire with the TTL, affected runs are marked `host_lost`, the next start re-places elsewhere |
   | Both return | the arbiter rebuilds its ledger from live processes, the server reconciles, and any grant without a matching bridge is released — the ledger is derived from processes, never the other way round |
 
+- **One device sampler.** The arbiter is the only reader of device-profiling counters on its host (§9.3).
+  NVLink/PCIe counters and profiling metrics are device-exclusive or read-clear, so N bridges polling the same
+  card would corrupt each other's readings and fight the driver; the arbiter reads once and publishes to all.
 - **Artifacts stay local, the index is global.** A run's bytes live on the host that produced them, mirrored to
   the shared roots of §5.3; the server's index knows both, so opening a log resolves to a fetch from that node —
   or from the mirror after the node is gone for good.
@@ -437,6 +443,7 @@ Routes (SPA, all state in the URL, every view linkable and shareable). `{id}` is
 /engines/{id}/compare?from=&to=
 /models/{model_id}
 /hosts/{host}/gpus
+/hosts/{host}/metrics   device + host counters: power, clocks and throttle reasons, PCIe/NVLink, dram_util, RAPL
 /definitions
 /definitions/{name}     schema, probe, extraction spec, preview pane, which engines use it
 /engines/{id}/tune      tunable surface, objectives, budgets, the sweep in progress
@@ -458,7 +465,7 @@ GUI exactly like a human's, because it *is* a human-visible sequence of commits 
 Deep links carry the anchor the user needs to come back to: a line number, a byte offset, or a `ts=` filter, so
 "look at this error" is one paste.
 
-## 9. Compute allocation and load/unload: GPU VRAM, CPU cores, SMT
+## 9. Compute allocation, telemetry and load/unload: GPU VRAM, CPU cores, SMT
 
 Requirements 6, 16 and 17: the **server**, not the operator, decides where a bridge lands — GPU memory and CPU
 cores alike. Placement is one decision, written as one commit and reported as one plan. The numbers themselves
@@ -559,6 +566,51 @@ pool the way VRAM is.
   CUDA1" — with the knobs, never a silent cross-socket placement. A physical-core shortage is named as exactly
   that, with `ht = "prefer"` offered as the way to satisfy the same count on fewer cores.
 
+### 9.3 Resource telemetry: what is actually measurable (requirement 20)
+
+Measurable — yes. The part that needs care is *who is allowed to read which counter*, because several are
+device-exclusive, device-global, or simply do not exist per process. Assuming otherwise produces dashboards that
+look precise and are wrong.
+
+| Counter | Where it comes from | Scope | Reader | Honest caveat |
+| --- | --- | --- | --- | --- |
+| VRAM used | NVML `GetMemoryInfo` / `GetComputeRunningProcesses`; AMD `mem_info_vram_used` | device and process | bridge | the per-process number is what the §9.1 ledger is built on |
+| SM utilisation | NVML `GetProcessUtilization` where permitted, else `GetUtilizationRates` | process, else device | bridge if per-process works, otherwise arbiter | on a shared card the device number is the **max** over engines, never a sum |
+| GPU power, energy | NVML `GetPowerUsage` / `GetTotalEnergyConsumption`; `hwmon power1_average`, `energy1_input` | device | arbiter | energy is cumulative joules: store the raw counter, derive watts server-side |
+| Clocks + throttle reasons | NVML `GetClockInfo`, `GetCurrentClocksThrottleReasons` | device | arbiter | this is the difference between "slow config" and "power-capped host" |
+| PCIe throughput | NVML `GetPcieThroughput` (rx/tx), replay counter | device, per link | arbiter | no per-process breakdown exists; attribute to the bridges holding that device |
+| NVLink throughput | NVML `GetNvLinkUtilizationCounter`, DCGM link fields | per link, i.e. per GPU pair | arbiter | exists only on NVLink systems; some counters are read-clear, so one reader is mandatory |
+| GPU memory bandwidth | profiling metrics (`dram_active`) through the profiling module / DCGM | device | arbiter, exclusive | `GetMemoryUtilization` is a deprecated percent-of-time — never label it bandwidth |
+| CPU time per core / per process | `/proc/stat`, `/proc/<pid>/stat`, per-task stat | core and process | bridge (its own) and arbiter (everyone else) | the unmanaged remainder is what §9.2's free-core search actually needs |
+| CPU package power | RAPL `/sys/class/powercap/intel-rapl:N/*`; AMD `power1_input` and family equivalents | socket and uncore/DRAM domains | arbiter | there is **no per-core power**; per-core CPU time is the attribution basis, and the label says so |
+| Host memory pressure | `/proc/meminfo`, PSI `/proc/pressure/*` | host | arbiter | PSI is usually the real explanation for "the load took forever" |
+
+Three rules make that table operable:
+
+- **One sampler per GPU, and it is the arbiter.** Profiling-class counters, and in practice NVLink/PCIe counters,
+  are device-exclusive or read-clear. N bridges reading the same card would corrupt each other's values and fight
+  the driver, so the bridge reads only process-scoped facts and the arbiter publishes device facts once.
+- **Every series carries scope and source.** A sample is `{scope: process|device|link|host|socket, bridge?,
+  device_uuid?, link?, source: nvml|amdgpu|sysfs|rapl|proc|engine_metric|log, value, unit, ts}`. The UI puts the
+  scope in the legend and never adds up device-scope series — mixing "my engine" and "this card" on one axis is
+  worse than having no chart.
+- **Hardware series live beside the §7 log metrics**, tagged by `source`. That is what makes the interesting
+  question one view instead of two tools: `tokens/s` (log or `/metrics`) against `watts` and `dram_active`
+  (device), per `config_rev` — the evidence for "8 % faster and 30 % thirstier".
+
+**Consequence for placement: headroom is multi-axis.** VRAM is not the only scarce resource, and a packer that
+counts only memory will happily stack four 3B engines on one card until they starve each other for bandwidth.
+The arbiter's ledger therefore carries, per card: `vram_mib`, `power_w` (cap minus observed steady draw),
+`dram_util` (observed `dram_active` where the hardware exposes it) and the NUMA/PCIe locality cost — each with
+the same *measured beats estimated* rule as §9.1. A `need` may state `power_w` and `dram_share` explicitly; when
+it does not, the arbiter derives both from that model's history and marks the grant `derived`, so an estimate
+never looks like a measurement.
+
+**Volume.** 1 Hz per device by default (tunable), 10 Hz for the cheap process-scoped ones. The arbiter keeps a
+ring buffer, so a short server outage costs no samples; long-term series are downsampled to one-minute
+means/min/max, and the raw series lands in the same content-addressed artifact store as the logs (§5.3),
+referenced from the run record.
+
 ## 10. Applying config changes
 
 Two paths, both explicit in the UI:
@@ -619,7 +671,7 @@ and nothing that arrives through MCP skips validation, revision checks, the plan
 
 | Group | Tools | Notes |
 | --- | --- | --- |
-| Read | `hosts.list`, `engines.list`, `engine.status`, `config.get`, `definition.get`, `gpu.inventory`, `runs.list`, `run.get`, `logs.search`, `metrics.get` | No side effects. This is most of what an agent needs to answer "why is it slow?" |
+| Read | `hosts.list`, `engines.list`, `engine.status`, `config.get`, `definition.get`, `gpu.inventory`, `runs.list`, `run.get`, `logs.search`, `metrics.get`, `metrics.host` | No side effects. This is most of what an agent needs to answer "why is it slow?" |
 | Plan | `config.plan`, `restart.plan`, `load.plan`, `unload.plan`, `tune.plan` | Returns diff, predicted change flags, drain/reload cost, exact rollback, and a short-lived single-use **review token** |
 | Apply | `config.apply`, `engine.restart`, `engine.load`, `engine.unload` | Requires the token **and** `if_config_rev` / `if_definition_rev` (optimistic concurrency, as Strata's protocol uses `if_profile_revision` / `if_source_sha256`). A stale token is refused, never retried blindly |
 | Tune | `tune.start`, `tune.status`, `tune.stop`, `tune.report`, `tune.apply_best` | §12.4 |
@@ -679,7 +731,9 @@ against that schema before it becomes a commit.
   different rules are marked **non-comparable**, not averaged.
 - An agent may not edit `extract.toml`, `[metric.*]` or `probe.toml` of the engine it is tuning inside its own
   job. Metric and probe definitions change through review, by a different actor than the tuner.
-- An objective must be one of: a declared `[metric.*]`, a declared `probe` value, or a declarative benchmark
+- An objective must be one of: a declared `[metric.*]`, a declared `probe` value, a measured hardware counter
+  (§9.3) — including ratios such as `tokens/s per W`, which is the question a sweep is usually really asking —
+  or a declarative benchmark
   suite stored in the repo (`bench/`: workload, prompts, repeat count, timeout — the same shape as Strata's
   benchmark protocol). Free-form "make it faster" is not an objective.
 - The **noise floor** is measured, not assumed: the job re-runs the current config at the start and at the end,
@@ -758,8 +812,9 @@ Two properties worth stating on their own:
 | **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
 | **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
-| **M11** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, arbiter per node, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed, on a two-node cluster |
-| **M12** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
+| **M11** | Resource telemetry (§9.3): one device sampler per host, process/device/link/socket scopes, multi-axis headroom in the ledger | A bridge page shows its own VRAM and CPU time next to device power, clocks and throttle reasons, PCIe/NVLink throughput and host package power, each labelled with scope and source; a co-located pair is refused or moved because of measured `dram_util`, not because of VRAM alone |
+| **M12** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, arbiter per node, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed, on a two-node cluster |
+| **M13** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
 
@@ -781,6 +836,8 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - No backtracking regex engine anywhere in the dependency tree (`cargo-deny`), and every extraction rule carries a compiled-size limit — a user pattern must never be able to cost more than linear time (§7, §15).
 - `lem-http` is a leaf: framing, auth and serialisation only. A domain crate that imports a web framework, or a handler that touches git or the allocator, fails CI (§4.6).
 - Ledger authority is per host (one arbiter, one writer); git authority is singular (the server). Nodes never write git (§4.7).
+- Device counters are read by exactly one process per device — the arbiter. A bridge that samples NVML device fields fails review, not production (§9.3).
+- A metric series states its scope and its source. Device-scope values are never summed as if they were per-bridge (§9.3).
 
 ## 15. Locked decisions (v1)
 
@@ -799,6 +856,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Core meaning | `cpu.cores` = logical threads, `ht` decides the physical spread | A count that can mean two things is a bug waiting in every config (§9.2) |
 | Layering | HTTP/transport is its own crate (`lem-http`), a leaf above `lem-core`; nothing depends on it, and web frameworks are banned everywhere else | "Works over HTTP, broken from the CLI" is a bug class that should be unrepresentable, and transport mixed into domain logic is how it becomes normal (§4.6) |
 | Allocation authority | One arbiter per host owns that host's ledger (reserve → commit → release, TTL, epoch fencing); the server owns desired state and is the sole writer of git | VRAM and cores are per-machine facts: one writer per node answers them without distributed consensus, and one writer for history keeps git conflict-free (§4.7) |
+| Telemetry sampling | NVML / AMD-SMI through `libloading`, plus sysfs, RAPL and PSI; **one reader per device, and it is the arbiter**. DCGM is an optional extra source, never a dependency | Profiling and link counters are device-exclusive, so per-bridge sampling would race the driver; and a DCGM requirement would break the single-box "working manager in ≤ 30 min" install (§9.3, M11) |
 
 ## 16. Open questions
 
@@ -815,6 +873,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 11. **Artifact durability**: how many mirror roots, on what media, and who is told when a `keep = true` artifact fails its hash check (§5.3)?
 12. **Arbiter packaging**: DaemonSet pod, systemd unit, or both — and does it co-locate with the first bridge pod on a node?
 13. **Model distribution**: does the manager copy weights to a host that lacks them (question 4), or is a host that cannot see the path simply un-placeable in v1?
+14. **Counter contention**: when a node already runs `dcgm-exporter` or the NVIDIA device plugin, who owns the exclusive profiling module — do we detect it and degrade to non-profiling counters, or refuse to sample?
+15. **Series retention**: 1-minute aggregates forever plus raw series for `keep = true` runs, or a shorter raw window for everything?
 
 ## 17. First concrete step
 

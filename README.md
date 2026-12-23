@@ -52,6 +52,11 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   and every host runs an **arbiter** that owns the ledger for its own GPUs and cores. A placement is reserved,
   committed once the engine really started, and fenced by an epoch — so a restarted arbiter cannot hand out cards
   that are already busy, and losing the server never stops a running engine.
+- **You can see what the hardware is doing.** Per bridge: its own VRAM and CPU time. Per GPU and host — read by
+  one sampler per device, the arbiter: power draw and total energy, clocks and *why* they were throttled, PCIe and
+  NVLink throughput, GPU memory-busy where the hardware reports it, host package power and pressure stall
+  information. Every series carries its scope and its source, so a device-wide number is never plotted as if it
+  belonged to one engine.
 - **Transport is a leaf, not a layer cake.** The HTTP/WebSocket/MCP surface is its own Rust crate that decodes,
   calls one core function and encodes. No domain crate may import a web framework, and CI enforces it, because
   "works over HTTP, broken from the CLI" is a bug class worth designing out.
@@ -202,6 +207,10 @@ never write git, so there is exactly one writer for history and one per machine 
   stuck in `ContainerCreating`.
 - **Nothing dies with the server.** Bridges keep running from their cached bundle, arbiters keep their leases, and
   the only thing that stops is new placement.
+- **Headroom is measured on four axes, not one.** Each card's ledger carries free VRAM, power headroom, memory
+  busy-ness and NUMA/PCIe locality, all sampled by the arbiter — one reader per device, because profiling and link
+  counters are device-exclusive. Packing on VRAM alone would stack small models until they starve each other for
+  bandwidth.
 
 ## Agents, MCP and auto-tune
 
@@ -295,6 +304,7 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | GUI               | design |
 | Compute allocator (GPU + cores) | design |
 | Multi-host (arbiter per node) | design |
+| Resource telemetry | design |
 | Agent interface (MCP + CLI tools) | design |
 | Auto-tune jobs    | design |
 
