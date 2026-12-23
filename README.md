@@ -80,9 +80,9 @@ Three parts, and only one of them is per-engine.
 
 ```
                  ┌────────────────────────────────────────────┐
-   Browser  ────▶│  Server                                    │
+   Browser  ───▶│  Server                                    │
    GUI / URLs    │  · definitions + configs = local git repo  │
-  Agent ──MCP───▶│  · one API behind GUI, CLI and MCP         │
+  Agent ──MCP──▶│  · one API behind GUI, CLI and MCP         │
                  │  · registry (engines, hosts, GPUs, runs)   │
                  │  · log store + index  · tune jobs          │
                  └───────────────▲────────────────────────────┘
