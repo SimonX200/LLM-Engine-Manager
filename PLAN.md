@@ -1,0 +1,429 @@
+# PLAN — LLM Engine Manager
+
+Status: **design, pre-implementation** · 2026-12-23 · English · working title `lem` (rename welcome)
+
+## 1. Goal
+
+Turn the Strata-specific server/runtime layer into a **generic manager for arbitrary LLM engines**.
+
+Required outcome:
+
+1. Support and manage any LLM engine, not only Strata.
+2. Parameters and ENV variables of an engine editable through a GUI, and **versioned** through a local git repository.
+3. Monitoring logs kept **versioned together with the configs** (parameters + env), and identifiable — a log is always attributable to the config that produced it.
+4. History is **browsable** (revisions, diffs, past runs).
+5. **Direct links via URL** to engines, models, history and live status.
+6. **Management of the GPUs assigned per engine**, plus **load/unload** of models.
+7. A **server** that persists all of this, and a **bridge** that runs per engine in the workload (e.g. inside a k3s deployment) and is **light weight**.
+8. **All logs get timestamps**, even when the engine itself writes none.
+9. The bridge **receives its engine config from the server and persists it**. That config is authored in the server GUI or handed to the server by other means (API, CLI, file import, git).
+10. **No code per engine.** Not in the bridge, not in the server. An engine is fully described by declarative data.
+11. **Everything extracted from engine logs is configured, not coded** — timestamps, levels, error detection, structured fields, metrics.
+
+Requirements 9–11 are the ones that decide the architecture: the engine-facing half of the system is a
+**configuration interpreter**, not a set of plugins.
+
+## 2. Non-goals (v1)
+
+- Not an inference server, not a router/proxy in the request path. Traffic may go straight to the engine.
+- No multi-tenant accounts, no organisation/RBAC model. Owner-local, single trust domain, like the Strata management bridge today.
+- No cluster autoscaler, no general container platform. k3s is a *supported deployment target*, not a dependency.
+- No reimplementation of engine-specific tuning (expert caches, layer splits, quantisation choices). Those are parameters a definition exposes.
+- **No embedded scripting** (Lua/JS/WASM) in v1. If regex + field extraction + declarative actions cannot describe an engine, that engine is out of scope for v1 and gets recorded as such (§11).
+
+## 3. Existing ground to reuse
+
+The Strata workspace already contains the primitives this project generalises, so the plan reuses their ideas rather than inventing them:
+
+| Existing | What it proves | How it is reused |
+| --- | --- | --- |
+| `Strata/terminal/strata-<model>.json` | A run config is already declarative: `exe`, `args`, `cwd`, `port`, `gpu`, `model_name`, `vision` | Becomes the canonical engine-desired-state document |
+| `strata-<model>.json` + `strata-<model>.log` side by side | Config and log already co-located, but only by filename convention | Replaced by an explicit commit binding |
+| `Strata-Tools/strata_engine_deploy.sh` | Rollout with per-service `CHANGELOG.md`, sha256 of old/new binary, timestamped backup folder, rollback command | Generalised into "every change is a committed record with hashes" |
+| `terminal/strata_control/` (`gpu_roles.py`, `gpu_fit.py`, `components.py`, `discovery.py`, `childenv.py`) | GPU roles, fit checks, discovery and child-env construction are solved problems — but hardcoded per engine | Extracted into the definition schema + host inventory. That Python is a **spec source for the data model**, never linked from the manager |
+| Log lines with `[strata] 2026-12-11 17:18:11` beside lines with no timestamp at all | One engine emits mixed timestamp discipline in a single stream | Proves extraction needs per-rule matching with an ingest fallback, not one global format |
+| `docs/MANAGEMENT_PROTOCOL.md` | One-shot JSON stdin/stdout management bridge with plan/execute split, revision ids, owner/instance identity | Adopted: **plan → execute** for every mutating action, plus optimistic revision checks |
+| k3s pods with `hostPath` run trees and the `services` namespace | Engine runs in a pod; a rollout is a file copy plus `kubectl rollout restart` | Bridge runs as a sidecar in the same pod; the server triggers restarts through the bridge, not through kubectl |
+
+## 4. Components
+
+### 4.1 Server (`lem-server`)
+
+Stateful. One per host or one per cluster. Responsibilities:
+
+- **Definition store**: the engine definitions (§4.3), git-versioned, validated, served to bridges.
+- **Config store**: a **local git repository** is the source of truth for desired state (§5).
+- **Registry**: hosts, engines, models, GPU inventory, allocation table, run records.
+- **Run/log store**: append-only artifact store for timestamped JSONL logs, plus the index that makes them searchable.
+- **API + UI**: HTTP JSON API and a static web UI; the API is the only way in, so CLI and UI stay equivalent.
+- **Scheduler-lite**: decides *which* bridge owns *which* engine; no general container scheduling.
+- **Allocator**: hands out GPUs per engine with policy (`exclusive`, `shared`, `count`, `uuid`, `min_free_mib`).
+
+Persistence split: git holds **desired state + records**, an embedded key-value store (SQLite or sled-like)
+holds **observed state and the index** (live telemetry, last-seen, log offsets, GPU measurements). Observed
+state is rebuildable from bridge reports; desired state never is, which is why it lives in git.
+
+### 4.2 Bridge (`lem-bridge`)
+
+Runs **once per engine**, next to it. Constraints: static binary, no runtime install, no shell on the hot path,
+low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts and no privileged mode.
+
+**Contains zero engine knowledge.** Its behaviour is fully determined by the bundle it was given (§4.4):
+
+- Connects **outbound only** to the server (WebSocket or gRPC stream; NATS also acceptable) with reconnect + local buffering.
+- **Receives, validates and persists** that bundle, then stays self-sufficient: it renders argv/env and supervises
+  the engine from the on-disk copy even if the server never answers again.
+- **Spawns** the engine: argv array built from the definition's template, env map, cwd, user, ulimits, optional cgroup memory limit.
+- **Supervises**: start/stop/restart, graceful drain, kill-after-timeout, restart-with-backoff, crash classification by exit signal.
+- **Reads stdout+stderr** line by line, assigns timestamps (§6), applies the extraction spec (§7), writes local JSONL, forwards.
+- **Telemetry**: process RSS, HTTP poll of the engine's metrics/health path, GPU util/VRAM/temperature/power.
+- **Actions**: `load`, `unload`, `restart`, `stop`, `collect-evidence`, each mapped declaratively in the definition.
+- **Reports drift**: returns the argv/env it actually launched so the server can compare against what it sent.
+- Owns nothing durable beyond a local WAL and its config copy, so logs survive a server outage and replay by run id.
+
+Size target: `bridge < 15 MB static binary`, `p95 idle CPU < 0.5 %`, `log throughput ≥ 5 MB/s` per engine.
+
+### 4.3 Engine definition — the only per-engine thing, and it is data
+
+One definition object, git-versioned, referenced by every engine instance that uses it. No code, no plugins, no scripts.
+
+```
+definitions/strata/
+├── definition.toml      identity, argv template, arg schema, env schema, capabilities
+├── probe.toml           readiness / liveness / metrics: path, method, expected, timeout, JSONPath of value
+├── extract.toml         how to read the engine's log: timestamp, level, fields, errors, metrics, noise
+└── actions.toml         load / unload / restart → HTTP call, signal, or restart; each with a success test
+```
+
+`definition.toml`:
+
+```toml
+[id]
+name = "strata"
+version = 4                      # bumped by the server on every accepted edit
+
+[launch]
+exe = "{{ cfg.exe }}"            # template over the schema below; no code in template expressions
+args = ["--serve", "{{ each args }}"]
+cwd = "{{ cfg.cwd }}"
+env_file = "{{ cfg.env_file }}"
+pid_match = "strata --serve"     # lets the bridge re-adopt an engine it did not start
+
+[[schema.args]]
+name = "--max-context"
+type = "int"
+unit = "tokens"
+min = 2048
+max = 1048576
+default = 131072
+hot = false                      # true ⇒ applyable without restart
+help = "from --help: --max-context N"
+
+[[schema.env]]
+name = "STRATA_SM86_PERF"
+type = "bool"
+default = true
+secret = false
+```
+
+`extract.toml` (§7) and `probe.toml` follow the same rule: named patterns, matched by regex or JSONPath, never by code.
+
+**Capability flags** drive what the UI offers, and they are asserted, not assumed: `supports_load`,
+`supports_unload`, `hot_args`, `multi_gpu`, `metrics_format = "prometheus" | "json" | "none"`,
+`log_format = "mixed" | "plain"`. A probe can *verify* a flag at startup and report `capability_mismatch`
+instead of the UI silently offering a button that does nothing.
+
+### 4.4 Config delivery and bridge persistence (requirement 9)
+
+The unit that travels from server to bridge is a **bundle**:
+
+```
+bundle = { definition(rev), desired_config(rev), extraction_spec(rev), model refs, gpu allocation, policy }
+```
+
+- **Authoring paths, all equivalent**: GUI form → `POST/PATCH /engines/{id}`; `lem set` CLI; file import
+  (`lem import file.toml`); or a commit pushed into the store. Every path ends in the same committed object.
+- **Pull or push**: the server pushes a new bundle on commit; the bridge also pulls on connect by its engine id.
+  Either way the bridge validates against the definition schema **before** applying.
+- **Persisted at**: `<bridge-state>/engines/<engine-id>/bundle.json` (canonical, atomic write + fsync),
+  `…/bundle.prev.json`, `…/rendered.argv.json`, `…/wal/*.jsonl`. The copy is a *cache* and never edited on the
+  bridge — git is authoritative, so a diverged cache is detected and reported as drift.
+- **Boot policy**: bridge starts → loads its persisted bundle → launches the engine after `start_delay_s`
+  **without waiting for the server**, so a pod restart is never gated on server availability.
+- **Update policy**: fetch new revision → validate → apply per the definition's `apply` policy — `hot`
+  (reload call), `on_restart`, or `manual` (park it, show a badge, wait for a human).
+- **Offline**: engine keeps running, logs buffer in the WAL, the persisted bundle stays. On reconnect the bridge
+  replays by run id (idempotent, deduped by `(run_id, seq)`) and the server reconciles revisions, reporting
+  `bridge_behind`, `bridge_ahead` or `in_sync` per engine.
+- **Integrity**: bundles are content-addressed (sha256) and the running revision is reported in every status
+  frame, so "the GUI says X, the process runs Y" becomes a visible state instead of a mystery.
+
+## 5. Versioning model (git as the source of truth)
+
+One git repository per **namespace** (default: one per host cluster, `lem/manager`). Layout:
+
+```
+definitions/<name>/definition.toml          # engine-independent-of-instance, revisioned
+engines/<engine-id>/
+├── desired.toml                            # the ONLY mutable file for this engine instance
+├── history/
+│   ├── index.jsonl                         # one line per run, appended by the server
+│   └── runs/<run-id>/meta.json             # what ran, when, where, on which GPUs
+├── artifacts/
+│   └── <run-id>/engine.jsonl.gz            # committed for keep=true runs only (§5.3)
+└── notes/                                  # operator findings, "this revision is the good one"
+```
+
+`desired.toml` holds `definition = { name, revision }`, identity (`id`, `host`), the argv/`args` map, an `env`
+map, `model` reference, `gpus` request, restart/unload policy, and a `revision` field the server maintains.
+
+### 5.1 Commit rules
+
+- Any GUI/API mutation → **one commit** with `engine_id`, actor, free-text reason, and `Lem-Revision: <16 hex>`.
+- **A definition edit is also one commit**, tagged `Lem-Definition: <name>@<rev>`, and the server lists the
+  engines that must be re-pushed or restarted because of it — a schema change is an operational event.
+- Env values are committed **as written**. A secret is stored as `env_file: <path>` or `secret: <name>`, never
+  plaintext; plaintext never enters git, the API response, or the log.
+- **Run record commit**: on start, append `history/index.jsonl` with a record binding
+  `run_id ↔ config_rev ↔ definition_rev ↔ engine build sha256 ↔ model sha256 ↔ GPUs ↔ started_at`.
+- **Run close commit**: on stop, append `exit_code`, `ended_at`, crash class, artifact reference. Full log bytes
+  go into git only for `keep=true` runs (§5.3).
+- No force-push, no history rewrite, no rebase. Branch = environment, tag = released config.
+
+This is what makes requirement 3 true: a log line is identifiable because its run id is in a commit whose parent
+chain contains exactly the config **and the extraction spec** that were in force for it.
+
+### 5.2 Why the definition revision belongs in the run record
+
+Logs are interpreted, not raw-only: level, error-ness and metrics all come from rules that get improved over
+time. Recording `definition_rev` per run makes it possible to (a) re-render an old run with newer rules as an
+explicit re-parse, and (b) know whether "no errors in that run" was true or just an older regex. The raw line is
+always stored, so re-parsing is safe and never loses information.
+
+### 5.3 Log growth
+
+Logs are kept always (requirement 3 says *always*, not *until it is inconvenient*):
+
+- Hot: local JSONL on the bridge, rotated by size, gzipped.
+- Indexed: server keeps line offsets per run plus the extracted structured events; the index is rebuildable from artifacts.
+- Committed: **every** run's `meta.json` and both revisions in git; **full log bytes** in git for runs that are
+  pinned, annotated, crashed, or whose output differs from the previous run of the same revision
+  (`first_good`/`first_bad` heuristic). Everything else stays in the artifact store, referenced by sha256 from
+  git. The repo stays cloneable in seconds while every line remains reachable from a commit.
+
+Open decision (§14): git-lfs vs. plain blobs vs. external artifact store referenced by hash.
+
+## 6. Log timestamps at ingest (requirement 8)
+
+The bridge is the **only** place a line enters the system, so ordering is decided once, at ingest:
+
+1. Read raw bytes → split on `\n`; honour `\r` rewrites — a same-line carriage-return update (progress bars,
+   tput redraws) becomes an `update` event with the same `seq` instead of 400 log lines.
+2. Assign `ingest_ts` (UTC RFC 3339, ms), `mono_ns`, and a per-run monotonic `seq`. `seq` is the tie-breaker;
+   `ingest_ts` alone is not trusted for ordering.
+3. Ask the extraction spec (§7) whether the line carries a native timestamp; if yes store `ts_native` and the
+   matched format name, and use `ts_native` for display and range queries.
+4. If no rule matched, the effective timestamp is `ingest_ts`, recorded as `ts_source: "ingest"`.
+5. Never rewrite the engine's text: store `raw` plus derived fields, so rules can improve without losing bytes.
+
+Also at ingest: a line-length cap with an explicit `[truncated N bytes]`, a hard cap per run (`max_log_bytes`)
+with rotation, and a **gap marker** — if the reader produced nothing for `heartbeat_s`, emit
+`{"level":"gap","idle_s":N}`, so a silent 40 s during a 55 GiB model load is visible rather than looking like a
+dead log. Every record carries `run_id`, `engine_id`, `config_rev`, `definition_rev`, `seq`, `ingest_ts`, so an
+exported or committed log still self-describes its provenance.
+
+## 7. Declarative log & metric extraction (requirements 10 + 11)
+
+One spec, evaluated by the bridge (cheap subset, per line, in rule order) and re-evaluated by the server on
+re-parse. The full vocabulary:
+
+| Block | Purpose | Expressible as |
+| --- | --- | --- |
+| `[timestamp.<name>]` | recognise native timestamps | `regex` with named groups, or `format` layout, `at = "start" \| "anywhere"`, `tz`, `date_from` |
+| `[level.<name>]` | map text → level | `regex`, `value_map = { "WARNING" = "warn" }`, `default_level` |
+| `[field.<name>]` | pull typed fields out of a line | `regex` named groups, `key_value = true` for `k=v` runs, `json_path` for JSON logs, `type` |
+| `[error.<name>]` | what counts as an error | `any_of` regexes, `unless` regexes, `require_level`, `sticky_s` (fold a traceback into one event) |
+| `[event.<name>]` | lifecycle facts | regex → named event, e.g. `model_loaded`, `oom`, `engine_crash`, with captured `fields` |
+| `[metric.<name>]` | numbers to plot | `regex` + `capture` + `name`, or `metrics_format = "prometheus"` with a `select` list, `unit`, `role` |
+| `[noise.<name>]` | drop or fold repetitive spam | `dedupe_prefix` + `collapse_within_s`, `ignore_regex`, `sample_every_n` |
+| `[redact.<name>]` | keep secrets out of logs | `replace_regex` → `"[redacted]"`, applied before forwarding and before committing |
+| `[multiline]` | join stack traces / wrapped lines | `continue_when` regex (indent, `Caused by:`), `max_lines` |
+
+Example, real-shaped:
+
+```toml
+[timestamp.native]
+regex = '^(?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2})'
+at = "anywhere"
+
+[timestamp.hhmmss]
+regex = '^(?P<stamp>\d{2}:\d{2}:\d{2}\.\d{3})'
+format = "%H:%M:%S%.3f"
+date_from = "run_start"          # engine prints time only ⇒ the date comes from the run's start day
+
+[level.default]
+regex = '\b(?P<level>DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b'
+value_map = { WARNING = "warn", FATAL = "error" }
+default_level = "info"
+
+[error.oom]
+any_of = ['CUDA\d out of memory', 'short of GPU memory', 'std::bad_alloc']
+event = "oom"
+
+[event.model_loaded]
+regex = 'loaded in (?P<seconds>\d+\.\d+) s'
+fields = { seconds = "float" }
+
+[metric.vram]
+regex = 'VRAM usage: (?P<used_gib>\d+\.\d+) / (?P<total_gib>\d+\.\d+)'
+name = "vram_used_gib"
+unit = "GiB"
+role = "gauge"
+
+[noise.progress]
+dedupe_prefix = "load: "
+collapse_within_s = 5
+```
+
+**The authoring affordance is what makes "no code" tolerable in practice:** the definition editor has a
+*preview* pane. Paste lines, or use *capture N lines from the running engine*, and the UI shows the parse result
+per line (timestamp source, level, fields, which rules matched) before anything is committed. On commit the
+server can **replay the new spec against the last run's stored raw lines** and diff "before vs. after" — so a
+regex change gets reviewed like a code change, without being code.
+
+**Coverage floor, not a nice-to-have:** if nothing matches, the line is still stored, timestamped, searchable and
+counted. Extraction is an enhancement; it can never be the reason a log line is lost.
+
+## 8. URLs and GUI
+
+Routes (SPA, all state in the URL, every view linkable and shareable):
+
+```
+/                       overview: engines × hosts × GPUs, anything red on top
+/engines
+/engines/{id}
+/engines/{id}/live      log tail + telemetry, follows a run, "pause" stops following
+/engines/{id}/config    form from the definition schema; env table; diff before commit
+/engines/{id}/history?since=&until=&run=
+/engines/{id}/history/{rev}
+/engines/{id}/runs/{run_id}     log of one run, its config, its GPUs, its exit
+/engines/{id}/compare?from=&to=
+/models/{model_id}
+/hosts/{host}/gpus
+/definitions
+/definitions/{name}     schema, probe, extraction spec, preview pane, which engines use it
+/search?q=              log search across runs
+```
+
+GUI musts, all reachable by URL: live status with per-engine state (`stopped`, `starting`, `ready`, `draining`,
+`crash-loop`, `unloaded`), GPU view per engine and per host, config editor with schema validation and
+**pre-commit diff**, history browser with revision graph, log viewer with a per-line timestamp-source indicator
+(`native` vs `ingest`) and jump-to-run, load/unload/restart buttons behind a confirm step that shows the plan,
+and a definition editor with the extraction preview of §7.
+
+Deep links carry the anchor the user needs to come back to: a line number, a byte offset, or a `ts=` filter, so
+"look at this error" is one paste.
+
+## 9. GPU management and load/unload
+
+- **Inventory** per host from NVML / AMD SMI / sysfs, plus CPU/NUMA/RAM. Reported by the bridge, cached by the
+  server, with a `stale` flag; UUIDs are the stable identifier, bus ids are not.
+- **Request** in `desired.toml`: `gpus = { count = 2 }`, or `{ uuids = [...] }`, or
+  `{ match = { min_free_mib = 20480 } }`.
+- **Policy**: `exclusive` (default for serving), `shared` (co-tenancy with observed VRAM accounting), `pin` (fixed uuids).
+- **Fit check before start**: needs ≈ model bytes on disk × quant factor + KV cache for the configured context +
+  graph/buffer reserve, compared against free VRAM now and the observed peak of previous runs of the same model.
+  Refuse with a reason and offer the fix (fewer layers on GPU, smaller context, second card).
+- **Observation**: measured peak VRAM/util per run against the estimate — the estimate improves from real runs,
+  which is what the Strata `gpu_fit` tooling has always wanted.
+- **`load`**: put the model in memory/VRAM and be ready before the first request; report the seconds it took,
+  captured as the `model_loaded` event of §7 — a measured number, not a guess.
+- **`unload`**: graceful drain → release → keep idle or stop, per policy. Always reversible, always a history event.
+- **Contention**: the server serialises unload/load across engines sharing a GPU and refuses a load that would
+  evict an engine marked `pinned`.
+
+## 10. Applying config changes
+
+Two paths, both explicit in the UI:
+
+1. **Hot apply** for args marked `hot` — the bridge calls the engine's reload endpoint, as declared in `actions.toml`.
+2. **Restart apply** otherwise — the plan shows drain time, reload cost and the exact rollback (`git revert` of
+   the revision, then restart), following Strata's `runtime.restart` semantics (`wait_s` ≠ how long the owner
+   takes; `last_teardown_s` is information, never a bound).
+
+The rendered argv/env is reported back by the bridge and compared with what the server sent; a mismatch is a
+`drift` event, surfaced on the engine page instead of being swallowed.
+
+## 11. The "no engine code" rule, and its honest limits
+
+Rule: **no engine name appears in core code.** CI enforces it — a grep for known engine identifiers over `src/`
+fails the build, and every engine-specific fixture in tests comes from `definitions/`.
+
+Escape hatches, ordered by preference, all of them still declarative:
+
+| Need | Declarative answer |
+| --- | --- |
+| Weird argv ordering / repeated flags | argv template with `each args` / `repeat` in the definition |
+| Health or load state the engine only prints | `probe.toml` regex over a captured log window, or `[event.*]` |
+| Load/unload with no API | `actions.toml` → signal (`SIGUSR1`), or restart plus a warm-up request |
+| A value the engine wants as a file | `env_file` / `write_file` step in the definition (path + content template, no interpreter) |
+| Metrics the engine has no endpoint for | `[metric.*]` regex over stdout |
+| Something genuinely unparseable today | Store raw. It stays timestamped, searchable and attributable; add the rule later — a config commit, not a release |
+
+Accepted consequence: an engine that needs bespoke logic is **not supported in v1**. It is recorded in
+`docs/UNSUPPORTED.md` with the reason, rather than paid for with a plugin API. If more power is ever needed, the
+decision point is a sandboxed expression language inside the bridge, deliberately scoped — and that becomes a
+plan, not a patch.
+
+## 12. Milestones
+
+| # | Deliverable | Acceptance |
+| --- | --- | --- |
+| **M0** | Spike: bridge-shaped line reader over a real Strata log, git record for one run | Every line has `seq` + `ingest_ts`; native timestamps detected purely from a spec file; run record commit links log ↔ config_rev ↔ definition_rev |
+| **M1** | Config store: `definition.toml` + `desired.toml`, commit-on-change, revision ids, revert | Edit 3 args + 2 env vars + 1 extraction rule; `git log` explains each change |
+| **M2** | Bridge v1: bundle receive + persist + validate, spawn/supervise/stop, JSONL logs, WAL replay, telemetry | Server offline 5 min: engine unaffected, bridge boots from its persisted bundle, no log loss, replays on reconnect |
+| **M3** | Extraction engine (§7) + preview + re-parse-and-diff | A new `error.oom` regex is authored, previewed, committed and re-run over a past run without touching bridge code |
+| **M4** | API + web UI: overview, engine page, live view, config form from schema, deep links | Every view openable by URL and reproducible in a fresh browser |
+| **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
+| **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
+| **M7** | GPU allocator + load/unload actions | Two engines share one card under `shared`; a `count = 2` start is refused with the reason when VRAM is short |
+| **M8** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed |
+| **M9** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth token, docs | Fresh machine → working manager in one script, ≤ 30 min |
+
+Each milestone ends with a demo against a **real** engine under real load, not a mock.
+
+## 13. Working agreements
+
+- Engine-agnostic means the core has **no engine knowledge at all**: definitions are data, loaded, validated, versioned.
+- **No mutating action without a plan step; no plan step without a printed rollback.**
+- Everything visible in the GUI exists in the API and in the CLI.
+- The bridge's persisted bundle is a cache; git is authoritative. Any divergence is drift, and drift is reported.
+- Logs are append-only artifacts; git is append-only history. Neither is edited after the fact.
+- Secrets stay out of git, out of argv when the definition can use a file instead, and out of log records via `[redact.*]`.
+- Raw log bytes are never lost to a parsing rule.
+- Language/stack fixed at M0 (§14); the bridge must stay one static binary either way.
+
+## 14. Open questions
+
+1. **Stack**: Go for both server and bridge, vs. Rust bridge + Go server. Decides M0 timing.
+2. **Transport**: HTTPS/WebSocket vs. gRPC stream vs. NATS (a `nats-server` is already in the fleet).
+3. **Artifact location**: git-lfs, plain git blobs, or an object store referenced by sha256 from git.
+4. **Bridge granularity**: one bridge per engine (simple, more processes) vs. one bridge owning N engines per pod.
+5. **Extraction grammar size**: keep the §7 table as the fixed vocabulary, or add a small expression language for conditions (`when level == "warn" and seconds > 60`)?
+6. **Definition governance**: can anyone commit a definition, or must a definition change pass an explicit `review` state before bridges receive it — the plan/execute pattern applied to data?
+7. **Hot reload reach**: how many target engines actually support it, or is restart-with-fast-reload good enough?
+8. **Model files**: manage weights too (download, dedupe, hash, pin) or only reference existing paths in v1?
+9. **Naming**: `LLM Engine Manager` is a working title; the CLI still needs a short name.
+
+## 15. First concrete step
+
+M0, one afternoon, no scaffolding:
+
+1. Take one existing deployment config (`strata-<model>.json`) and its `.log`.
+2. Write the bridge line reader against the live stdout of that engine; emit JSONL with `seq` + `ingest_ts` + `ts_native` + `ts_source`.
+3. Describe that engine in **one** `definition.toml` + `extract.toml` pair — including its mixed timestamp formats, its OOM wording and a VRAM metric.
+4. Push the bundle to the bridge, persist it, kill the server, restart the bridge, and confirm the engine returns from the cached copy.
+5. `git init` the store, commit the definition and the config, commit the run record referencing the JSONL by sha256.
+6. Prove the two failure cases: an engine that writes no timestamps at all, and a log that goes silent for 60 s.
+
+If step 6's output is pleasant to read afterwards, the rest of the plan is worth building.
