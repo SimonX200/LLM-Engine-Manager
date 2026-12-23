@@ -162,6 +162,19 @@ bundle = { definition(rev), desired_config(rev), extraction_spec(rev), model ref
   bridge — git is authoritative, so a diverged cache is detected and reported as drift.
 - **Boot policy**: bridge starts → loads its persisted bundle → launches the engine after `start_delay_s`
   **without waiting for the server**, so a pod restart is never gated on server availability.
+- **Secrets stay references, also offline**: `bundle.json` never contains a resolved value — only
+  `secret: <name>` or `env_file: <path>`. On boot the bridge resolves `secret: <name>` locally from a read-only
+  mounted directory `<bridge-secrets>/<name>` (mode `0400`), so requirement 9 (self-sufficient offline boot) and
+  requirement "no plaintext in git" hold at the same time instead of cancelling each other out.
+- **A missing secret is a refusal, never an empty string**: no file for `secret: <name>` ⇒ `missing_secret`,
+  reported as the state `waiting_for_secret` (not a crash-loop — the backoff would hide the one useful message),
+  and it is the only thing the bridge waits for.
+- **Rendered argv is redacted too**: `rendered.argv.json` and every status frame carry the reference, not the
+  value. Values are additionally scrubbed from log records by the bridge itself, independent of whether the
+  definition's `[redact.*]` rules happen to catch them.
+- **`env_file` / secret paths are contained**: resolution is restricted to the configured roots
+  (`<bridge-secrets>`, declared `env_file` dirs); escaping them is a validation error at commit, not a
+  path-traversal surprise at spawn.
 - **Update policy**: fetch new revision → validate → apply per the definition's `apply` policy — `hot`
   (reload call), `on_restart`, or `manual` (park it, show a badge, wait for a human).
 - **Offline**: engine keeps running, logs buffer in the WAL, the persisted bundle stays. On reconnect the bridge
@@ -242,12 +255,18 @@ Logs are kept always (requirement 3 says *always*, not *until it is inconvenient
 
 - Hot: local JSONL on the bridge, rotated by size, gzipped.
 - Indexed: server keeps line offsets per run plus the extracted structured events; the index is rebuildable from artifacts.
-- Committed: **every** run's `meta.json` and both revisions in git; **full log bytes** in git for runs that are
-  pinned, annotated, crashed, or whose output differs from the previous run of the same revision
-  (`first_good`/`first_bad` heuristic). Everything else stays in the artifact store, referenced by sha256 from
-  git. The repo stays cloneable in seconds while every line remains reachable from a commit.
+- In git: **every** run's `meta.json`, both revisions, and the **sha256 of its artifact**. Raw log bytes never
+  enter git (§15) — the clone stays seconds-fast at any retention, and an artifact is immutable by construction,
+  because its file name *is* its hash.
+- `keep = true` therefore means **never garbage-collected**, not "committed": pinned, annotated or crashed runs,
+  `first_good`/`first_bad` transitions, and every run a tune job scored with. Everything else is collected after
+  `retention_days`.
+- **The price of that trade, paid on purpose**: requirement 3 promises logs *forever*, and one artifact directory
+  is one disk failure away from breaking it. So `keep = true` artifacts are mirrored to a second root
+  (`artifact_mirrors`), verified by hash on read and after mirroring, and a run whose artifact cannot be found
+  stays visible as `artifact_missing` — never silently an empty log.
 
-Open decision (§15): git-lfs vs. plain blobs vs. external artifact store referenced by hash.
+Locked in §15: content-addressed external store, referenced from git by sha256 (no git-lfs, no log blobs).
 
 ## 6. Log timestamps at ingest (requirement 8)
 
@@ -394,6 +413,12 @@ cores alike. Placement is one decision, written as one commit and reported as on
 - **Packing stays honest**: after each run the observed peak replaces the estimate for that
   `(model, config_rev)`, and a bridge that peaked above its estimate gets its reservation raised. Nothing is
   packed into a card whose *observed* headroom is negative.
+- **First runs share a card one at a time**: at most one `first_run_uncertain` load may be in its warmup phase on
+  a given card; a second bridge that would land there waits for the first `model_loaded` (or its failure) and is
+  then re-placed against the now-measured reservation. Without this single flight, two bridges of the same model
+  each assume the card is theirs and both OOM — the one way a measured allocator can still be wrong twice. The
+  flight is per `(model, quant, context class)`, bounded by `first_run_wait_s` (afterwards: refuse, naming the
+  active first run), and it never waits behind a tune lease — the lease wins, the other bridge plans elsewhere.
 - **Refusal is arithmetic and actionable**: need, per-host free VRAM after reservations, where it almost fit,
   and the knobs — smaller context, fewer layers on GPU, `count = 2`, another host, unload a pinned bridge by name.
 - **Placement is visible**: the chosen card set, the ledger row it came from, and estimate vs. observed live on
@@ -415,9 +440,20 @@ pool the way VRAM is.
 - **Inventory** per host from sysfs topology (`online`, `core_id`, `thread_siblings`, `package`, NUMA node),
   plus the cgroup/cpuset mask, isolated cores and the OS reserve. Reported by the bridge next to the GPU
   inventory, cached by the server with the same `stale` flag.
-- **Request** in `desired.toml`: `cpu = { cores = 16, ht = "no" }`. `ht` is `no | yes | prefer | any`; absent ⇒
-  the definition default; `cores = 0` ⇒ no affinity at all. **The count is the operator's decision; the cores are
-  the server's.**
+- **Request** in `desired.toml`: `cpu = { cores = 16, ht = "no" }`. **`cores` always counts logical threads** —
+  exactly the length of the list handed to `taskset -c` — so the number cannot mean two things and matches what
+  the engine itself counts as threads. `ht` decides how those threads land on physical cores:
+
+  | `ht` | 16 requested | Meaning |
+  | --- | --- | --- |
+  | `"no"` | 16 threads on **16 distinct physical cores** | one sibling per core; the throughput-safe reading |
+  | `"yes"` | 16 threads on as few as **8 physical cores** | both siblings of a pair, if permitted |
+  | `"prefer"` | 16 threads, siblings used only when physical cores run out | scarcity answer, not a policy |
+  | `"any"` | 16 threads wherever they fit | allocator picks, and reports which |
+
+  Absent `ht` ⇒ the definition default; `cores = 0` ⇒ no affinity at all. **The count is the operator's decision;
+  the cores are the server's.** The GUI and MCP show both readings (`16 threads on ≥16 physical cores`), because
+  `cores = 16` on a 16-thread SMT host means something else again under `ht = "yes"`.
 - **HT policy**: sibling pairs come from topology. `no` hands out one thread per physical core. `yes` / `prefer`
   may hand out sibling threads — but only when (a) the host policy `allow_ht` is on **and** (b) the definition
   claims `threads_on_ht` (SMT-safe) or the operator explicitly set it on an instance. Without both, the allocator
@@ -441,7 +477,8 @@ pool the way VRAM is.
 - **Change semantics**: `cores` and `ht` are never hot. A placement change is a commit plus a planned restart, in
   the same plan that shows drain time and the rollback — nothing grows or shrinks live.
 - **Refusal is arithmetic**: "needs 16 physical cores, host `l40-1` has 22 free, but only 11 on socket 1 beside
-  CUDA1" — with the knobs, never a silent cross-socket placement.
+  CUDA1" — with the knobs, never a silent cross-socket placement. A physical-core shortage is named as exactly
+  that, with `ht = "prefer"` offered as the way to satisfy the same count on fewer cores.
 
 ## 10. Applying config changes
 
@@ -467,9 +504,16 @@ Escape hatches, ordered by preference, all of them still declarative:
 | Weird argv ordering / repeated flags | argv template with `each args` / `repeat` in the definition |
 | Health or load state the engine only prints | `probe.toml` regex over a captured log window, or `[event.*]` |
 | Load/unload with no API | `actions.toml` → signal (`SIGUSR1`), or restart plus a warm-up request |
-| A value the engine wants as a file | `env_file` / `write_file` step in the definition (path + content template, no interpreter) |
+| A value the engine wants as a file | `env_file` / `write_file` step in the definition (path + content template, plain substitution only, contained paths) |
 | Metrics the engine has no endpoint for | `[metric.*]` regex over stdout |
 | Something genuinely unparseable today | Store raw. It stays timestamped, searchable and attributable; add the rule later — a config commit, not a release |
+
+**One template grammar, everywhere.** The same restriction covers `launch.args`, `env_file` and `write_file`:
+substitution is a plain key lookup against the validated schema (`{{ cfg.<key> }}`, `{{ env.<key> }}`) plus
+exactly one structural construct, `{{ each <key> }}` for a validated list. Loops, conditionals, filters,
+arithmetic and function calls are rejected by schema validation at commit time — not discovered at 3 a.m. by a
+bridge that has to host a language. That boundary is the whole difference between "renders argv from data" and
+"embeds an interpreter", and §4.3's example is written to stay inside it.
 
 Accepted consequence: an engine that needs bespoke logic is **not supported in v1**. It is recorded in
 `docs/UNSUPPORTED.md` with the reason, rather than paid for with a plugin API. If more power is ever needed, the
@@ -570,6 +614,11 @@ MCP is a *rendering*. The **tool registry** is the truth: one table of tool reco
 JSON Schema input, output schema, `mutating`, `cost_class`, `requires_role`, `example` — and every door renders
 that same record: CLI subcommand and help, MCP `tools/list`, `tools.json`, OpenAPI, and `AGENTS.md`.
 
+Repo ↔ install mapping: the registry **code** is the source, `interface/tools.json` is its committed *rendering*
+in the store, and install lays out `<install>/share/lem/tools.json` beside the generated `AGENTS.md`, `TOOLS.md`
+and `tools/<name>` — default prefix `$HOME/.local`, system prefix `/opt/lem`. CI regenerates the rendering and
+fails unless it is byte-identical to `lem tools list --json` **and** to MCP `tools/list` (M8 in §13).
+
 Canonical location, one folder an agent can be pointed at and nothing else:
 
 ```
@@ -619,7 +668,7 @@ Two properties worth stating on their own:
 
 | # | Deliverable | Acceptance |
 | --- | --- | --- |
-| **M0** | Spike: bridge-shaped line reader over a real Strata log, git record for one run | Every line has `seq` + `ingest_ts`; native timestamps detected purely from a spec file; run record commit links log ↔ config_rev ↔ definition_rev |
+| **M0** | Spike: bridge-shaped line reader over a real Strata log, git record for one run (§18) | Every line has `seq` + `ingest_ts`; native timestamps detected purely from a spec file; run record commit links log ↔ config_rev ↔ definition_rev; 400 `\r` updates on one line produce one `seq` with `update` events; `qwen4-eval-a` and `qwen4-eval-b` run side by side on one definition and model with no path, index or status collision |
 | **M1** | Config store: `definition.toml` + `desired.toml`, commit-on-change, revision ids, revert | Edit 3 args + 2 env vars + 1 extraction rule; `git log` explains each change |
 | **M2** | Bridge v1: bundle receive + persist + validate, spawn/supervise/stop, JSONL logs, WAL replay, telemetry | Server offline 5 min: engine unaffected, bridge boots from its persisted bundle, no log loss, replays on reconnect |
 | **M3** | Extraction engine (§7) + preview + re-parse-and-diff | A new `error.oom` regex is authored, previewed, committed and re-run over a past run without touching bridge code |
@@ -648,30 +697,40 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Identity is the bridge name, never `(definition, model)`: two bridges that look alike are still two bridges, and `engine-17` is not a name.
 - Placement is one decision with one report: GPU VRAM and CPU cores are allocated together, justified by ledger rows, committed together and verified by the bridge (masks, reservations) rather than assumed.
 - The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
-- Language/stack fixed at M0 (§15); the bridge must stay one static binary either way.
+- Stack and transport are already locked (§15); the bridge stays one static binary either way.
 
-## 15. Open questions
+## 15. Locked decisions (v1)
 
-1. **Stack**: Go for both server and bridge, vs. Rust bridge + Go server. Decides M0 timing.
-2. **Transport**: HTTPS/WebSocket vs. gRPC stream vs. NATS (a `nats-server` is already in the fleet).
-3. **Artifact location**: git-lfs, plain git blobs, or an object store referenced by sha256 from git.
-4. **Bridge granularity**: one bridge per engine (simple, more processes) vs. one bridge owning N engines per pod.
-5. **Extraction grammar size**: keep the §7 table as the fixed vocabulary, or add a small expression language for conditions (`when level == "warn" and seconds > 60`)?
-6. **Definition governance**: can anyone commit a definition, or must a definition change pass an explicit `review` state before bridges receive it — the plan/execute pattern applied to data?
-7. **Hot reload reach**: how many target engines actually support it, or is restart-with-fast-reload good enough?
-8. **Model files**: manage weights too (download, dedupe, hash, pin) or only reference existing paths in v1?
-9. **Naming**: `LLM Engine Manager` is a working title; the CLI still needs a short name.
-10. **Tuner reach**: should a tune job be allowed to change `gpus` or the model reference, or only args/env marked `tunable` in v1?
-11. **MCP transport**: streamable HTTP with a scoped token, plus stdio for local one-shot use (the Strata `strata_mcp.py` pattern) — or one of the two?
-12. **Where the tool folder lives**: `$HOME/.local/share/lem`, a versioned `/opt/lem`, or a read-only mount into the agent's sandbox — and do per-tool skill folders earn more than one shared `AGENTS.md`?
-13. **Co-location cap**: a hard maximum of owners per card, or purely VRAM-driven packing (which could put ten 3B bridges on one card and hurt latency)?
-14. **Rename policy**: aliases kept forever, or retired after a grace period?
-15. **CPU oversubscription**: strictly exclusive cores, or an opt-in `sharing = "share"` for busy hosts (two bridges dividing one core set)?
-16. **Who owns the SMT claim**: `threads_on_ht` declared by the definition alone, or must the operator confirm it per instance before the allocator hands out siblings?
+Settled so M0 can start on Monday. Reversing one of these is a plan change with a reason, not a patch.
 
-## 16. First concrete step
+| Decision | Value | Why |
+| --- | --- | --- |
+| Stack | Go for server, bridge and CLI, `CGO_ENABLED=0`, one static binary per component; affinity via `golang.org/x/sys/unix` (`sched_setaffinity`) | One language across the system, trivial cross-compilation, and the bridge stays the small static binary §4.2 promised — no libc to carry into the pod |
+| Transport | HTTPS + WebSocket, the server is the only listener; no broker required | A bridge that needs a broker configured is a bridge that fails at 3 a.m. in a way nobody sees. The fleet's `nats-server` stays possible, never required |
+| Artifacts | Content-addressed external store `artifacts/<sha256[0:2]>/<sha256>.jsonl.gz`; git holds sha256 + metadata, never raw log bytes | Clone stays fast at any retention, artifacts become immutable by construction; the cost is an explicit backup duty (§5.3) |
+| Bridge granularity | One bridge per engine instance | Identity is the bridge name (§4.5); one process owning N engines would need N lifecycles, N WALs and N names, and one crash would take N engines down |
+| SMT | Two keys required: `threads_on_ht = true` in the definition **and** `allow_ht = true` in host policy | Same rule as every risky capability: nobody gets to be optimistic alone (§9.2) |
+| Interface | One registry, rendered; MCP is a subcommand (`lem mcp`), not a separate deployable | §12.5's whole claim is that exactly one description of the interface exists — a third binary to keep in step would contradict it |
+| Core meaning | `cpu.cores` = logical threads, `ht` decides the physical spread | A count that can mean two things is a bug waiting in every config (§9.2) |
 
-M0, one afternoon, no scaffolding:
+## 16. Open questions
+
+1. **Extraction grammar size**: keep the §7 table as the fixed vocabulary, or add a small expression language for conditions (`when level == "warn" and seconds > 60`)?
+2. **Definition governance**: can anyone commit a definition, or must a definition change pass an explicit `review` state before bridges receive it — the plan/execute pattern applied to data?
+3. **Hot reload reach**: how many target engines actually support it, or is restart-with-fast-reload good enough?
+4. **Model files**: manage weights too (download, dedupe, hash, pin) or only reference existing paths in v1?
+5. **Naming**: `LLM Engine Manager` is a working title; the CLI still needs a short name.
+6. **Tuner reach**: should a tune job be allowed to change `gpus`/`cpu` or the model reference, or only args/env marked `tunable` in v1?
+7. **Tool folder for sandboxes**: `$HOME/.local/share/lem`, `/opt/lem`, or a read-only mount into the agent's sandbox — and do per-tool skill folders earn more than one shared `AGENTS.md`?
+8. **Co-location cap**: a hard maximum of owners per card, or purely VRAM-driven packing (which could put ten 3B bridges on one card and hurt latency)?
+9. **Rename policy**: aliases kept forever, or retired after a grace period?
+10. **CPU oversubscription**: strictly exclusive cores, or an opt-in `sharing = "share"` for busy hosts (two bridges dividing one core set)?
+11. **Artifact durability**: how many mirror roots, on what media, and who is told when a `keep = true` artifact fails its hash check (§5.3)?
+
+## 17. First concrete step
+
+M0, one afternoon, no scaffolding. The directory the spike lives in is sketched in §18 — it is deliberately not
+scaffolding, just the few paths the checks below touch.
 
 1. Take one existing deployment config (`strata-<model>.json`) and its `.log`.
 2. Write the bridge line reader against the live stdout of that engine; emit JSONL with `seq` + `ingest_ts` + `ts_native` + `ts_source`.
@@ -682,3 +741,59 @@ M0, one afternoon, no scaffolding:
 7. Expose the store through a three-tool registry — `engines.list`, `config.get`, `logs.search` — and render it twice: as `lem` subcommands with a `tools.json` beside them, and as MCP `tools/list`. Answer the same real question about that run through both doors, before any write path exists. If the two descriptions ever differ, the registry is wrong.
 
 If step 6's output is pleasant to read afterwards, the rest of the plan is worth building.
+
+## 18. Appendix — M0 spike layout
+
+The smallest tree that still exercises the two claims the rest of the plan depends on: *a run is attributable to
+a committed config* and *one registry serves both doors*. Nothing here is scaffolding to keep.
+
+```text
+m0-spike/
+├── go.mod
+├── cmd/
+│   ├── lem/                 # CLI: engines.list, config.get, logs.search  +  `lem mcp` (stdio shim)
+│   └── lem-bridge/          # line reader, timestamping, bundle cache, supervise + restart
+├── internal/
+│   ├── registry/            # the tool registry: one table → CLI help, tools.json, MCP tools/list
+│   └── store/               # git + artifact access, shared by CLI and `lem mcp` so M0 cannot drift by design
+├── interface/
+│   └── tools.json           # committed rendering of the registry (§12.5)
+├── store/                   # `git init` here; ignored by the source repo (note below)
+│   ├── definitions/strata/
+│   │   ├── definition.toml
+│   │   └── extract.toml
+│   └── bridges/
+│       ├── qwen4-eval-a/
+│       │   ├── desired.toml
+│       │   └── history/
+│       │       ├── index.jsonl
+│       │       └── runs/<run-id>/meta.json
+│       └── qwen4-eval-b/    # same definition, same model — the duplicate case is a fixture, not an afterthought
+│           ├── desired.toml
+│           └── history/…
+├── artifacts/               # content-addressed; git references it by sha256 only (§5.3, §15)
+│   └── <sha256[0:2]>/<sha256>.jsonl.gz
+├── bridge-state/            # the bridge's own persistence (§4.4)
+│   └── bridges/<name>/
+│       ├── bundle.json
+│       ├── bundle.prev.json
+│       ├── rendered.argv.json   # references, never secret values (§4.4)
+│       └── wal/<run-id>.jsonl
+└── fixtures/
+    ├── strata-mixed.log     # lines with and without timestamps
+    ├── no-timestamps.log    # an engine that writes none at all
+    ├── cr-progress.log      # 400 `\r` updates on one line → one seq, many update events
+    └── silent-60s.sh        # a 60 s pause → gap marker
+```
+
+Three notes the tree itself cannot say:
+
+- **`store/`, `artifacts/` and `bridge-state/` are git-ignored by the source repo.** A nested git repository
+  inside the tree is a trap that springs on the first `git add -A`, and the run history would end up as a
+  submodule-shaped accident.
+- **`lem mcp` is a subcommand, not a fourth binary** (§15). In M0 there is no HTTP server yet: the CLI and the
+  MCP shim both call `internal/store`, which is what makes "the two descriptions cannot differ" a property of the
+  code rather than a promise of the test.
+- **Two bridge directories, not one.** `qwen4-eval-a` and `qwen4-eval-b` are there because the duplicate-instance
+  requirement (15) is the cheapest thing in this plan to break and the most expensive to notice later: same
+  definition, same model, and neither the store path, the index, the WAL nor the status may collide.
