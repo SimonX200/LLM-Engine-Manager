@@ -68,14 +68,14 @@ Stateful. One per host or one per cluster. Responsibilities:
 - **Scheduler-lite**: decides *which* bridge owns *which* engine; no general container scheduling.
 - **Allocator**: hands out GPUs per engine with policy (`exclusive`, `shared`, `count`, `uuid`, `min_free_mib`).
 
-Persistence split: git holds **desired state + records**, an embedded key-value store (SQLite or sled-like)
+Persistence split: git holds **desired state + records**, an embedded pure-Rust store (`redb` first, §15)
 holds **observed state and the index** (live telemetry, last-seen, log offsets, GPU measurements). Observed
 state is rebuildable from bridge reports; desired state never is, which is why it lives in git.
 
 ### 4.2 Bridge (`lem-bridge`)
 
-Runs **once per engine**, next to it. Constraints: static binary, no runtime install, no shell on the hot path,
-low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts and no privileged mode.
+Runs **once per engine**, next to it. Constraints: one static musl binary, no runtime install, no shell on the
+hot path, low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts and no privileged mode.
 
 **Contains zero engine knowledge.** Its behaviour is fully determined by the bundle it was given (§4.4):
 
@@ -91,7 +91,8 @@ low idle CPU, a few tens of MB RSS, works with `hostPath`-only mounts and no pri
 - **Reports drift**: returns the argv/env it actually launched so the server can compare against what it sent.
 - Owns nothing durable beyond a local WAL and its config copy, so logs survive a server outage and replay by run id.
 
-Size target: `bridge < 15 MB static binary`, `p95 idle CPU < 0.5 %`, `log throughput ≥ 5 MB/s` per engine.
+Size target: `bridge < 15 MB static binary` (musl, `regex-lite` for §7 rules), `p95 idle CPU < 0.5 %`,
+`log throughput ≥ 5 MB/s` per engine.
 
 ### 4.3 Engine definition — the only per-engine thing, and it is data
 
@@ -349,6 +350,13 @@ regex change gets reviewed like a code change, without being code.
 **Coverage floor, not a nice-to-have:** if nothing matches, the line is still stored, timestamped, searchable and
 counted. Extraction is an enhancement; it can never be the reason a log line is lost.
 
+**Pattern safety, because these rules are user input on a hot path.** Only finite-automata engines are allowed
+(§15), so a search is linear in `pattern size × line length` for *any* pattern, however pathological. Three
+concrete bounds make that real instead of rhetorical: a compiled-size limit per rule (`size_limit`, bounding
+`m`), the §6 line-length cap (bounding `n`), and `earliest(true)` through `regex-automata` for the iterator
+calls, whose worst case is otherwise `m·n²`. A rule that exceeds a limit is refused at commit with the number
+that broke — not discovered while an engine is pushing 400 MB/s of output through a bridge.
+
 ## 8. URLs and GUI
 
 Routes (SPA, all state in the URL, every view linkable and shareable). `{id}` is the bridge's **custom name**
@@ -395,7 +403,10 @@ cores alike. Placement is one decision, written as one commit and reported as on
 ### 9.1 GPU placement (requirements 6, 16)
 
 - **Inventory** per host from NVML / AMD SMI / sysfs, plus CPU/NUMA/RAM. Reported by the bridge, cached by the
-  server, with a `stale` flag; UUIDs are the stable identifier, bus ids are not.
+  server, with a `stale` flag; UUIDs are the stable identifier, bus ids are not. The vendor libraries are reached
+  through `libloading` (a dlopen of `libnvidia-ml` / the AMD equivalent), which is what keeps the no-cgo, no-libc
+  build of §15 true; when no library is present, the bridge falls back to `nvidia-smi -x -q` and sysfs and marks
+  the inventory `degraded` instead of pretending the numbers are complete.
 - **Request** in `desired.toml` asks for memory and a sharing rule, not a card:
   `gpus = { vram_mib = 14000, placement = "any" }`. Alternatives: `placement = "exclusive"`, `"pin"` with uuids,
   `"host"` with a host id, and `count = 2` when a model has to span cards.
@@ -466,8 +477,9 @@ pool the way VRAM is.
   the engine's threads touch host memory beside the card. If that socket cannot supply `cores`, the plan says so
   and offers the knobs: allow HT, fewer cores, a GPU on the other socket, or another host.
 - **Enforcement**: `launch.affinity = "taskset"` ⇒ the bridge prepends `taskset -c <cpulist>` to argv;
-  `"self"` ⇒ the bridge calls `sched_setaffinity(0, mask)` before exec (same mask, no `taskset` binary needed
-  inside a container); `"cpuset"` ⇒ the pod's cgroup cpuset is set and the bridge verifies what it inherited. The
+  `"self"` ⇒ the bridge calls `sched_setaffinity(0, mask)` before exec via `rustix` — a raw syscall, no libc, no
+  `taskset` binary needed inside a container; `"cpuset"` ⇒ the pod's cgroup cpuset is set and the bridge verifies
+  what it inherited. The
   **applied mask is reported back** and compared with what the server sent: a container that silently inherited a
   wider mask becomes drift, not a hidden assumption.
 - **Observation**: per-core CPU time of each bridge, its actual thread count against its allocated cores, and load
@@ -698,6 +710,7 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Placement is one decision with one report: GPU VRAM and CPU cores are allocated together, justified by ledger rows, committed together and verified by the bridge (masks, reservations) rather than assumed.
 - The objective is never in the tuner's hands: extraction rules, probes and metric definitions change only through review, and a tune job records the rule revision it was scored with.
 - Stack and transport are already locked (§15); the bridge stays one static binary either way.
+- No backtracking regex engine anywhere in the dependency tree (`cargo-deny`), and every extraction rule carries a compiled-size limit — a user pattern must never be able to cost more than linear time (§7, §15).
 
 ## 15. Locked decisions (v1)
 
@@ -705,7 +718,9 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 
 | Decision | Value | Why |
 | --- | --- | --- |
-| Stack | Go for server, bridge and CLI, `CGO_ENABLED=0`, one static binary per component; affinity via `golang.org/x/sys/unix` (`sched_setaffinity`) | One language across the system, trivial cross-compilation, and the bridge stays the small static binary §4.2 promised — no libc to carry into the pod |
+| Stack | Rust everywhere — server, bridge, CLI and `lem mcp` in one Cargo workspace; release targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, no libc, no C toolchain in the pod image | The static-small-binary constraints of §4.2 are Rust's home ground, GPU inventory works through `libloading` (dlopen) without cgo, and affinity is a raw syscall via `rustix` — while the one-language rule §12.5's single registry depends on stays intact |
+| Regex engine | Finite-automata only: `regex` on the server, `regex-lite` in the bridge; `fancy-regex` and any backtracking engine blocked by `cargo-deny` | Operator-supplied patterns run per line on a hot path, so linear time is a safety property, not a preference (§7). `regex-lite` buys the bridge its size and compile budget at a speed cost the ingest path can pay |
+| Observed-state store | Pure-Rust embedded store (`redb` first, `sled` as fallback); no bundled SQLite | `rusqlite` would compile C and pull a C toolchain into every cross-build, for a store that is rebuildable cache data (§4.1) |
 | Transport | HTTPS + WebSocket, the server is the only listener; no broker required | A bridge that needs a broker configured is a bridge that fails at 3 a.m. in a way nobody sees. The fleet's `nats-server` stays possible, never required |
 | Artifacts | Content-addressed external store `artifacts/<sha256[0:2]>/<sha256>.jsonl.gz`; git holds sha256 + metadata, never raw log bytes | Clone stays fast at any retention, artifacts become immutable by construction; the cost is an explicit backup duty (§5.3) |
 | Bridge granularity | One bridge per engine instance | Identity is the bridge name (§4.5); one process owning N engines would need N lifecycles, N WALs and N names, and one crash would take N engines down |
@@ -749,13 +764,14 @@ a committed config* and *one registry serves both doors*. Nothing here is scaffo
 
 ```text
 m0-spike/
-├── go.mod
-├── cmd/
+├── Cargo.toml               # one workspace: CLI, bridge, registry, store
+├── .cargo/config.toml       # musl target + static linker flags
+├── deny.toml                # cargo-deny: no backtracking regex engine (§7, §15)
+├── crates/
 │   ├── lem/                 # CLI: engines.list, config.get, logs.search  +  `lem mcp` (stdio shim)
-│   └── lem-bridge/          # line reader, timestamping, bundle cache, supervise + restart
-├── internal/
-│   ├── registry/            # the tool registry: one table → CLI help, tools.json, MCP tools/list
-│   └── store/               # git + artifact access, shared by CLI and `lem mcp` so M0 cannot drift by design
+│   ├── lem-bridge/          # line reader, timestamping, bundle cache, supervise + restart
+│   ├── lem-registry/        # the tool registry: one table → CLI help, tools.json, MCP tools/list
+│   └── lem-store/           # git + artifact access, shared by CLI and `lem mcp` so M0 cannot drift by design
 ├── interface/
 │   └── tools.json           # committed rendering of the registry (§12.5)
 ├── store/                   # `git init` here; ignored by the source repo (note below)
@@ -792,7 +808,7 @@ Three notes the tree itself cannot say:
   inside the tree is a trap that springs on the first `git add -A`, and the run history would end up as a
   submodule-shaped accident.
 - **`lem mcp` is a subcommand, not a fourth binary** (§15). In M0 there is no HTTP server yet: the CLI and the
-  MCP shim both call `internal/store`, which is what makes "the two descriptions cannot differ" a property of the
+  MCP shim both call `lem-store`, which is what makes "the two descriptions cannot differ" a property of the
   code rather than a promise of the test.
 - **Two bridge directories, not one.** `qwen4-eval-a` and `qwen4-eval-b` are there because the duplicate-instance
   requirement (15) is the cheapest thing in this plan to break and the most expensive to notice later: same
