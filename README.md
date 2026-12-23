@@ -52,6 +52,9 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   and every host runs an **arbiter** that owns the ledger for its own GPUs and cores. A placement is reserved,
   committed once the engine really started, and fenced by an epoch — so a restarted arbiter cannot hand out cards
   that are already busy, and losing the server never stops a running engine.
+- **Set up once, then only commits.** On k3s the cluster gets three objects — server, operator, and a node-agent
+  DaemonSet — plus one `lem host enroll` per machine. Every engine after that is added by a commit: no new
+  Deployment, no ConfigMap, no Secret, no `kubectl`.
 - **You can see what the hardware is doing.** Per bridge: its own VRAM and CPU time. Per GPU and host — read by
   one sampler per device, the arbiter: power draw and total energy, clocks and *why* they were throttled, PCIe and
   NVLink throughput, GPU memory-busy where the hardware reports it, host package power and pressure stall
@@ -126,6 +129,7 @@ one of them knows anything about a specific engine.
 - **Arbiter** — one per host, and the **only writer of that host's GPU, VRAM and CPU-core ledger**. The server asks
   for a grant; the arbiter answers with cards, cores and an epoch — or refuses with the numbers behind it. Two
   engines can never be booked into the same memory, because two processes never decide about the same machine.
+  On k3s the arbiter and its bridges share one node-agent pod (§Setup on k3s).
 - **Bridge** — the stateless-by-design part. A single small binary with **no engine knowledge built in**: it
   runs whatever the definition describes, next to the engine — as a sidecar container in the same k3s pod, as
   a systemd unit, or as a plain child process. It dials out, so it needs no inbound port and can sit behind NAT.
@@ -146,6 +150,37 @@ one of them knows anything about a specific engine.
 
 A new engine is therefore a data entry, and the same rule applies when an engine project renames a flag or
 changes its log format: edit the definition, commit, done.
+
+## Setup on k3s
+
+Three objects for the whole cluster — and then never again:
+
+| Object | Role |
+| --- | --- |
+| `lem-server` | control plane: git store, API, UI, scheduler-lite, the only listener |
+| `lem-operator` | renders from git whatever the cluster needs — **no CRDs**, because git already is the API |
+| `lem-node` DaemonSet | one per host: that host's **arbiter** plus one supervised bridge process per engine placed there |
+
+`lem host enroll --name l40-1` prints the single command a new node needs. The node generates its own key, the
+server issues a short-lived certificate bound to that host, and the agent registers itself on boot — reporting the
+host inventory and the bridges it is running, and taking its assignment back from the server. From then on
+**adding an engine is a commit**: the arbiter grants VRAM and cores, the node agent starts the bridge child, and
+the cluster API is not involved.
+
+Four things stay deliberately absent, because each one would be a second source of truth:
+
+- no per-bridge YAML,
+- no ConfigMap or Secret holding engine config — the bundle arrives over the authenticated channel and the bridge
+  persists it itself, so a `git revert` really is the undo,
+- no kubeconfig inside bridges or arbiters — zero RBAC in the data plane, and restarts are actions, not
+  `kubectl rollout restart`,
+- no container image per engine build — engines live in the mounted run tree, so a rollout is a file copy plus a
+  child restart.
+
+One honest cost: because bridges are children of the node agent, an agent rollout restarts the engines it hosts —
+after draining each one first. Where a model reload is too expensive to pay for an upgrade,
+`agent.detach_engines = true` starts engines in a detached scope so they outlive the agent, at the price of
+node-level process rights and having to stop them explicitly rather than implicitly.
 
 ## Compute allocation: GPU VRAM, CPU cores, load and unload
 
@@ -304,6 +339,7 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | GUI               | design |
 | Compute allocator (GPU + cores) | design |
 | Multi-host (arbiter per node) | design |
+| k3s setup (node agent, enrolment) | design |
 | Resource telemetry | design |
 | Agent interface (MCP + CLI tools) | design |
 | Auto-tune jobs    | design |

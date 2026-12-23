@@ -28,8 +28,9 @@ Required outcome:
 18. The **HTTP layer is a module of its own** — a transport crate that only decodes, calls one core entry point and encodes. No domain logic, no allocation arithmetic, no store access inside it, and no other crate may depend on it.
 19. The server works across **several machines (k3s nodes)**. Allocation therefore runs through **one arbiter per host**, which owns the ledger of that host's GPUs, VRAM and CPU cores.
 20. **Real resource usage is measured, not inferred** — per bridge, per GPU and per host: VRAM, GPU power and clocks (incl. throttling reasons), CPU time and package power, PCIe and NVLink throughput, and GPU/CPU memory bandwidth wherever the hardware exposes it. Telemetry feeds placement decisions, it is not decoration.
+21. **Setting up bridges and arbiters on k3s is centrally simple.** One node agent per host (arbiter plus its bridges), one-time host enrolment, and every further engine added by a commit — no per-bridge manifests, no manual kubectl.
 
-Requirements 9–20 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–21 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -275,6 +276,67 @@ as if they were globally consistent state is exactly how two engines get booked 
 - **Artifacts stay local, the index is global.** A run's bytes live on the host that produced them, mirrored to
   the shared roots of §5.3; the server's index knows both, so opening a log resolves to a fetch from that node —
   or from the mirror after the node is gone for good.
+
+### 4.8 Node agent, registration and central setup on k3s (requirements 9, 19, 21)
+
+The aim is deliberately boring: **k3s learns about the fleet once, and never hears about an individual engine
+again.** Everything after that is a commit.
+
+**Three objects per cluster**
+
+| Object | Role | Touched |
+| --- | --- | --- |
+| `lem-server` | control plane: git store, API, UI, scheduler-lite, the only listener | once |
+| `lem-operator` | renders from the git store whatever cluster objects are needed; **no CRDs**, because git already is the API | once |
+| `lem-node` DaemonSet | the node agent: the host's **arbiter** plus one supervised **bridge child** per engine placed on this host | once |
+
+Adding a fifth engine is one commit and nothing else: the server asks that host's arbiter for a grant, the node
+agent starts the bridge child for it. `kubectl` sees no new object — no Deployment, no ConfigMap, no Secret.
+
+**Registration at startup (idempotent, no cluster access needed)**
+
+1. Node agent boots → dials out (`HTTPS + WebSocket`, §15) → `hello{host_id, agent_version, build sha256,
+   inventory_hash, bridges_running[]}`.
+2. Server answers `assign{bridges: [{name, bundle_rev, grant, epoch}], policy_rev, heartbeat_s}`. A bridge name the
+   server does not know is reported `unassigned` instead of started, so a leftover process is never mistaken for a
+   managed one — and a bridge the server expects but the agent does not report becomes a visible `missing_bridge`.
+3. The arbiter registers the host inventory (GPUs, topology, cores, PSI). A first-time host shows as `pending`
+   until an operator or an agent labels it: auto-registration without approval would let any box holding a token
+   join the allocation pool.
+4. Bridges register as a **sub-report of the node agent** — one socket per node, and a bridge's identity is
+   asserted by the agent that hosts it. Reconnects replay from the WAL with `(run_id, seq)` dedup (§4.4).
+
+**Enrolment and identity**
+
+- `lem host enroll --name l40-1` prints the single command (or the DaemonSet values) a new node needs. The agent
+  generates an ed25519 key locally, sends the public key, and the server issues a short-lived certificate bound to
+  `host_id`, renewed on each reconnect — no long-lived static secret on a node.
+- A reimaged node under the same DNS name is a **new identity**, which is the correct outcome: the old host's
+  reservations expire with their TTL (§4.7) and its bridges reject grants signed for another node.
+- Removing a host revokes its certificate, and a node agent presenting a revoked identity is an alert, not silence.
+
+**What stays central — four "no"s**
+
+| No | Why |
+| --- | --- |
+| No per-bridge YAML | the store holds desired state; a manifest per engine is a second place to be wrong |
+| No ConfigMap or Secret for engine config | the bundle arrives over the authenticated channel and the bridge persists it (§4.4). A ConfigMap would fork git into a source of truth that survives a `git revert` |
+| No kubeconfig in bridges or arbiters | they only talk to the server: zero RBAC for the data plane, and restarts are actions (§10) rather than `kubectl rollout restart` — which is how "no kubectl needed" (§13 M12) falls out for free |
+| No container image per engine build | engines live in the mounted run tree, so a rollout is a file copy plus a child restart — the shape `strata_engine_deploy.sh` already proved on this fleet (§3) |
+
+**The one honest cost, and the choice it forces**
+
+With bridges as children of the node agent, a `lem-node` rollout restarts the engines it hosts.
+
+| | Default (v1) | Opt-in for expensive-reload hosts |
+| --- | --- | --- |
+| How | the agent refuses to exit until every bridge reported `stopped` or hit its drain timeout, then the kubelet restarts the pod | the agent starts each engine as a detached scope (`systemd-run --scope` or a double-fork), so engines outlive the agent |
+| Cost | an agent upgrade pays one model reload per engine | node-level process rights, plus engines that survive a manager which wanted them stopped: the drain becomes an explicit action, not an inherited one |
+| Use | lab, dev, single-machine installs | hosts where a 55 GiB reload is not an acceptable upgrade price |
+
+The default is the drain-on-restart behaviour; detaching is gated behind an explicit
+`agent.detach_engines = true` in the node config, because "an engine the manager cannot stop" is a worse failure
+than a slow rollout.
 
 ## 5. Versioning model (git as the source of truth)
 
@@ -813,7 +875,7 @@ Two properties worth stating on their own:
 | **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
 | **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
 | **M11** | Resource telemetry (§9.3): one device sampler per host, process/device/link/socket scopes, multi-axis headroom in the ledger | A bridge page shows its own VRAM and CPU time next to device power, clocks and throttle reasons, PCIe/NVLink throughput and host package power, each labelled with scope and source; a co-located pair is refused or moved because of measured `dram_util`, not because of VRAM alone |
-| **M12** | k3s/Helm packaging: sidecar bridge, `hostPath` state, ServiceAccount, arbiter per node, restart path without `kubectl` | Rolling a new engine build is a commit plus an action click, with the rollback command printed, on a two-node cluster |
+| **M12** | k3s packaging (§4.8): `lem-server` + `lem-operator` + one `lem-node` DaemonSet, host enrolment with per-host keys, no per-bridge YAML | Adding a 5th engine is one commit and zero new k8s objects; a node agent with a revoked certificate is refused **and reported**; no `kubectl` is needed to add a host, roll an engine build or restart a bridge |
 | **M13** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
@@ -838,6 +900,7 @@ Each milestone ends with a demo against a **real** engine under real load, not a
 - Ledger authority is per host (one arbiter, one writer); git authority is singular (the server). Nodes never write git (§4.7).
 - Device counters are read by exactly one process per device — the arbiter. A bridge that samples NVML device fields fails review, not production (§9.3).
 - A metric series states its scope and its source. Device-scope values are never summed as if they were per-bridge (§9.3).
+- Cluster objects are rendered from git by the operator and never hand-edited; bridges and arbiters hold no kubeconfig and read no ConfigMap for engine config (§4.8).
 
 ## 15. Locked decisions (v1)
 
@@ -857,6 +920,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Layering | HTTP/transport is its own crate (`lem-http`), a leaf above `lem-core`; nothing depends on it, and web frameworks are banned everywhere else | "Works over HTTP, broken from the CLI" is a bug class that should be unrepresentable, and transport mixed into domain logic is how it becomes normal (§4.6) |
 | Allocation authority | One arbiter per host owns that host's ledger (reserve → commit → release, TTL, epoch fencing); the server owns desired state and is the sole writer of git | VRAM and cores are per-machine facts: one writer per node answers them without distributed consensus, and one writer for history keeps git conflict-free (§4.7) |
 | Telemetry sampling | NVML / AMD-SMI through `libloading`, plus sysfs, RAPL and PSI; **one reader per device, and it is the arbiter**. DCGM is an optional extra source, never a dependency | Profiling and link counters are device-exclusive, so per-bridge sampling would race the driver; and a DCGM requirement would break the single-box "working manager in ≤ 30 min" install (§9.3, M11) |
+| Deployment shape | k3s gets three objects: `lem-server`, `lem-operator`, and a `lem-node` DaemonSet (arbiter + bridge children). No CRDs, no per-bridge manifests | The cluster should learn about the fleet once. Git is already the API, so a CRD or a manifest per engine only adds a second source of truth (§4.8) |
 
 ## 16. Open questions
 
@@ -875,6 +939,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 13. **Model distribution**: does the manager copy weights to a host that lacks them (question 4), or is a host that cannot see the path simply un-placeable in v1?
 14. **Counter contention**: when a node already runs `dcgm-exporter` or the NVIDIA device plugin, who owns the exclusive profiling module — do we detect it and degrade to non-profiling counters, or refuse to sample?
 15. **Series retention**: 1-minute aggregates forever plus raw series for `keep = true` runs, or a shorter raw window for everything?
+16. **CRDs anyway?** the operator renders from git — is there a real case where a `Bridge` CRD beats a commit, e.g. a platform team that insists on owning `kubectl`?
+17. **Detached engines (§4.8 opt-in)**: `systemd-run --scope` or double-fork reparenting, and who reaps an orphan scope after a node agent crash?
 
 ## 17. First concrete step
 
