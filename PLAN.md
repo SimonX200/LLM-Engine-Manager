@@ -30,8 +30,9 @@ Required outcome:
 20. **Real resource usage is measured, not inferred** — per bridge, per GPU and per host: VRAM, GPU power and clocks (incl. throttling reasons), CPU time and package power, PCIe and NVLink throughput, and GPU/CPU memory bandwidth wherever the hardware exposes it. Telemetry feeds placement decisions, it is not decoration.
 21. **Setting up bridges and arbiters on k3s is centrally simple.** One node agent per host (arbiter plus its bridges), one-time host enrolment, and every further engine added by a commit — no per-bridge manifests, no manual kubectl.
 22. **All of it also runs without k3s.** A systemd host and a single-box install with no container runtime at all are first-class targets — the same registration protocol, the same git store, the same allocator.
+23. **Some settings are per request, and the manager must cope.** Real engines take decisive switches on the request path (qwen4's `mode` travels inside a per-request `GEN_SP …` line on the child's stdin, not in argv). Those parameters need a declared scope, a declared way to set or merely observe them, and a place in the run record — otherwise a run cannot be attributed to what it actually did.
 
-Requirements 9–22 are what decide the architecture: the engine-facing half of the system is a
+Requirements 9–23 are what decide the architecture: the engine-facing half of the system is a
 **configuration interpreter**, not a set of plugins.
 
 ## 2. Non-goals (v1)
@@ -146,6 +147,15 @@ name = "STRATA_SM86_PERF"
 type = "bool"
 default = true
 secret = false
+
+[[schema.request]]                    # the third scope: per request, not at spawn (§4.10)
+name = "mode"
+type = "enum"
+values = ["hybrid", "dflash2", "nospec"]   # declared: an unknown value is refused, not defaulted
+default = "hybrid"
+delivery = "stdin_protocol"             # or http_control | caller_supplied | env_restart
+observed_as = "event.req.mode"          # how the engine proves which value it used (§7)
+tunable = true
 ```
 
 `extract.toml` (§7) and `probe.toml` follow the same rule: named patterns, matched by regex or JSONPath, never by code.
@@ -390,6 +400,53 @@ unsupervised or supervised twice instead of quietly choosing one.
 Mixed fleets are the normal case: a k3s node and a systemd-only host register through the identical handshake,
 land in the same allocator and are placed by the same rules. Nothing in §5–§12 reads a kube API.
 
+### 4.10 Runtime parameters — the third scope (requirement 23)
+
+Argv and env are not the whole story. The live qwen4 setup is the clean counter-example: its `mode` is **not** a
+start flag at all. It travels as a token inside a per-request protocol line written to the child's stdin
+(`GEN_SP <mode> <max_new> <temp> … <ids_csv>`), one process serves many requests with different values, and the
+measured spread is enormous — 109 → 585 tok/s between `nospec` and `hybrid` on one prompt. A model of the world
+that knows only argv and env cannot set that, and — worse — cannot *record* it.
+
+So a schema entry declares its scope, and request-scope entries declare how they arrive:
+
+```toml
+[[schema.request]]
+name = "mode"
+type = "enum"
+values = ["hybrid", "dflash2", "nospec"]      # declared whitelist: no silent fallback
+default = "hybrid"
+delivery = "stdin_protocol"                    # how the manager can reach it, see below
+template = "GEN_SP {{ value }} {{ req.max_new }} {{ req.temp }} …"
+observed_as = "event.req.mode"                 # how the engine proves what it used (§7)
+tunable = true                                  # a sweep may walk these values (§12.4)
+hot = true                                      # no restart, by construction
+```
+
+| `delivery` | Who sets the value | The manager's honest role |
+| --- | --- | --- |
+| `stdin_protocol` | the manager writes a control line to a child that accepts out-of-band commands | sets it, then verifies against the engine's own echo in the log |
+| `http_control` | an engine control endpoint (vLLM and llama.cpp both have shapes of this) | sets it, then re-reads the endpoint to confirm |
+| `caller_supplied` | the client, per request — the manager is not in the request path (§2) | **records only**: pulls the value from the log stream via `observed_as`, and never claims to have set it |
+| `env_restart` | not per-request: it is a bundle value that needs a restart | sets it through the normal §10 path |
+
+Three consequences, which is why this is a scope and not a footnote:
+
+- **Traceability gains a dimension.** A run record carries the configured runtime defaults (`runtime_params`) and
+  separately the observed values (`observed_runtime_params`, derived per §7). Two runs with byte-identical argv and
+  env can differ fivefold in throughput; if the record cannot say which `mode` ran, requirement 3 is quietly unmet.
+- **No silent fallback, ever.** The engine above maps any unrecognised value to `hybrid` without a word. The
+  definition declares `values`, the store rejects an out-of-enum value at commit, and a run whose observed value is
+  missing or unexpected raises `runtime_param_unobserved` instead of assuming the default. A log that silently lies
+  is worse than no log.
+- **Explicit stays visible.** The current config sets the mode explicitly although it equals the default, on purpose
+  (the fleet's CHANGELOG says exactly that). Entries like that are marked `explicit = true`, so an engine-side
+  default flip later shows up as a real diff, not as an invisible behaviour change.
+
+A tune job therefore **measures** request-scope parameters unless the engine declares a settable delivery, and the
+report says which of the two it got: "the ladder shows `hybrid` ahead" (an observation over caller-supplied values)
+and "we swept `mode` and applied `hybrid`" (an action) are different claims with different consequences.
+
 ## 5. Versioning model (git as the source of truth)
 
 One git repository per **namespace** (default: one per host cluster, `lem/manager`). Layout:
@@ -418,7 +475,8 @@ map, `model` reference, `gpus` request, restart/unload policy, and a `revision` 
 - Env values are committed **as written**. A secret is stored as `env_file: <path>` or `secret: <name>`, never
   plaintext; plaintext never enters git, the API response, or the log.
 - **Run record commit**: on start, append `history/index.jsonl` with a record binding
-  `run_id ↔ config_rev ↔ definition_rev ↔ engine build sha256 ↔ model sha256 ↔ GPUs ↔ started_at`.
+  `run_id ↔ config_rev ↔ definition_rev ↔ runtime_params ↔ engine build sha256 ↔ model sha256 ↔ GPUs ↔
+  started_at`, plus `observed_runtime_params` once the run produced them (§4.10).
 - **Run close commit**: on stop, append `exit_code`, `ended_at`, crash class, artifact reference. Full log bytes
   go into git only for `keep=true` runs (§5.3).
 - No force-push, no history rewrite, no rebase. Branch = environment, tag = released config.
@@ -522,6 +580,10 @@ role = "gauge"
 [noise.progress]
 dedupe_prefix = "load: "
 collapse_within_s = 5
+
+[event.req]                          # a per-request value the engine itself reports (§4.10)
+regex = '\[bridge\] gen mode=(?P<mode>\w+)'
+fields = { mode = "string" }
 ```
 
 **The authoring affordance is what makes "no code" tolerable in practice:** the definition editor has a
@@ -610,7 +672,8 @@ it and commits the answer.
   a 3B beside the leftovers of a big model, a small model beside an idle one — all accepted. `exclusive` is
   something a model requests, not the default.
 - **Packing stays honest**: after each run the observed peak replaces the estimate for that
-  `(model, config_rev)`, and a bridge that peaked above its estimate gets its reservation raised. Nothing is
+  `(model, config_rev, runtime_params)` — a different `mode` earns its own peak (§4.10) — and a bridge that peaked
+  above its estimate gets its reservation raised. Nothing is
   packed into a card whose *observed* headroom is negative.
 - **First runs share a card one at a time**: at most one `first_run_uncertain` load may be in its warmup phase on
   a given card; a second bridge that would land there waits for the first `model_loaded` (or its failure) and is
@@ -754,7 +817,8 @@ Escape hatches, ordered by preference, all of them still declarative:
 | Something genuinely unparseable today | Store raw. It stays timestamped, searchable and attributable; add the rule later — a config commit, not a release |
 
 **One template grammar, everywhere.** The same restriction covers `launch.args`, `env_file` and `write_file`:
-substitution is a plain key lookup against the validated schema (`{{ cfg.<key> }}`, `{{ env.<key> }}`) plus
+substitution is a plain key lookup against the validated schema (`{{ cfg.<key> }}`, `{{ env.<key> }}`, and for
+request templates `{{ value }}` and `{{ req.<key> }}` — §4.10) plus
 exactly one structural construct, `{{ each <key> }}` for a validated list. Loops, conditionals, filters,
 arithmetic and function calls are rejected by schema validation at commit time — not discovered at 3 a.m. by a
 bridge that has to host a language. That boundary is the whole difference between "renders argv from data" and
@@ -825,7 +889,9 @@ The sweep runs as a **server-side job**, not as an agent firing N restarts by ha
 **The search space is data, which is what bounds it.** `min`, `max`, `step`, `type` from §4.3 plus
 `tunable = false` as the default for everything that must not be swept: the exe, file paths, secrets, GPU
 requests. An agent cannot invent a flag the schema does not declare, because the config it submits is validated
-against that schema before it becomes a commit.
+against that schema before it becomes a commit. Request-scope parameters (§4.10) join the space only where the
+engine declares a settable `delivery`; when they are caller-supplied, a sweep may still *rank* their observed
+values, and the report labels that as measurement rather than as an applied change.
 
 **Guardrails belong to the server, never to the prompt** (all declarable per engine and per agent):
 
@@ -918,13 +984,13 @@ Two properties worth stating on their own:
 | **M0** | Spike: bridge-shaped line reader over a real Strata log, git record for one run (§18) | Every line has `seq` + `ingest_ts`; native timestamps detected purely from a spec file; run record commit links log ↔ config_rev ↔ definition_rev; 400 `\r` updates on one line produce one `seq` with `update` events; `qwen4-eval-a` and `qwen4-eval-b` run side by side on one definition and model with no path, index or status collision |
 | **M1** | Config store: `definition.toml` + `desired.toml`, commit-on-change, revision ids, revert | Edit 3 args + 2 env vars + 1 extraction rule; `git log` explains each change |
 | **M2** | Bridge v1: bundle receive + persist + validate, spawn/supervise/stop, JSONL logs, WAL replay, telemetry | Server offline 5 min: engine unaffected, bridge boots from its persisted bundle, no log loss, replays on reconnect |
-| **M3** | Extraction engine (§7) + preview + re-parse-and-diff | A new `error.oom` regex is authored, previewed, committed and re-run over a past run without touching bridge code |
+| **M3** | Extraction engine (§7) + preview + re-parse-and-diff | A new `error.oom` regex is authored, previewed, committed and re-run over a past run without touching bridge code; a per-request `mode=` field is extracted as an event and lands in the run record's observed runtime params (§4.10) |
 | **M4** | API + web UI: overview, engine page, live view, config form from schema, deep links | Every view openable by URL and reproducible in a fresh browser |
 | **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
 | **M7** | Compute allocator (§9): free-VRAM packing, CPU cores + SMT, load/unload | Three 3B bridges co-locate on one card; two bridges with the same definition and model run under different names; a bridge launched under `taskset -c` reports the exact mask it got; a 16-core request beside a GPU on a socket with 11 free cores is refused with the socket named; a `count = 2` start is refused with the reason when VRAM is short |
 | **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
-| **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id |
+| **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id; a request-scope parameter is swept where delivery allows it and reported as measured-only where it does not (§4.10) |
 | **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
 | **M11** | Resource telemetry (§9.3): one device sampler per host, process/device/link/socket scopes, multi-axis headroom in the ledger | A bridge page shows its own VRAM and CPU time next to device power, clocks and throttle reasons, PCIe/NVLink throughput and host package power, each labelled with scope and source; a co-located pair is refused or moved because of measured `dram_util`, not because of VRAM alone |
 | **M12** | Deployment targets (§4.8, §4.9): k3s (server, operator, node-agent DaemonSet) **and** systemd hosts **and** single-box `lem up`, with host enrolment | The same bundle starts the same engine on a k3s node and on a systemd-only host; adding a 5th engine is one commit and zero new k8s objects; a machine with no container runtime reaches a working manager in ≤ 30 min; `supervision` is declared, and a doubly-supervised or unsupervised engine is refused at registration |
@@ -977,6 +1043,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Deployment shape | k3s gets three objects: `lem-server`, `lem-operator`, and a `lem-node` DaemonSet (arbiter + bridge children). No CRDs, no per-bridge manifests | The cluster should learn about the fleet once. Git is already the API, so a CRD or a manifest per engine only adds a second source of truth (§4.8) |
 | Node contract | The control plane speaks only the node-agent protocol of §4.8. k3s, systemd and a single-process `lem up` are three ways to *run* that agent, never a requirement | Requirement 22 and the ≤ 30 min single-box install both break the moment "k8s is how you get in" leaks into the design (§4.9) |
 | Engine supervision | Declared per host: `bridge` (default: bridge spawns and supervises), `systemd` (agent starts a scope, bridge adopts), `k8s` (kubelet owns the pod) | Two supervisors for one process means double restarts and two stories about who killed it; zero supervisors means a zombie engine that still holds a grant (§4.9) |
+| Parameter scopes | Three, declared per entry: `arg`, `env`, `request` — with a per-engine `delivery` for the last one, and an explicit "recorded, not set" mode (`caller_supplied`) | The qwen4 `mode` moves decode from 109 to 585 tok/s and exists only on the request path. Pretending parameters live in argv and env only would make such a run unattributable (§4.10) |
+| No inference proxy | The manager stays out of the request path (v1); per-request values are set only where the engine offers a control channel, otherwise they are observed | Becoming a proxy buys control nobody asked for, adds a latency hop and a failure mode to production inference, and would fork the truth about a request away from the engine's own log (§4.10) |
 
 ## 16. Open questions
 
@@ -998,6 +1066,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 16. **CRDs anyway?** the operator renders from git — is there a real case where a `Bridge` CRD beats a commit, e.g. a platform team that insists on owning `kubectl`?
 17. **Detached engines (§4.8 opt-in)**: `systemd-run --scope` or double-fork reparenting, and who reaps an orphan scope after a node agent crash?
 18. **Standalone install (`lem up`)**: wire the node agent to the core in-process (one binary, no TLS, fastest) or over a loopback socket (closer to a real fleet's code path, slightly heavier)?
+19. **`stdin_protocol` in v1?**: implement writing control lines to a child's stdin now, or ship declare-and-record first (observe `mode` from the log, never set it) and add the write path the moment a real engine needs it?
 
 ## 17. First concrete step
 

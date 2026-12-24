@@ -55,6 +55,14 @@ reconstructing "what was running when this happened" means grepping timestamps, 
 - **Set up once, then only commits.** On k3s the cluster gets three objects — server, operator, and a node-agent
   DaemonSet — plus one `lem host enroll` per machine. Every engine after that is added by a commit: no new
   Deployment, no ConfigMap, no Secret, no `kubectl`.
+- **Some settings live on the request path.** Not every switch is a start flag: qwen4's speculative `mode` travels
+  inside a per-request protocol line (`GEN_SP <mode> …`) and moves decode between 109 and 585 tok/s. A parameter
+  therefore declares its scope — `arg`, `env` or `request` — and, for the last one, how the manager can reach it:
+  write a control line, call the engine's control endpoint, or **record only** when the caller supplies it. Either
+  way the value lands in the run record, so a fast run and a slow run are distinguishable afterwards.
+- **Nothing falls back silently.** An engine that maps an unknown value to its default without a word is answered
+  by a declared `values` list, a commit-time refusal, and `runtime_param_unobserved` when a run cannot prove which
+  value it used.
 - **Works without k3s.** systemd units on a bare host, or `lem up` as one process on a single machine — the same
   registration protocol, the same git store, the same allocator, and no container runtime anywhere.
 - **You can see what the hardware is doing.** Per bridge: its own VRAM and CPU time. Per GPU and host — read by
@@ -360,6 +368,7 @@ whether a purely declarative extraction spec really is enough to parse a real en
 | Multi-host (arbiter per node) | design |
 | k3s setup (node agent, enrolment) | design |
 | Non-k3s install (systemd, `lem up`) | design |
+| Runtime parameters (per request) | design |
 | Resource telemetry | design |
 | Agent interface (MCP + CLI tools) | design |
 | Auto-tune jobs    | design |
