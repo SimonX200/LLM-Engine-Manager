@@ -155,6 +155,7 @@ values = ["hybrid", "dflash2", "nospec"]   # declared: an unknown value is refus
 default = "hybrid"
 delivery = "delegate"                 # stdin_protocol | http_control | caller_supplied | env_restart (§4.10)
 observed_as = "event.req.mode"          # how the engine proves which value it used (§7)
+maps_to = "body.spec_mode"              # canonical name → engine spelling (§4.10)
 tunable = true
 ```
 
@@ -426,6 +427,7 @@ hot = true                                      # no restart, by construction
 | `delivery` | Who sets the value | The manager's honest role |
 | --- | --- | --- |
 | `stdin_protocol` | the manager writes a control line to a child that accepts out-of-band commands | sets it, then verifies against the engine's own echo in the log |
+| `openai_body` | a field inside the request body — standard (`temperature`, `seed`) or a vendor extension (`top_k`, `min_p`, `cache_prompt`) — on an OpenAI-compatible route | settable **when the manager is the client** (probe, benchmark, tune job); for third-party traffic it degrades to observation, exactly like `caller_supplied` |
 | `http_control` | an engine control endpoint (vLLM and llama.cpp both have shapes of this) | sets it, then re-reads the endpoint to confirm |
 | `caller_supplied` | the client, per request — the manager is not in the request path (§2) | **records only**: pulls the value from the log stream via `observed_as`, and never claims to have set it |
 | `env_restart` | not per-request: it is a bundle value that needs a restart | sets it through the normal §10 path |
@@ -454,6 +456,50 @@ but it is a different promise from "the manager can switch modes", and the defin
 wrapper exposes no control surface and per-request switching matters, the supported answer is a declared
 `delivery = "delegate"`: the wrapper owns the choice, the manager records it and can rank its effects, and nothing
 in the UI pretends to control it.
+
+**How this is spelled elsewhere in the ecosystem (checked against current upstream docs).** There is no
+OpenAI-standard field for engine-internal decoding. What actually exists:
+
+| Kind of control | Reality |
+| --- | --- |
+| Sampling and length | standard `Chat Completions` body fields: `temperature`, `top_p`, `stop`, `max_completion_tokens`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias` |
+| Sampling beyond the spec | vendor extensions in the *same* body: `top_k`, `min_p`, `repeat_penalty` / `repetition_penalty`, `ignore_eos`, `n_predict`, `cache_prompt`, `samplers`, `grammar` — llama.cpp and vLLM document these as ordinary extra fields, and clients pass them via `extra_body` |
+| "Work harder / cheaper" | `reasoning_effort` and `service_tier` — the closest mainstream precedent for a behavioural hint, and still a policy knob rather than an internal |
+| Output shaping | `response_format` (standard) alongside vLLM's structured-output fields and llama.cpp's `grammar` |
+| Speculative decoding | llama.cpp: **server startup flags** — `--spec-type` taking `draft`, `draft-eagle3`, `draft-dflash`, `draft-mtp`, `ngram-cache`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, mixable, with per-implementation `--spec-ngram-*-size-n`, `--spec-ngram-*-size-m` and `--spec-ngram-*-min-hits`. vLLM sets speculation at engine start too. Neither offers a per-request "draft model versus n-gram lookup" switch |
+
+`GEN_SP <mode> <max_new> <temp> <top_p> <top_k> <seed> <pres> <freq> <min_p> - <ids_csv>` is therefore a **local
+protocol, not a standard** — but its field list maps almost one-to-one onto the names above, which is what makes it
+declarable:
+
+| `GEN_SP` token | OpenAI / common spelling |
+| --- | --- |
+| `max_new` | `max_completion_tokens` (llama.cpp: `n_predict`) |
+| `temp` | `temperature` |
+| `top_p` | `top_p` |
+| `top_k` | `top_k` (beyond-spec extension) |
+| `seed` | `seed` |
+| `pres` | `presence_penalty` |
+| `freq` | `frequency_penalty` |
+| `min_p` | `min_p` (beyond-spec extension) |
+| `-` | positionally omitted; the JSON equivalent is an absent key |
+| `ids_csv` | prompt as token ids: `prompt: [ids]` on a completions route, with llama.cpp's `token: true` |
+| `mode` | **no standard equivalent.** The nearest real thing is llama.cpp's start-time `--spec-type`, so per-request switching is engine-specific — which is exactly why `delivery = "delegate"` exists |
+
+Two consequences that make the generic case cheaper to build than the special one:
+
+- **A canonical vocabulary, spelled per engine.** The manager knows one name per concept (`max_tokens`,
+  `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`,
+  `stop`, `grammar`, `reasoning_effort`, plus engine-native names), and a definition maps each to the engine's own
+  spelling and shape — `body.temperature`, `body.top_k`, a `GEN_SP` position, a query parameter, a header. One GUI
+  and one tune vocabulary for every engine, with the engine's native spelling shown next to it, because "which field
+  did you actually set?" is the first question in a bug report.
+- **The manager sets a per-request value by becoming the client — not by proxying.** A probe or a benchmark
+  workload (§12.4) issues real OpenAI-compatible requests carrying the declared extra fields, so a sweep can
+  compare `mode` values honestly: the manager set them because it sent the traffic, and the engine's own log
+  confirms which one ran. For traffic the manager did not generate, the same fields keep `caller_supplied`
+  semantics — observed, attributed, never claimed. That is also why staying out of the request path (§2) costs
+  nothing here.
 
 A tune job therefore **measures** request-scope parameters unless the engine declares a settable delivery, and the
 report says which of the two it got: "the ladder shows `hybrid` ahead" (an observation over caller-supplied values)
@@ -866,6 +912,7 @@ and nothing that arrives through MCP skips validation, revision checks, the plan
 | Apply | `config.apply`, `engine.restart`, `engine.load`, `engine.unload` | Requires the token **and** `if_config_rev` / `if_definition_rev` (optimistic concurrency, as Strata's protocol uses `if_profile_revision` / `if_source_sha256`). A stale token is refused, never retried blindly |
 | Tune | `tune.start`, `tune.status`, `tune.stop`, `tune.report`, `tune.apply_best` | §12.4 |
 | Evidence | `run.evidence`, `compare.revs` | Two revisions with their logs and numbers side by side |
+| Probe | `request.probe` | Sends one real request to the engine with parameters from the canonical vocabulary (§4.10). This is how the manager can *set* a request-scope value without proxying traffic: it becomes the client. Counted against budgets, attributed to the calling actor, and recorded as a run with its observed parameters |
 
 MCP **resources** mirror the URLs 1:1 — `engine://<id>/config`, `engine://<id>/live`, `engine://<id>/history`,
 `run://<run_id>/log`, `host://<host>/gpus` — so a deep link and a resource resolve to the same object.
@@ -901,9 +948,10 @@ The sweep runs as a **server-side job**, not as an agent firing N restarts by ha
 **The search space is data, which is what bounds it.** `min`, `max`, `step`, `type` from §4.3 plus
 `tunable = false` as the default for everything that must not be swept: the exe, file paths, secrets, GPU
 requests. An agent cannot invent a flag the schema does not declare, because the config it submits is validated
-against that schema before it becomes a commit. Request-scope parameters (§4.10) join the space only where the
-engine declares a settable `delivery`; when they are caller-supplied, a sweep may still *rank* their observed
-values, and the report labels that as measurement rather than as an applied change.
+against that schema before it becomes a commit. Request-scope parameters (§4.10) join the space wherever the
+manager can be the one asking: a `stdin_protocol` or `http_control` delivery, or an `openai_body` field that the
+job's own probe and benchmark requests carry. Purely caller-supplied values stay measurement-only — a sweep may rank
+their observed effect, and the report labels that as measurement rather than as an applied change.
 
 **Guardrails belong to the server, never to the prompt** (all declarable per engine and per agent):
 
@@ -1002,7 +1050,7 @@ Two properties worth stating on their own:
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
 | **M7** | Compute allocator (§9): free-VRAM packing, CPU cores + SMT, load/unload | Three 3B bridges co-locate on one card; two bridges with the same definition and model run under different names; a bridge launched under `taskset -c` reports the exact mask it got; a 16-core request beside a GPU on a socket with 11 free cores is refused with the socket named; a `count = 2` start is refused with the reason when VRAM is short |
 | **M8** | Tool registry + MCP facade (§12, §12.5): read tools, plan/execute writes, resources, CLI render, scoped tokens, `Lem-Actor` audit | An agent answers "why did it crash this morning?" with `lem` alone and again over MCP; `tools.json` and `tools/list` are byte-identical; every write it made is a commit with its actor id |
-| **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id; a request-scope parameter is swept where delivery allows it and reported as measured-only where it does not (§4.10) |
+| **M9** | Auto-tune jobs (§12.4): search space from `tunable`, budgets, engine lease, report, `apply_best`, request-scope sweeps via `request.probe` | A tuner lifts decode tok/s ≥ 10 % on a dev engine inside a stated budget, each candidate a committed run; a second concurrent tuner is refused with the live job id; `mode` is swept by requests the manager itself sent where delivery allows, and reported as measured-only where it does not (§4.10) |
 | **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
 | **M11** | Resource telemetry (§9.3): one device sampler per host, process/device/link/socket scopes, multi-axis headroom in the ledger | A bridge page shows its own VRAM and CPU time next to device power, clocks and throttle reasons, PCIe/NVLink throughput and host package power, each labelled with scope and source; a co-located pair is refused or moved because of measured `dram_util`, not because of VRAM alone |
 | **M12** | Deployment targets (§4.8, §4.9): k3s (server, operator, node-agent DaemonSet) **and** systemd hosts **and** single-box `lem up`, with host enrolment | The same bundle starts the same engine on a k3s node and on a systemd-only host; adding a 5th engine is one commit and zero new k8s objects; a machine with no container runtime reaches a working manager in ≤ 30 min; `supervision` is declared, and a doubly-supervised or unsupervised engine is refused at registration |
@@ -1056,7 +1104,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Node contract | The control plane speaks only the node-agent protocol of §4.8. k3s, systemd and a single-process `lem up` are three ways to *run* that agent, never a requirement | Requirement 22 and the ≤ 30 min single-box install both break the moment "k8s is how you get in" leaks into the design (§4.9) |
 | Engine supervision | Declared per host: `bridge` (default: bridge spawns and supervises), `systemd` (agent starts a scope, bridge adopts), `k8s` (kubelet owns the pod) | Two supervisors for one process means double restarts and two stories about who killed it; zero supervisors means a zombie engine that still holds a grant (§4.9) |
 | Parameter scopes | Three, declared per entry: `arg`, `env`, `request` — with a per-engine `delivery` for the last one, including the honest "recorded, never set" modes (`caller_supplied`, `delegate`) | The qwen4 `mode` moves decode from 109 to 585 tok/s and exists only on the request path, owned by a wrapper that is the child's direct parent. Pretending parameters live in argv and env only would make such a run unattributable (§4.10) |
-| No inference proxy | The manager stays out of the request path (v1); per-request values are set only where the engine offers a control channel, otherwise they are observed | Becoming a proxy buys control nobody asked for, adds a latency hop and a failure mode to production inference, and would fork the truth about a request away from the engine's own log (§4.10) |
+| No inference proxy | The manager stays out of the request path (v1). Per-request values are set only through a control channel, or on requests the manager itself issues as a client (§4.10); everything else is observed | Becoming a proxy buys control nobody asked for, adds a latency hop and a failure mode to production inference, and would fork the truth about a request away from the engine's own log (§4.10) |
+| Request vocabulary | One canonical name per concept (`max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `stop`, `grammar`, `reasoning_effort`), mapped per engine to its own spelling and shape | No OpenAI field exists for engine-internal decoding, and every engine spells its extensions differently; a GUI and a tuner need one vocabulary, with the native name visible beside it (§4.10) |
 
 ## 16. Open questions
 
@@ -1079,6 +1128,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 17. **Detached engines (§4.8 opt-in)**: `systemd-run --scope` or double-fork reparenting, and who reaps an orphan scope after a node agent crash?
 18. **Standalone install (`lem up`)**: wire the node agent to the core in-process (one binary, no TLS, fastest) or over a loopback socket (closer to a real fleet's code path, slightly heavier)?
 19. **`stdin_protocol` in v1?**: implement writing control lines to a child's stdin now, or ship declare-and-record first (observe `mode` from the log, never set it) and add the write path the moment a real engine needs it?
+20. **Probe traffic**: should manager-issued `request.probe` requests count as real traffic — keeping the engine off `idle_unload`, appearing in throughput metrics, and consuming KV-cache slots — or be tagged separately in both places?
 
 ## 17. First concrete step
 

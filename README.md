@@ -56,11 +56,15 @@ reconstructing "what was running when this happened" means grepping timestamps, 
   DaemonSet — plus one `lem host enroll` per machine. Every engine after that is added by a commit: no new
   Deployment, no ConfigMap, no Secret, no `kubectl`.
 - **Some settings live on the request path.** Not every switch is a start flag: qwen4's speculative `mode` travels
-  inside a per-request protocol line (`GEN_SP <mode> …`) and moves decode between 109 and 585 tok/s. A parameter
-  therefore declares its scope — `arg`, `env` or `request` — and, for the last one, how the manager can reach it:
-  write a control line, call the engine's control endpoint, or **record only** when the caller — or an engine-side
-  wrapper that owns the child's stdin — makes the choice. Either
-  way the value lands in the run record, so a fast run and a slow run are distinguishable afterwards.
+  inside a per-request protocol line (`GEN_SP <mode> …`) and moves decode between 109 and 585 tok/s. There is no
+  OpenAI-standard field for engine-internal decoding — llama.cpp configures speculation with startup flags
+  (`--spec-type ngram-simple`, `draft-dflash`, …), and everything beyond the OpenAI sampling set (`top_k`, `min_p`,
+  `cache_prompt`, `grammar`) is a body extension each engine spells its own way. So a parameter declares its scope —
+  `arg`, `env` or `request` — plus a canonical name (`temperature`, `top_k`, `min_p`, `seed`, …) mapped to the
+  engine's spelling, and how it is reached: a body field on a request the manager itself sends (`request.probe`, a
+  benchmark, a sweep), a control endpoint, a control line on stdin, or **record only** when a caller or an
+  engine-side wrapper makes the choice. Either way the value lands in the run record, so a fast run and a slow run
+  stay distinguishable afterwards.
 - **Nothing falls back silently.** An engine that maps an unknown value to its default without a word is answered
   by a declared `values` list, a commit-time refusal, and `runtime_param_unobserved` when a run cannot prove which
   value it used.
