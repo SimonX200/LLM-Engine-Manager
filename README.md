@@ -58,7 +58,8 @@ reconstructing "what was running when this happened" means grepping timestamps, 
 - **Some settings live on the request path.** Not every switch is a start flag: qwen4's speculative `mode` travels
   inside a per-request protocol line (`GEN_SP <mode> …`) and moves decode between 109 and 585 tok/s. A parameter
   therefore declares its scope — `arg`, `env` or `request` — and, for the last one, how the manager can reach it:
-  write a control line, call the engine's control endpoint, or **record only** when the caller supplies it. Either
+  write a control line, call the engine's control endpoint, or **record only** when the caller — or an engine-side
+  wrapper that owns the child's stdin — makes the choice. Either
   way the value lands in the run record, so a fast run and a slow run are distinguishable afterwards.
 - **Nothing falls back silently.** An engine that maps an unknown value to its default without a word is answered
   by a declared `values` list, a commit-time refusal, and `runtime_param_unobserved` when a run cannot prove which

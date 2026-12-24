@@ -153,7 +153,7 @@ name = "mode"
 type = "enum"
 values = ["hybrid", "dflash2", "nospec"]   # declared: an unknown value is refused, not defaulted
 default = "hybrid"
-delivery = "stdin_protocol"             # or http_control | caller_supplied | env_restart
+delivery = "delegate"                 # stdin_protocol | http_control | caller_supplied | env_restart (§4.10)
 observed_as = "event.req.mode"          # how the engine proves which value it used (§7)
 tunable = true
 ```
@@ -416,7 +416,7 @@ name = "mode"
 type = "enum"
 values = ["hybrid", "dflash2", "nospec"]      # declared whitelist: no silent fallback
 default = "hybrid"
-delivery = "stdin_protocol"                    # how the manager can reach it, see below
+delivery = "delegate"                        # what this engine really allows; see the table below
 template = "GEN_SP {{ value }} {{ req.max_new }} {{ req.temp }} …"
 observed_as = "event.req.mode"                 # how the engine proves what it used (§7)
 tunable = true                                  # a sweep may walk these values (§12.4)
@@ -429,6 +429,7 @@ hot = true                                      # no restart, by construction
 | `http_control` | an engine control endpoint (vLLM and llama.cpp both have shapes of this) | sets it, then re-reads the endpoint to confirm |
 | `caller_supplied` | the client, per request — the manager is not in the request path (§2) | **records only**: pulls the value from the log stream via `observed_as`, and never claims to have set it |
 | `env_restart` | not per-request: it is a bundle value that needs a restart | sets it through the normal §10 path |
+| `delegate` | an engine-side wrapper that owns the per-request choice (its own stdin, its own protocol) | records and ranks it, and shows no control for it — the wrapper's env at spawn is the only lever the manager has |
 
 Three consequences, which is why this is a scope and not a footnote:
 
@@ -442,6 +443,17 @@ Three consequences, which is why this is a scope and not a footnote:
 - **Explicit stays visible.** The current config sets the mode explicitly although it equals the default, on purpose
   (the fleet's CHANGELOG says exactly that). Entries like that are marked `explicit = true`, so an engine-side
   default flip later shows up as a real diff, not as an invisible behaviour change.
+
+**Who is the direct parent decides what "set" can mean.** In the qwen4 shape the `GEN_SP` line is written by
+`qwen4_fast_bridge.py`, which is the direct parent of the inference child — the manager's bridge spawns the
+*wrapper*, not the child that owns that stdin. Writing protocol lines into a grandchild's stdin is not available,
+so the truth for this engine is: `mode` is settable at spawn through the wrapper's env (the existing
+`QWEN4_BRIDGE_MODE`, i.e. `env_restart`), changeable per request only by whoever the wrapper lets change it, and
+**always observable** from `[bridge] gen mode=…`. That is a fine outcome — recorded honestly as `caller_supplied` —
+but it is a different promise from "the manager can switch modes", and the definition says which one it is. Where a
+wrapper exposes no control surface and per-request switching matters, the supported answer is a declared
+`delivery = "delegate"`: the wrapper owns the choice, the manager records it and can rank its effects, and nothing
+in the UI pretends to control it.
 
 A tune job therefore **measures** request-scope parameters unless the engine declares a settable delivery, and the
 report says which of the two it got: "the ladder shows `hybrid` ahead" (an observation over caller-supplied values)
@@ -1043,7 +1055,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Deployment shape | k3s gets three objects: `lem-server`, `lem-operator`, and a `lem-node` DaemonSet (arbiter + bridge children). No CRDs, no per-bridge manifests | The cluster should learn about the fleet once. Git is already the API, so a CRD or a manifest per engine only adds a second source of truth (§4.8) |
 | Node contract | The control plane speaks only the node-agent protocol of §4.8. k3s, systemd and a single-process `lem up` are three ways to *run* that agent, never a requirement | Requirement 22 and the ≤ 30 min single-box install both break the moment "k8s is how you get in" leaks into the design (§4.9) |
 | Engine supervision | Declared per host: `bridge` (default: bridge spawns and supervises), `systemd` (agent starts a scope, bridge adopts), `k8s` (kubelet owns the pod) | Two supervisors for one process means double restarts and two stories about who killed it; zero supervisors means a zombie engine that still holds a grant (§4.9) |
-| Parameter scopes | Three, declared per entry: `arg`, `env`, `request` — with a per-engine `delivery` for the last one, and an explicit "recorded, not set" mode (`caller_supplied`) | The qwen4 `mode` moves decode from 109 to 585 tok/s and exists only on the request path. Pretending parameters live in argv and env only would make such a run unattributable (§4.10) |
+| Parameter scopes | Three, declared per entry: `arg`, `env`, `request` — with a per-engine `delivery` for the last one, including the honest "recorded, never set" modes (`caller_supplied`, `delegate`) | The qwen4 `mode` moves decode from 109 to 585 tok/s and exists only on the request path, owned by a wrapper that is the child's direct parent. Pretending parameters live in argv and env only would make such a run unattributable (§4.10) |
 | No inference proxy | The manager stays out of the request path (v1); per-request values are set only where the engine offers a control channel, otherwise they are observed | Becoming a proxy buys control nobody asked for, adds a latency hop and a failure mode to production inference, and would fork the truth about a request away from the engine's own log (§4.10) |
 
 ## 16. Open questions
