@@ -1,0 +1,6 @@
+engines.list — List all bridge instances (name · definition · model, §4.5) with their latest recorded state. [mutating=false role=observer cost=free]
+  e.g. lem engines list --json
+config.get — Read a bridge's desired config (raw TOML) plus its content-addressed revision id (§5). [mutating=false role=observer cost=free]
+  e.g. lem config get --bridge demo-a --json
+logs.search — Substring search over a bridge's run artifacts (timestamped JSONL, §6). Returns matching records with run_id, seq and provenance fields; capped by limit. [mutating=false role=observer cost=cheap]
+  e.g. lem logs search --bridge demo-a --query 'loaded in' --json

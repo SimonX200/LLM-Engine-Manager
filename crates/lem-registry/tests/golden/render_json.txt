@@ -1,0 +1,85 @@
+[
+  {
+    "name": "engines.list",
+    "description": "List all bridge instances (name · definition · model, §4.5) with their latest recorded state.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "output_schema": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "mutating": false,
+    "cost_class": "free",
+    "requires_role": "observer",
+    "example": "lem engines list --json"
+  },
+  {
+    "name": "config.get",
+    "description": "Read a bridge's desired config (raw TOML) plus its content-addressed revision id (§5).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "bridge": {
+          "description": "the bridge name (§4.5)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bridge"
+      ],
+      "type": "object"
+    },
+    "output_schema": {
+      "type": "object"
+    },
+    "mutating": false,
+    "cost_class": "free",
+    "requires_role": "observer",
+    "example": "lem config get --bridge demo-a --json"
+  },
+  {
+    "name": "logs.search",
+    "description": "Substring search over a bridge's run artifacts (timestamped JSONL, §6). Returns matching records with run_id, seq and provenance fields; capped by limit.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "bridge": {
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "run": {
+          "description": "optional: restrict to one run_id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bridge",
+        "query"
+      ],
+      "type": "object"
+    },
+    "output_schema": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "mutating": false,
+    "cost_class": "cheap",
+    "requires_role": "observer",
+    "example": "lem logs search --bridge demo-a --query 'loaded in' --json"
+  }
+]

@@ -762,7 +762,7 @@ mod tests {
         assert_eq!(ev.as_deref(), Some("oom"));
         // The real log's non-matching trap line: contains "error" but no any_of token at all.
         let (_, _, lv, ev, _) = spec().ingest(&s[4], "2026-12-29");
-        assert_ne!(lv, "error");
+        assert_eq!(lv, "info", "no-token trap line must stay default info (not merely non-error)");
         assert!(ev.is_none());
         // WARNING maps via value_map
         let (_, _, lv, _, _) = spec().ingest(&s[5], "2026-12-29");
@@ -779,7 +779,7 @@ mod tests {
         assert_eq!(trap.len(), 2);
         assert!(trap[0].contains("out of memory") && trap[0].contains("no error"));
         let (_, _, lv, ev, _) = spec().ingest(&trap[0], "2026-12-29");
-        assert_ne!(lv, "error", "unless did not excuse the any_of+unless trap line");
+        assert_eq!(lv, "info", "unless did not excuse the any_of+unless trap line");
         assert!(ev.is_none(), "trap line must not become an oom event");
 
         assert!(trap[1].contains("out of memory") && !trap[1].contains("no error"));
@@ -1080,18 +1080,26 @@ name = "ghost_metric"
     /// `resolved_secret_reaches_engine_and_state_keeps_only_reference`); its printed log
     /// records carry `[redacted]` instead, in both artifact and WAL.
     #[test]
-    fn resolved_secret_printed_to_stdout_must_be_scrubbed_from_log_records() {
+    fn resolved_secret_printed_to_stdout_and_stderr_must_be_scrubbed_from_log_records() {
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-leak");
         b.bridge = "secret-leak-test".into();
+        b.heartbeat_s = 3.0; // no gap: the sleeps below stay well under the heartbeat
         b.env.insert("API_KEY".into(), "secret:demo_key".into());
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
         std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
-        b.args = vec!["-c".into(), "echo \"API_KEY=$API_KEY\"".into()];
+        // 3 physical lines: stdout secret line, stderr secret line, plain tail line. The short
+        // sleeps make the stdout/stderr interleave deterministic: both channels are read by
+        // the bridge and must be scrubbed identically, in order, never dropped.
+        b.args = vec![
+            "-c".into(),
+            "echo \"STDOUT_KEY=$API_KEY\"; sleep 0.2; echo \"STDERR_KEY=$API_KEY\" 1>&2; sleep 0.2; echo \"tail ok\"".into(),
+        ];
         paths.persist_bundle(&b).unwrap();
         let o = run_bridge(&b, &paths, Some(&secrets)).unwrap();
         assert_eq!(o.exit_code, Some(0));
+        assert_eq!(o.records, 3, "exact record count (stdout secret, stderr secret, tail)");
 
         // rendered argv / bundle still hold references only
         let rendered: serde_json::Value = serde_json::from_slice(
@@ -1112,25 +1120,109 @@ name = "ghost_metric"
         let wal_txt = std::fs::read_to_string(&wal_file).unwrap();
         assert!(!txt.contains(secret_value), "artifact raw leaked secret: {txt}");
         assert!(!wal_txt.contains(secret_value), "WAL raw leaked secret: {wal_txt}");
-        // the record is preserved (never dropped) and carries the §7 [redacted] marker
+        // the records are preserved (never dropped), raw order intact, both channels carry marker
+        let expected = ["STDOUT_KEY=[redacted]", "STDERR_KEY=[redacted]", "tail ok"];
         let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(recs.len(), 1, "secret-bearing line was dropped: {txt}");
-        assert_eq!(recs[0].raw, "API_KEY=[redacted]");
+        assert_eq!(recs.len(), expected.len(), "secret-bearing line was dropped: {txt}");
+        assert_eq!(recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(recs[0].raw.contains("[redacted]") && recs[1].raw.contains("[redacted]"));
         let wal_recs: Vec<LogRecord> = wal_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wal_recs.len(), expected.len());
+        assert_eq!(wal_recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(), expected);
+    }
+
+    /// §6 line cap cuts THROUGH a long secret-bearing line: because scrubbing happens before
+    /// cap_line, no prefix of the secret may leak and the [redacted] + [truncated N bytes]
+    /// markers stay present in both artifact and WAL.
+    #[test]
+    fn secret_cut_by_line_cap_leaks_no_prefix_and_keeps_markers() {
+        let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-cap");
+        b.bridge = "secret-cap-test".into();
+        b.heartbeat_s = 3.0;
+        b.max_line_bytes = 16;
+        b.env.insert("API_KEY".into(), "secret:demo_key".into());
+        let secret_value = "lem-resolved-secret-value";
+        let secrets = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
+        // raw line: pre-<secret>-post + 24 A's = 4 + secret + 5 + 24; cap 16 lands inside the
+        // secret's original span. After scrub it is 43 bytes -> cut at 16, 27 bytes removed.
+        b.args = vec![
+            "-c".into(),
+            "printf 'pre-%s-post%s\\n' \"$API_KEY\" AAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ];
+        paths.persist_bundle(&b).unwrap();
+        let o = run_bridge(&b, &paths, Some(&secrets)).unwrap();
+        assert_eq!(o.exit_code, Some(0));
+        assert_eq!(o.records, 1, "single capped line must stay one record");
+
+        let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
+        let wal_file = paths.wal("secret-cap-test").join(format!("{}.jsonl", o.run_id));
+        assert!(wal_file.exists());
+        let wal_txt = std::fs::read_to_string(&wal_file).unwrap();
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let wal_recs: Vec<LogRecord> = wal_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(recs.len(), 1);
         assert_eq!(wal_recs.len(), 1);
-        assert_eq!(wal_recs[0].raw, "API_KEY=[redacted]");
+        let expected = "pre-[redacted]-p [truncated 27 bytes]";
+        assert_eq!(recs[0].raw, expected, "artifact raw mismatch");
+        assert_eq!(wal_recs[0].raw, expected, "WAL raw mismatch");
+        assert_eq!(recs[0].fields["truncated"], serde_json::json!(true));
+        assert!(recs[0].raw.contains("[redacted]"), "redaction marker lost: {}", recs[0].raw);
+        assert!(recs[0].raw.contains("[truncated 27 bytes]"), "truncation marker lost: {}", recs[0].raw);
+        // Neither the full secret nor any 12-char prefix may appear in artifact or WAL.
+        for blob in [txt.as_str(), wal_txt.as_str()] {
+            assert!(!blob.contains(secret_value), "secret leaked: {blob}");
+            assert!(
+                !blob.contains(&secret_value[..12]),
+                "secret prefix leaked through cap: {blob}"
+            );
+        }
+    }
+
+    fn state_files_with_suffix(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.to_string_lossy().ends_with(suffix) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
     }
 
     #[test]
     fn bundle_persist_roundtrip_atomic_prev() {
-        let (mut b, paths, _tmp) = test_bundle("/bin/true", vec![], "persist");
+        let (mut b, paths, tmp) = test_bundle("/bin/true", vec![], "persist");
         b.bridge = "persist-test".into();
         paths.persist_bundle(&b).unwrap();
+        let first_bytes = std::fs::read(paths.bundle("persist-test")).unwrap();
+
         b.env.insert("LEM_UNIT_KEEPALIVE".into(), "1".into());
         paths.persist_bundle(&b).unwrap();
+        let current_bytes = std::fs::read(paths.bundle("persist-test")).unwrap();
+        assert_ne!(current_bytes, first_bytes, "second bundle must differ from the first");
+        assert_eq!(
+            std::fs::read(paths.bundle_prev("persist-test")).unwrap(),
+            first_bytes,
+            "bundle.prev.json must be byte-identical to the previous bundle.json"
+        );
         let loaded = paths.load_bundle("persist-test").unwrap().unwrap();
         assert_eq!(loaded.env["LEM_UNIT_KEEPALIVE"], "1");
-        assert!(paths.bundle_prev("persist-test").exists());
+        assert_eq!(loaded, b, "persisted bundle roundtrips exactly");
         assert_eq!(paths.load_bundle("ghost").unwrap().map(|_| ()), None);
+
+        // atomic rename leaves no .tmp residue anywhere under bridge-state
+        let tmp_files = state_files_with_suffix(&tmp.path().join("state"), ".tmp");
+        assert!(tmp_files.is_empty(), "bundle persistence left .tmp residue: {tmp_files:?}");
+        assert!(!paths.bundle("persist-test").with_extension("tmp").exists());
     }
 }

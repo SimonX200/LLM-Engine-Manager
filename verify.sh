@@ -4,51 +4,81 @@
 # Run from the repo root. Real engine substitute: fixtures replay via /bin/cat — the line
 # reader and the store contract are the real ones (full engine supervision: P2).
 set -euo pipefail
-cd "$(dirname "$0")"
 pass=0
 ok() { pass=$((pass+1)); echo "PASS $1"; }
 die() { echo "FAIL $1"; exit 1; }
-
-WORK=$(mktemp -d)
+if ! cd "$(dirname "$0")"; then die "cd to repo root failed"; fi
+WORK=""
+if ! WORK=$(mktemp -d); then die "mktemp work dir failed"; fi
 cleanup() {
   if [ -d store.hidden ] && [ ! -d store ]; then mv store.hidden store || true; fi
-  rm -rf "$WORK"
+  rm -rf "$WORK" || true
 }
 trap cleanup EXIT
 LEM="./target/debug/lem"
 
+# Fail-closed no-match scan: rc 1 = no match (pass), rc 0 = match (die), rc>=2 = scan failure (die).
+grep_no_match() {
+  local label="$1" root="$2" pat="$3"
+  shift 3
+  local rc=0
+  grep -rq "$@" -- "$pat" "$root" || rc=$?
+  if [ "$rc" -eq 0 ]; then die "$label: matched '$pat' under $root"; fi
+  if [ "$rc" -ne 1 ]; then die "$label: scan failed (grep rc=$rc) under $root"; fi
+}
+
 echo "== 0. build + unit tests =="
-if ! cargo build -q 2>/dev/null; then die "workspace build"; fi
+if ! cargo build -q 2>"$WORK/build.log"; then
+  cat "$WORK/build.log" >&2 || true
+  die "workspace build (cargo stderr above)"
+fi
 TEST_LOG="$WORK/cargo-test.log"
 if ! CARGO_TERM_COLOR=never cargo test --workspace >"$TEST_LOG" 2>&1; then
-  cat "$TEST_LOG" >&2
+  cat "$TEST_LOG" >&2 || true
   die "unit tests (cargo test --workspace exited non-zero)"
 fi
 if ! python3 - "$TEST_LOG" <<'EOF'
 import re, sys
 txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-rows = re.findall(
-    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored",
-    txt,
-    re.M,
-)
+rows = []
+cur = None
+for line in txt.splitlines():
+    hm = re.match(r"^\s*(Running|Doc-tests)\s+(.*)$", line)
+    if hm:
+        if hm.group(1) == "Running":
+            m = re.search(r"\(([^)]+)\)\s*$", line)
+            if m:
+                base = m.group(1).rsplit("/", 1)[-1]
+                cur = re.sub(r"-[0-9a-f]{16}$", "", base)
+            else:
+                cur = line.strip()
+        else:
+            cur = line.strip()
+        continue
+    rm = re.match(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", line)
+    if rm:
+        rows.append((cur or "unknown", rm.group(1), int(rm.group(2)), int(rm.group(3)), int(rm.group(4))))
 assert rows, "cargo test produced no 'test result:' lines"
-bad = [r for r in rows if r[0] != "ok" or int(r[2]) != 0]
+bad = [r for r in rows if r[1] != "ok" or r[3] != 0]
 assert not bad, f"failing test harnesses: {bad}"
-ok_rows = [r for r in rows if r[0] == "ok"]
-assert ok_rows, "no 'test result: ok' lines"
-passed = sum(int(r[1]) for r in ok_rows)
-ignored = sum(int(r[3]) for r in ok_rows)
-assert any(int(r[1]) > 0 for r in ok_rows), "no tests actually ran"
-assert passed >= 16, f"expected >=16 passing tests, got {passed}"
-print(f"cargo test: {passed} passed across {len(ok_rows)} harnesses ({ignored} ignored)")
+for name, status, passed_h, failed_h, ignored_h in rows:
+    print(f"  harness {name}: {passed_h} passed, {failed_h} failed, {ignored_h} ignored")
+passed = sum(r[2] for r in rows)
+ignored = sum(r[4] for r in rows)
+assert ignored == 0, f"ignored tests must stay 0, got {ignored} ignored across harnesses"
+# Floor = 48: the P1 test baseline (3 lem + 5 cli + 6 mcp + 13 bridge + 5 proto + 9 registry
+# + 7 store). The floor pins existing coverage; new tests must raise the actual count, and
+# deleting tests must never silently pass.
+assert passed >= 48, f"test-count floor 48 (P1 baseline of 48 tests), got {passed}"
+assert any(r[2] > 0 for r in rows), "no tests actually ran"
+print(f"cargo test: {passed} passed across {len(rows)} harnesses ({ignored} ignored, floor 48)")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test exit-status gate green, >=16 passed, 0 failed"
+ok "workspace builds, cargo test gate green: >=48 passed floor, 0 failed, 0 ignored (per-harness counts printed)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
-rm -rf store store.hidden artifacts bridge-state
-$LEM store init
+if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
+if ! $LEM store init; then die "store init"; fi
 if ! $LEM definition commit --store store --from definitions/strata --reason "M0 seed" >/dev/null; then
   die "definition commit"
 fi
@@ -71,81 +101,152 @@ assert f"Lem-Definition: strata@{drev}" in msg, msg
 print("definition commit: subject + actor/reason/Lem-Actor/Lem-Date/Lem-Revision/Lem-Definition exact")
 EOF
 then die "definition commit metadata/trailers"; fi
-$LEM tools render --out store/interface/tools.json >/dev/null
-if ! git -C store add -- interface/tools.json >/dev/null 2>&1; then die "stage interface/tools.json"; fi
-if ! git -C store commit -q -m "interface: tools.json rendering (§5)"; then die "commit interface/tools.json"; fi
-if ! git -C store ls-files --error-unmatch interface/tools.json >/dev/null 2>&1; then
-  die "interface/tools.json is not tracked"
+ok "git store init + definition commit (subject + §5.1 trailers exact)"
+
+# §12.5 exit #3 / §5.1: interface/tools.json is committed THROUGH lem-store via
+# `lem tools render --store store --commit` (no raw git add/commit bypass).
+if ! $LEM tools render --store store --commit --reason "M0 interface rendering" > "$WORK/render-commit.json"; then
+  die "tools render --commit"
 fi
-if ! git -C store show HEAD:interface/tools.json | diff -u - <($LEM tools list --json) >/dev/null; then
+if ! python3 - "$WORK/render-commit.json" store <<'EOF'
+import hashlib, json, re, subprocess, sys
+render_json, store = sys.argv[1:3]
+out = json.load(open(render_json, encoding="utf-8"))
+assert set(out.keys()) == {"interface", "path", "commit", "revision"}, sorted(out.keys())
+assert out["interface"] == "interface/tools.json", out
+assert out["path"].endswith("interface/tools.json"), out["path"]
+commit = out["commit"]
+assert re.fullmatch(r"[0-9a-f]{16}", commit), commit
+head_short = subprocess.check_output(["git", "-C", store, "rev-parse", "--short=16", "HEAD"]).decode().strip()
+assert commit == head_short, f"render output commit {commit} != HEAD short {head_short}"
+msg = subprocess.check_output(["git", "-C", store, "log", "-1", "--format=%s%n%n%b"]).decode()
+assert msg.splitlines()[0] == "interface: tools.json rendering (§5)", msg.splitlines()[0]
+assert "actor: cli:operator" in msg, msg
+assert "reason: M0 interface rendering" in msg, msg
+assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), msg
+assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), msg
+blob = subprocess.check_output(["git", "-C", store, "show", "HEAD:interface/tools.json"])
+rev = hashlib.sha256(blob).hexdigest()[:16]
+assert out["revision"] == rev, f"printed revision {out['revision']} != sha256(blob)[:16] {rev}"
+assert f"Lem-Revision: {rev}" in msg, f"missing Lem-Revision {rev}\n{msg}"
+assert "Lem-Definition:" not in msg, "interface commit must not claim a definition edit"
+files = subprocess.check_output(["git", "-C", store, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]).decode().split()
+assert files == ["interface/tools.json"], f"interface commit touched unexpected files: {files}"
+tracked = subprocess.check_output(["git", "-C", store, "ls-files"]).decode().splitlines()
+assert "interface/tools.json" in tracked, f"interface/tools.json not tracked: {tracked}"
+status = subprocess.check_output(["git", "-C", store, "status", "--porcelain"]).decode()
+assert status.strip() == "", f"store left dirty after render --commit: {status}"
+print(f"interface commit: lem tools render --commit {commit} — subject/actor/reason/Lem-Actor/Lem-Date/Lem-Revision {rev} exact, 1 file, clean tree")
+EOF
+then die "tools render --commit metadata/trailers"; fi
+if ! $LEM tools list --json > "$WORK/cli-tools.json"; then die "lem tools list --json failed"; fi
+if ! diff -u "$WORK/cli-tools.json" store/interface/tools.json >/dev/null; then
+  die "store/interface/tools.json != lem tools list --json"
+fi
+if ! git -C store show HEAD:interface/tools.json > "$WORK/head-tools.json"; then
+  die "git show HEAD:interface/tools.json failed"
+fi
+if ! diff -u "$WORK/head-tools.json" "$WORK/cli-tools.json" >/dev/null; then
   die "committed HEAD:interface/tools.json != lem tools list --json"
 fi
-ok "git store init + definition commit (trailers) + interface/tools.json tracked & byte-identical to CLI"
+ok "interface/tools.json: rendered+committed via lem tools render --commit (§5.1 trailers, 1 file, clean tree), tracked & byte-identical to CLI"
 
 echo "== 2. bridges a/b: same definition, same model (§17.4 duplicate case) =="
-$LEM bridge new --store store --bridge qwen4-eval-a --definition strata --model unsloth-UD-IQ4_XS \
+# Pure /bin/cat replay fixtures run with a 3.0 s heartbeat so exact record counts cannot be
+# broken by an incidental gap under machine load; the gap fixtures keep heartbeat 1.0 and need
+# a real gap (asserted tolerantly below).
+if ! $LEM bridge new --store store --bridge qwen4-eval-a --definition strata --model unsloth-UD-IQ4_XS \
   --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/strata-mixed.log \
-  --heartbeat 0.5 --env PATH=/usr/bin:/bin >/dev/null
-$LEM bridge new --store store --bridge qwen4-eval-b --definition strata --model unsloth-UD-IQ4_XS \
+  --heartbeat 3.0 --env PATH=/usr/bin:/bin >/dev/null; then die "bridge new qwen4-eval-a"; fi
+if ! $LEM bridge new --store store --bridge qwen4-eval-b --definition strata --model unsloth-UD-IQ4_XS \
   --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/cr-progress.log \
-  --heartbeat 0.5 >/dev/null
-$LEM bridge new --store store --bridge gap-c --definition strata --model none \
+  --heartbeat 3.0 >/dev/null; then die "bridge new qwen4-eval-b"; fi
+if ! $LEM bridge new --store store --bridge gap-c --definition strata --model none \
   --exe /bin/sh --cwd "$PWD" --argv -c --argv 'echo strata generate: dense weights loading; sleep 1.6; echo done' \
-  --heartbeat 1.0 >/dev/null
-$LEM bridge new --store store --bridge trap-d --definition strata --model none \
-  --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/unless-trap.log --heartbeat 0.5 >/dev/null
-$LEM bridge new --store store --bridge silent-d --definition strata --model none \
+  --heartbeat 1.0 >/dev/null; then die "bridge new gap-c"; fi
+if ! $LEM bridge new --store store --bridge trap-d --definition strata --model none \
+  --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/unless-trap.log --heartbeat 3.0 >/dev/null; then
+  die "bridge new trap-d"
+fi
+if ! $LEM bridge new --store store --bridge silent-d --definition strata --model none \
   --exe /bin/sh --cwd "$PWD" --argv tests/fixtures/silent-60s.sh \
-  --env SILENCE_SECS=1.6 --heartbeat 1.0 >/dev/null
-ok "bridges created: qwen4-eval-a/b (same definition+model), gap-c, trap-d, silent-d"
+  --env SILENCE_SECS=1.6 --heartbeat 1.0 >/dev/null; then die "bridge new silent-d"; fi
+ok "bridges created: qwen4-eval-a/b (same definition+model, replay heartbeat 3.0), gap-c, trap-d (replay 3.0), silent-d"
 
-# §4.5 reserved words and bad slug shapes: refusal must carry the reason, and NOT create a config.
+# §4.5 reserved words + CLI-verb superset + bad slug shapes: refusal must carry the reason,
+# exit with the typed usage/bad_args status (2), and NOT create a config.
 reject_bad_name() {
   local name="$1" rc=0 out
   out=$($LEM bridge new --store store --bridge "$name" --definition strata --model none \
         --exe /bin/true --cwd "$PWD" --heartbeat 0.5 2>&1) || rc=$?
   [ "$rc" -ne 0 ] || die "bad bridge name '$name' was accepted"
+  [ "$rc" -eq 2 ] || die "bad bridge name '$name' exited $rc, expected typed bad_args exit 2"
   printf '%s\n' "$out" | grep -q "bad bridge name" \
     || die "bridge name '$name' rejected without §4.5 reason: $out"
   [ ! -e "store/bridges/$name" ] || die "rejected bridge name '$name' wrote a config"
 }
-c64=$(printf 'c%.0s' {1..64})
+c64=$(printf 'c%.0s' {1..64}) || die "64-char probe name construction"
 [ "${#c64}" -eq 64 ] || die "64-char probe name construction"
-for bad in list new AB a "$c64"; do reject_bad_name "$bad"; done
+len63=$(printf 'a'; printf 'b%.0s' {1..62}) || die "63-char probe name construction"
+[ "${#len63}" -eq 63 ] || die "63-char probe name construction"
+for bad in list new tune run push set tools mcp help AB -ab a "$c64"; do
+  reject_bad_name "$bad"
+done
 
-if ! slug_out=$($LEM bridge new --store store --bridge smoke-ok-1 --definition strata --model none \
-      --exe /bin/true --cwd "$PWD" --heartbeat 0.5 2>&1); then
-  die "accepted slug smoke-ok-1 failed: $slug_out"
-fi
-printf '%s\n' "$slug_out" | grep -q '"bridge": "smoke-ok-1"' \
-  || die "accepted slug smoke-ok-1 missing from output: $slug_out"
-test -f store/bridges/smoke-ok-1/desired.toml || die "accepted slug smoke-ok-1 not persisted"
-git -C store show HEAD:bridges/smoke-ok-1/desired.toml > "$WORK/slug-desired.toml"
-if ! grep -q 'bridge = "smoke-ok-1"' "$WORK/slug-desired.toml"; then
-  die "accepted slug smoke-ok-1 not committed"
-fi
-ok "reserved/short/uppercase/overlong names refused with §4.5 reason (no config), slug smoke-ok-1 accepted & committed"
+# Accepted boundaries per §4.5 shape: min len 2, max len 63, dot/underscore/dash after first char.
+accept_slug() {
+  local name="$1" out committed
+  if ! out=$($LEM bridge new --store store --bridge "$name" --definition strata --model none \
+        --exe /bin/true --cwd "$PWD" --heartbeat 3.0 2>&1); then
+    die "accepted slug '$name' failed: $out"
+  fi
+  printf '%s\n' "$out" | grep -Fq "\"bridge\": \"$name\"" \
+    || die "accepted slug '$name' missing from output: $out"
+  test -f "store/bridges/$name/desired.toml" || die "accepted slug '$name' not persisted"
+  if ! committed=$(git -C store show "HEAD:bridges/$name/desired.toml"); then
+    die "committed config for accepted slug '$name' missing"
+  fi
+  printf '%s\n' "$committed" | grep -Fq "bridge = \"$name\"" \
+    || die "accepted slug '$name' not committed with bridge field"
+}
+accept_slug smoke-ok-1
+accept_slug ab
+accept_slug "$len63"
+accept_slug a.b_c-d
+ok "§4.5 slug loop: reserved list/new/tune + CLI verbs run/push/set/tools/mcp/help, len1/len64/leading-dash/uppercase refused rc=2 with reason & no config; accepted boundaries ab(len2), len63, a.b_c-d (+smoke-ok-1) persisted & committed"
 
 echo "== 3. M1: 3 arg edits + 2 env edits + 1 extraction rule — six mutations, one commit each =="
-base_before=$(git -C store rev-parse HEAD)
-c_before=$(git -C store rev-list --count HEAD)
-$LEM bridge set --store store --bridge qwen4-eval-a \
-  --argv-append tests/fixtures/no-timestamps.log --reason "M1 arg edit 1: append fixture" >/dev/null
-$LEM bridge set --store store --bridge qwen4-eval-a \
-  --env STRATA_SSD_KEEPALIVE=0 --reason "M1 env edit 1: keepalive" >/dev/null
-$LEM bridge set --store store --bridge qwen4-eval-a \
-  --env LEM_TOKEN=secret:demo_token --reason "M1 env edit 2: secret ref" >/dev/null
-$LEM bridge set --store store --bridge gap-c \
-  --argv-append noop-arg-1 --reason "M1 arg edit 2: extra sh arg" >/dev/null
-$LEM bridge set --store store --bridge gap-c \
-  --argv-append noop-arg-2 --reason "M1 arg edit 3: second extra sh arg" >/dev/null
-$LEM extract append --store store --name strata --block '[error.oom]
+if ! base_before=$(git -C store rev-parse HEAD); then die "rev-parse HEAD before M1"; fi
+if ! c_before=$(git -C store rev-list --count HEAD); then die "commit count before M1"; fi
+if ! $LEM bridge set --store store --bridge qwen4-eval-a \
+  --argv-append tests/fixtures/no-timestamps.log --reason "M1 arg edit 1: append fixture" >/dev/null; then
+  die "M1 bridge set a argv-append"
+fi
+if ! $LEM bridge set --store store --bridge qwen4-eval-a \
+  --env STRATA_SSD_KEEPALIVE=0 --reason "M1 env edit 1: keepalive" >/dev/null; then
+  die "M1 bridge set a env keepalive"
+fi
+if ! $LEM bridge set --store store --bridge qwen4-eval-a \
+  --env LEM_TOKEN=secret:demo_token --reason "M1 env edit 2: secret ref" >/dev/null; then
+  die "M1 bridge set a env secret ref"
+fi
+if ! $LEM bridge set --store store --bridge gap-c \
+  --argv-append noop-arg-1 --reason "M1 arg edit 2: extra sh arg" >/dev/null; then
+  die "M1 bridge set gap-c arg 1"
+fi
+if ! $LEM bridge set --store store --bridge gap-c \
+  --argv-append noop-arg-2 --reason "M1 arg edit 3: second extra sh arg" >/dev/null; then
+  die "M1 bridge set gap-c arg 2"
+fi
+if ! $LEM extract append --store store --name strata --block '[error.oom]
 any_of = ["out of memory", "bad_alloc"]
 unless = ["no error"]
-event = "oom"' --reason "M1 extraction rule edit: error.oom" >/dev/null
-c_after=$(git -C store rev-list --count HEAD)
+event = "oom"' --reason "M1 extraction rule edit: error.oom" >/dev/null; then
+  die "M1 extract append error.oom"
+fi
+if ! c_after=$(git -C store rev-list --count HEAD); then die "commit count after M1"; fi
 [ "$((c_after - c_before))" -eq 6 ] || die "expected 6 commits, got $((c_after - c_before))"
-EXTRACT_COMMIT=$(git -C store rev-parse HEAD)
+if ! EXTRACT_COMMIT=$(git -C store rev-parse HEAD); then die "rev-parse extract commit"; fi
 if ! python3 - store "$base_before" <<'EOF'
 import hashlib, re, subprocess, sys
 store, base_before = sys.argv[1], sys.argv[2]
@@ -194,16 +295,17 @@ ok "M1: 3 arg edits + 2 env edits + 1 extraction rule = 6 commits; subjects + tr
 
 echo "== 4. push bundles; secrets stay references in git and in the bundle (§4.4) =="
 grep -q "secret:demo_token" store/bridges/qwen4-eval-a/desired.toml || die "secret ref in git config"
-! grep -rq "lem-demo-value" store/ || die "plaintext secret in git"
-mkdir -p bridge-state/secrets && printf 'lem-demo-value' > bridge-state/secrets/demo_token
-chmod 400 bridge-state/secrets/demo_token
+grep_no_match "plaintext secret in git" store "lem-demo-value" -F
+if ! mkdir -p bridge-state/secrets; then die "mkdir bridge-state/secrets"; fi
+if ! printf 'lem-demo-value' > bridge-state/secrets/demo_token; then die "write secrets/demo_token"; fi
+if ! chmod 400 bridge-state/secrets/demo_token; then die "chmod secrets/demo_token"; fi
 for b in qwen4-eval-a qwen4-eval-b gap-c trap-d silent-d; do
   if ! $LEM bridge push --store store --state bridge-state --bridge "$b" > "$WORK/push-$b.json"; then
     die "bridge push $b"
   fi
   test -f "bridge-state/bridges/$b/bundle.json" || die "bundle missing for $b"
 done
-! grep -rq "lem-demo-value" bridge-state/bridges/ || die "secret value in a bundle"
+grep_no_match "secret value in a bundle" bridge-state/bridges "lem-demo-value" -F
 ok "bundles persisted (atomic) for 5 bridges; secrets are references in git and bundles (§4.4)"
 
 echo "== 5. runs: a (mixed+nots), b (cr), c (gap), trap, silent — §13 M0 acceptance =="
@@ -223,11 +325,11 @@ run_online qwen4-eval-b "M0 run b" run-b-online.json
 run_online gap-c "M0 run c" run-gap-online.json
 run_online trap-d "M0 run trap" run-trap-online.json
 run_online silent-d "M0 run silent" run-silent-online.json
-ART_A=$(run_artifact_sha "$WORK/run-a-online.json")
-ART_B=$(run_artifact_sha "$WORK/run-b-online.json")
-ART_C=$(run_artifact_sha "$WORK/run-gap-online.json")
-ART_T=$(run_artifact_sha "$WORK/run-trap-online.json")
-ART_S=$(run_artifact_sha "$WORK/run-silent-online.json")
+if ! ART_A=$(run_artifact_sha "$WORK/run-a-online.json"); then die "artifact_sha256 parse: run a"; fi
+if ! ART_B=$(run_artifact_sha "$WORK/run-b-online.json"); then die "artifact_sha256 parse: run b"; fi
+if ! ART_C=$(run_artifact_sha "$WORK/run-gap-online.json"); then die "artifact_sha256 parse: run gap-c"; fi
+if ! ART_T=$(run_artifact_sha "$WORK/run-trap-online.json"); then die "artifact_sha256 parse: run trap-d"; fi
+if ! ART_S=$(run_artifact_sha "$WORK/run-silent-online.json"); then die "artifact_sha256 parse: run silent-d"; fi
 F_A="artifacts/${ART_A:0:2}/$ART_A.jsonl"
 F_B="artifacts/${ART_B:0:2}/$ART_B.jsonl"
 F_C="artifacts/${ART_C:0:2}/$ART_C.jsonl"
@@ -244,18 +346,47 @@ done
 ok "content-addressed artifacts (sha256(file)==name), 5 distinct runs, no a/b collision"
 
 # V5: exact record assertions for the mixed+no-timestamps fixture run (qwen4-eval-a).
-if ! python3 - "$F_A" store/bridges/qwen4-eval-a/desired.toml store/definitions/strata/definition.toml <<'EOF'
-import hashlib, json, re, sys
-F_A, desired_path, def_path = sys.argv[1:4]
+if ! python3 - "$F_A" store/bridges/qwen4-eval-a/desired.toml store/definitions/strata/definition.toml \
+    tests/fixtures/strata-mixed.log tests/fixtures/no-timestamps.log <<'EOF'
+import datetime, hashlib, json, re, sys, time
+F_A, desired_path, def_path, strata_fixture, nots_fixture = sys.argv[1:6]
 recs = [json.loads(l) for l in open(F_A, encoding="utf-8") if l.strip()]
 assert len(recs) == 24, f"expected 24 records (20 mixed + 4 no-timestamp), got {len(recs)}"
 assert all(r.get("kind") == "line" for r in recs), "non-line record in a plain fixture run"
 assert [r["seq"] for r in recs] == list(range(1, len(recs) + 1)), "seq must be 1..N with no gaps"
-ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+
+# Raw bytes are never rewritten: raws EQUAL the /bin/cat concatenation of strata-mixed + no-timestamps
+# line-for-line, including the blank line and the no-native-timestamp lines (not selected lines).
+sm_bytes = open(strata_fixture, "rb").read()
+nots_bytes = open(nots_fixture, "rb").read()
+assert sm_bytes.endswith(b"\n") and nots_bytes.endswith(b"\n"), "fixtures end with newline"
+sm_lines = sm_bytes.decode("utf-8").splitlines()
+nots_lines = nots_bytes.decode("utf-8").splitlines()
+expected_raws = sm_lines + nots_lines
+assert len(sm_lines) == 20 and len(nots_lines) == 4 and len(expected_raws) == 24, (len(sm_lines), len(nots_lines))
+assert [r["raw"] for r in recs] == expected_raws, (
+    f"raws must equal fixture content line-for-line (strata-mixed then no-timestamps); got {[r['raw'] for r in recs]}"
+)
+assert [r["raw"] for r in recs[:20]] == sm_lines and [r["raw"] for r in recs[20:]] == nots_lines
+
+# ingest_ts: RFC3339 with ms, full date/time field ranges, and within ±120 s of wall clock now.
+ts_re = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z$")
+now_epoch = time.time()
 for r in recs:
     ts = r["ingest_ts"]
-    assert ts_re.match(ts), f"ingest_ts not RFC3339 with ms: {ts}"
-    assert 0 <= int(ts[11:13]) <= 23 and 0 <= int(ts[14:16]) <= 59 and 0 <= int(ts[17:19]) <= 59
+    m = ts_re.match(ts)
+    assert m, f"ingest_ts not RFC3339 with ms: {ts}"
+    y, mo, day, hh, mi, ss, ms = (int(g) for g in m.groups())
+    assert 2025 <= y <= 2100, f"ingest_ts year out of sanity window: {ts}"
+    assert 1 <= mo <= 12, f"ingest_ts month out of range: {ts}"
+    assert 1 <= day <= 31, f"ingest_ts day out of range: {ts}"
+    assert 0 <= hh <= 23, f"ingest_ts hour out of range: {ts}"
+    assert 0 <= mi <= 59, f"ingest_ts minute out of range: {ts}"
+    assert 0 <= ss <= 59, f"ingest_ts second out of range: {ts}"
+    assert 0 <= ms <= 999, f"ingest_ts ms out of range: {ts}"
+    dt = datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc)
+    delta = abs(dt.timestamp() - now_epoch)
+    assert delta <= 120, f"ingest_ts {ts} outside ±120 s of now (delta {delta:.1f}s)"
 monos = [r["mono_ns"] for r in recs]
 assert all(isinstance(x, int) for x in monos)
 assert all(a < b for a, b in zip(monos, monos[1:])), "mono_ns not strictly increasing"
@@ -304,15 +435,17 @@ assert len(ingest) == 21, f"expected 21 ingest lines, got {len(ingest)}"
 assert all("ts_native" not in r for r in ingest), "ingest record carries ts_native"
 assert all(r["ts_source"] in ("native", "ingest") for r in recs)
 
-# The 4 lines from no-timestamps.log: ingest source, no ts_native.
+# The 4 lines from no-timestamps.log: ingest source, no ts_native, in fixture order.
 nots_starts = [
     "strata serve: engine warm, no native timestamps",
     "strata generate: the SSD is kept awake",
     "strata verify: captured the 1-token window",
     "strata serve: prompt 4096 tokens",
 ]
-nots = [r for r in recs if any(r["raw"].startswith(p) for p in nots_starts)]
+nots = recs[20:]
 assert len(nots) == 4, f"expected 4 no-timestamps lines, got {len(nots)}"
+assert [r["raw"] for r in nots] == nots_lines, "no-timestamps raws mismatch fixture"
+assert all(r["raw"].startswith(p) for r, p in zip(nots, nots_starts)), "no-timestamps line order/content"
 assert all(r["ts_source"] == "ingest" and "ts_native" not in r for r in nots)
 
 # All 4 decode tok/s metric captures, in artifact order.
@@ -330,13 +463,14 @@ vram = [r["fields"]["vram_free_gib"] for r in recs if "fields" in r and "vram_fr
 assert vram == [20.68, 19.61], f"vram captures: {vram}"
 assert set(vram) == {20.68, 19.61} and len(vram) == 2
 
-# OOM event on the one CUDA OOM line; the 'no error' trap lines stay non-error.
+# OOM event on the one CUDA OOM line; the 'no error' trap lines stay level=info, no event.
 oom = [r for r in recs if r.get("event") == "oom"]
 assert len(oom) == 1 and oom[0]["level"] == "error", f"oom event wrong: {oom}"
 assert oom[0]["raw"] == "strata serve: CUDA error: out of memory allocating 2048 MiB on CUDA0"
 trap_lines = [r for r in recs if "no error" in r["raw"]]
-assert trap_lines and all(r["level"] != "error" and r.get("event") != "oom" for r in trap_lines), "unless-clause failed"
-
+assert trap_lines and all(r["level"] == "info" and r.get("event") != "oom" for r in trap_lines), (
+    f"unless-clause failed / trap not info: {trap_lines}"
+)
 # model_loaded typed event: exactly one, seconds 1.8.
 loaded = [r for r in recs if r.get("event") == "model_loaded"]
 assert len(loaded) == 1 and loaded[0]["raw"].startswith("strata-vision: model files loaded in 1.8 s")
@@ -344,10 +478,10 @@ assert abs(loaded[0]["fields"]["seconds"] - 1.8) < 1e-9, loaded
 
 # blank line preserved as raw "" with seq 3
 assert recs[2]["raw"] == "" and recs[2]["level"] == "info"
-print("records", len(recs), "exact: seq 1..24, native=3, ingest=21, tok/s", tps, "vram", vram)
+print("records", len(recs), "exact: seq 1..24, raws == 20 mixed + 4 no-ts fixture lines, ingest_ts ranges in 2026 + ±120s, native=3, ingest=21, tok/s", tps, "vram", vram)
 EOF
 then die "record assertions"; fi
-ok "M0: 24 records exact — seq 1..24, RFC3339-ms ingest_ts, mono_ns increasing, native ts values, ingest no ts_native, tok/s [50.0,81.4,52.5,50.0], WARNING→warn, vram {20.68,19.61}"
+ok "M0: 24 records exact — seq 1..24, raws EQUAL /bin/cat fixture content line-for-line (20 mixed + 4 no-ts), ingest_ts month/day/hour/min/sec ranges + within ±120s of now, mono_ns increasing, native ts values, ingest no ts_native, tok/s [50.0,81.4,52.5,50.0], WARNING→warn, vram {20.68,19.61}, traps level=info"
 
 # §6.1: cr file → ONE seq (=1), many update events; raws line-for-line from fixture.
 if ! python3 - "$F_B" tests/fixtures/cr-progress.log <<'EOF'
@@ -366,7 +500,9 @@ EOF
 then die "cr assertions"; fi
 ok "M0: 400 \\r updates on one line = one seq (==1), 1 line + 399 update events, raws match fixture (§6.1)"
 
-# §6 gap marker (gap-c): kinds Line→Gap→Line, raw=="", idle_s >= heartbeat_s, distinct seqs, level=gap.
+# §6 gap marker (gap-c): ≥1 contiguous Gap between Line* ... Line*, raw=="", idle_s >= heartbeat_s,
+# distinct contiguous seqs, level=gap, ts_source=ingest, no event/ts_native/fields. The gap is
+# needed, but the exact count is tolerant (a slow host may emit extra contiguous gaps).
 if ! python3 - "$F_C" store/bridges/gap-c/desired.toml <<'EOF'
 import json, re, sys
 recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
@@ -375,23 +511,28 @@ m = re.search(r"^heartbeat_s\s*=\s*([0-9.]+)\s*$", desired, re.M)
 assert m, "heartbeat_s missing from desired.toml"
 heartbeat = float(m.group(1))
 kinds = [r["kind"] for r in recs]
-assert kinds == ["line", "gap", "line"], f"expected Line,Gap,Line, got {kinds} (records {len(recs)})"
-assert [r["seq"] for r in recs] == [1, 2, 3], "seq must be distinct and contiguous"
-gap = recs[1]
-assert gap["level"] == "gap", f"gap level: {gap['level']}"
-assert gap["raw"] == "", f"gap raw must be empty: {gap['raw']!r}"
-assert gap["ts_source"] == "ingest" and "ts_native" not in gap and "event" not in gap
-assert isinstance(gap.get("idle_s"), (int, float)) and gap["idle_s"] >= heartbeat, (
-    f"idle_s {gap.get('idle_s')} < heartbeat_s {heartbeat}"
-)
+assert len(recs) >= 3, f"expected Line + ≥1 Gap + Line, got {len(recs)} records: {kinds}"
+assert kinds[0] == "line" and kinds[-1] == "line", f"must start/end with a line: {kinds}"
+gaps = recs[1:-1]
+assert gaps and all(r["kind"] == "gap" for r in gaps), f"gaps must be contiguous between lines: {kinds}"
+assert [r["seq"] for r in recs] == list(range(1, len(recs) + 1)), "seq must be distinct and contiguous 1..N"
+for gap in gaps:
+    assert gap["level"] == "gap", f"gap level: {gap['level']}"
+    assert gap["raw"] == "", f"gap raw must be empty: {gap['raw']!r}"
+    assert gap["ts_source"] == "ingest" and "ts_native" not in gap and "event" not in gap, gap
+    assert "fields" not in gap, f"gap must not carry extracted fields: {gap}"
+    assert isinstance(gap.get("idle_s"), (int, float)) and gap["idle_s"] >= heartbeat, (
+        f"idle_s {gap.get('idle_s')} < heartbeat_s {heartbeat}"
+    )
 assert recs[0]["raw"] == "strata generate: dense weights loading"
-assert recs[2]["raw"] == "done"
-print(f"gap-c: Line,Gap,Line seqs 1,2,3 idle_s {gap['idle_s']} >= heartbeat {heartbeat} level=gap raw=''")
+assert recs[-1]["raw"] == "done"
+print(f"gap-c: Line + {len(gaps)} contiguous Gap(s) + Line, seqs 1..{len(recs)} distinct, idle_s>=heartbeat {heartbeat}, level=gap raw='' ts_source=ingest no event/ts_native")
 EOF
 then die "gap marker assertions"; fi
-ok "M0: silence emits Line→Gap→Line marker (raw='', idle_s>=heartbeat_s, distinct seq, level=gap) (§6)"
+ok "M0: silence emits Line→Gap+(≥1 contiguous)→Line marker (raw='', ts_source=ingest, no event/ts_native, idle_s>=heartbeat_s, seqs 1..N distinct, level=gap) (§6)"
 
 # V7: tests/fixtures/silent-60s.sh exercised as a dedicated scaled mini-run.
+# Tolerant on gap count, strict on every gap field (same asserts as gap-c) + model_loaded event.
 if ! python3 - "$F_S" store/bridges/silent-d/desired.toml <<'EOF'
 import json, re, sys
 recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
@@ -401,38 +542,48 @@ assert m and "SILENCE_SECS" in desired, "silent bridge must set SILENCE_SECS + h
 heartbeat = float(m.group(1))
 assert re.search(r'^SILENCE_SECS\s*=\s*"\d+(\.\d+)?\s*"\s*$', desired, re.M) or 'SILENCE_SECS = "1.6"' in desired, desired
 kinds = [r["kind"] for r in recs]
-assert kinds == ["line", "gap", "line"], f"expected Line,Gap,Line, got {kinds} ({len(recs)} records)"
-assert [r["seq"] for r in recs] == [1, 2, 3]
-gap = recs[1]
-assert gap["level"] == "gap" and gap["raw"] == ""
-assert isinstance(gap.get("idle_s"), (int, float)) and gap["idle_s"] >= heartbeat, gap
+assert len(recs) >= 3, f"expected Line + ≥1 Gap + Line, got {len(recs)} records: {kinds}"
+assert kinds[0] == "line" and kinds[-1] == "line", f"must start/end with a line: {kinds}"
+gaps = recs[1:-1]
+assert gaps and all(r["kind"] == "gap" for r in gaps), f"gaps must be contiguous between lines: {kinds}"
+assert [r["seq"] for r in recs] == list(range(1, len(recs) + 1)), "seq must be distinct and contiguous 1..N"
+for gap in gaps:
+    assert gap["level"] == "gap", f"gap level: {gap['level']}"
+    assert gap["raw"] == "", f"gap raw must be empty: {gap['raw']!r}"
+    assert gap["ts_source"] == "ingest" and "ts_native" not in gap and "event" not in gap, gap
+    assert "fields" not in gap, f"gap must not carry extracted fields: {gap}"
+    assert isinstance(gap.get("idle_s"), (int, float)) and gap["idle_s"] >= heartbeat, (
+        f"idle_s {gap.get('idle_s')} < heartbeat_s {heartbeat}"
+    )
 assert recs[0]["raw"] == "strata generate: dense weights loading"
-assert recs[2]["raw"] == "strata-vision: model files loaded in 1.7 s"
-assert recs[2].get("event") == "model_loaded", recs[2]
-assert abs(recs[2]["fields"]["seconds"] - 1.7) < 1e-9, recs[2]
-print(f"silent-60s.sh (SILENCE_SECS scaled, heartbeat {heartbeat}): Line,Gap,Line, gap idle_s {gap['idle_s']}, load 1.7s event")
+last = recs[-1]
+assert last["raw"] == "strata-vision: model files loaded in 1.7 s"
+assert last.get("event") == "model_loaded", last
+assert abs(last["fields"]["seconds"] - 1.7) < 1e-9, last
+print(f"silent-60s.sh (SILENCE_SECS scaled, heartbeat {heartbeat}): Line + {len(gaps)} Gap(s) + Line; gap idle_s>=heartbeat, level=gap raw='' ts_source=ingest no event/ts_native; load 1.7s event")
 EOF
 then die "silent-60s.sh mini-run assertions"; fi
-ok "M0 §17.6: tests/fixtures/silent-60s.sh scaled mini-run emits gap and keeps model_loaded 1.7 s event"
+ok "M0 §17.6: tests/fixtures/silent-60s.sh scaled mini-run emits ≥1 contiguous gap (same field asserts as gap-c) and keeps model_loaded 1.7 s event"
 
 # V6: [error.oom] any_of + unless trap with a genuine any_of token, plus any_of-only sibling.
 if ! python3 - "$F_T" <<'EOF'
 import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
-assert len(recs) == 2 and [r["seq"] for r in recs] == [1, 2]
+assert len(recs) == 2 and [r["seq"] for r in recs] == [1, 2], recs
+assert all(r["kind"] == "line" for r in recs), "trap fixture replay emitted non-line records"
 r0, r1 = recs
 assert r0["raw"] == "strata serve: CUDA error: out of memory allocating 1024 MiB (no error reported)"
 assert "out of memory" in r0["raw"] and "no error" in r0["raw"]
-assert r0["level"] != "error", f"unless clause did not excuse any_of token: {r0}"
+assert r0["level"] == "info", f"unless clause did not excuse any_of token / wrong level: {r0}"
 assert r0.get("event") is None, f"trap line became an event: {r0}"
 assert r1["raw"] == "strata serve: CUDA error: out of memory allocating 2048 MiB on CUDA0"
 assert "out of memory" in r1["raw"] and "no error" not in r1["raw"]
 assert r1["level"] == "error" and r1.get("event") == "oom", f"any_of-only sibling did not fire: {r1}"
 assert sum(1 for r in recs if r.get("event") == "oom") == 1
-print("unless trap: line 1 any_of+unless excused (no error/oom), line 2 any_of-only fires oom")
+print("unless trap: line 1 any_of+unless excused (level=info, no oom), line 2 any_of-only fires error+oom")
 EOF
 then die "unless trap assertions"; fi
-ok "M0 §7: [error.oom] any_of+unless trap genuinely excused, any_of-only sibling fires oom"
+ok "M0 §7: [error.oom] any_of+unless trap genuinely excused (level=info, no event), any_of-only sibling fires oom"
 
 # V4: run record exact cross-links (log ↔ config_rev ↔ definition_rev ↔ artifact sha ↔ run_id).
 if ! python3 - "$F_A" store/bridges/qwen4-eval-a/history/index.jsonl \
@@ -505,14 +656,172 @@ EOF
 then die "run record binding"; fi
 ok "M0: run record exact cross-links — open config_rev/definition_rev, close artifact_sha256/records/run_id/engine_id, meta + commit trailers"
 
-echo "== 5b. §4.4 secret values printed by the engine are scrubbed by the bridge itself =="
+# §4.5 multiplicity depth: the duplicate bridge qwen4-eval-b gets the SAME run-record
+# cross-link checks as a, plus proof that the two identical (definition, model) bridges have
+# distinct config revisions, artifacts, store paths/in, bridge-state dirs/WALs/rendered
+# argv, while definition_rev + model sha are equal; and §5.3: git never holds artifacts or
+# raw log jsonl blobs (only §5.1 history/index.jsonl metadata).
+if ! python3 - "$F_A" "$F_B" store "$WORK/push-qwen4-eval-a.json" "$WORK/push-qwen4-eval-b.json" <<'EOF'
+import hashlib, json, os, re, subprocess, sys
+F_A, F_B, store, push_a_json, push_b_json = sys.argv[1:6]
+
+def index(bridge):
+    p = f"{store}/bridges/{bridge}/history/index.jsonl"
+    lines = [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()]
+    return [l for l in lines if l["kind"] == "open"], [l for l in lines if l["kind"] == "close"]
+
+def def_version():
+    txt = open(f"{store}/definitions/strata/definition.toml", encoding="utf-8").read()
+    section, ver = None, None
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            section = s
+        elif section == "[id]":
+            m = re.match(r"version\s*=\s*(\d+)", s)
+            if m:
+                ver = int(m.group(1))
+    assert ver is not None, "definition [id].version missing"
+    return ver
+
+def check_run(bridge, f_artifact, opens, closes, reason_text):
+    assert len(opens) == 1 and len(closes) == 1, f"{bridge}: expected one open/close, got {len(opens)}/{len(closes)}"
+    o, c = opens[0], closes[0]
+    recs = [json.loads(l) for l in open(f_artifact, encoding="utf-8") if l.strip()]
+    run_id = o["run_id"]
+    assert o["run_id"] == c["run_id"] == recs[0]["run_id"], f"{bridge}: run_id mismatch"
+    assert o["engine_id"] == c["engine_id"] == recs[0]["engine_id"] == bridge, f"{bridge}: engine_id != bridge name"
+    desired = f"{store}/bridges/{bridge}/desired.toml"
+    desired_rev = hashlib.sha256(open(desired, "rb").read()).hexdigest()[:16]
+    assert o["config_rev"] == desired_rev, f"{bridge}: config_rev {o['config_rev']} != {desired_rev}"
+    assert o["definition_rev"] == def_version(), f"{bridge}: definition_rev mismatch"
+    assert o["model_sha256"] == "sha-demo" and o["engine_path"] == "/bin/cat", o
+    art_bytes = open(f_artifact, "rb").read()
+    art_sha = hashlib.sha256(art_bytes).hexdigest()
+    assert c["artifact_sha256"] == art_sha == os.path.basename(f_artifact).removesuffix(".jsonl"), (
+        f"{bridge}: artifact_sha256 mismatch"
+    )
+    assert c["records"] == len(recs) == sum(1 for l in art_bytes.splitlines() if l.strip()), f"{bridge}: record count mismatch"
+    assert c["exit_code"] == 0 and c["crash_class"] == "ok", c
+    meta_path = f"{store}/bridges/{bridge}/history/runs/{run_id}/meta.json"
+    meta = json.load(open(meta_path, encoding="utf-8"))
+    assert meta["open"] == o and meta["close"] == c, f"{bridge}: meta.json disagrees with index"
+    log = subprocess.check_output(["git", "-C", store, "log", "--format=%H\t%s"]).decode().splitlines()
+    matches = [l for l in log if f"run {run_id}:" in l]
+    assert len(matches) == 1, f"{bridge}: run commit count {matches}"
+    sha = matches[0].split("\t")[0]
+    msg = subprocess.check_output(["git", "-C", store, "log", "-1", "--format=%s%n%n%b", sha]).decode()
+    assert msg.splitlines()[0].startswith(f"run {run_id}:"), msg
+    assert "actor: cli:operator" in msg, msg
+    assert f"reason: {reason_text}" in msg, f"{bridge}: reason {reason_text!r} missing\n{msg}"
+    assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), msg
+    assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), msg
+    idx_rev = hashlib.sha256(open(f"{store}/bridges/{bridge}/history/index.jsonl", "rb").read()).hexdigest()[:16]
+    meta_rev = hashlib.sha256(open(meta_path, "rb").read()).hexdigest()[:16]
+    assert f"Lem-Revision: {idx_rev}" in msg and f"Lem-Revision: {meta_rev}" in msg, f"{bridge}: revision trailers missing\n{msg}"
+    assert "Lem-Definition:" not in msg, f"{bridge}: run commit claims definition edit\n{msg}"
+    return o, c, recs
+
+a_opens, a_closes = index("qwen4-eval-a")
+b_opens, b_closes = index("qwen4-eval-b")
+a_o, a_c, a_recs = check_run("qwen4-eval-a", F_A, a_opens, a_closes, "M0 run a")
+b_o, b_c, b_recs = check_run("qwen4-eval-b", F_B, b_opens, b_closes, "M0 run b")
+
+# Same definition + same model, distinct config revisions + distinct artifacts + distinct configs.
+assert a_o["definition_rev"] == b_o["definition_rev"], f"definition_rev differs: {a_o['definition_rev']} vs {b_o['definition_rev']}"
+assert a_o["model_sha256"] == b_o["model_sha256"] == "sha-demo", "model sha must be equal for a/b"
+assert a_o["engine_path"] == b_o["engine_path"] == "/bin/cat"
+assert a_o["config_rev"] != b_o["config_rev"], "a/b config_rev must differ (argv/env edits on a)"
+assert a_c["artifact_sha256"] != b_c["artifact_sha256"], "a/b artifact sha must differ"
+assert len(a_recs) == 24 and len(b_recs) == 400 and a_c["records"] != b_c["records"]
+
+# Separate bridge-state dirs for both: own rendered status, bundle, WAL dir and WAL file;
+# nothing shared across the two names; WAL records carry their own engine_id and raws.
+dir_a = "bridge-state/bridges/qwen4-eval-a"
+dir_b = "bridge-state/bridges/qwen4-eval-b"
+assert os.path.isdir(dir_a) and os.path.isdir(dir_b) and dir_a != dir_b
+rendered_a = json.load(open(dir_a + "/rendered.argv.json", encoding="utf-8"))
+rendered_b = json.load(open(dir_b + "/rendered.argv.json", encoding="utf-8"))
+push_a = json.load(open(push_a_json, encoding="utf-8"))
+push_b = json.load(open(push_b_json, encoding="utf-8"))
+assert rendered_a["run_id"] == a_o["run_id"] and rendered_b["run_id"] == b_o["run_id"], "rendered status run_id mismatch"
+assert rendered_a["run_id"] != rendered_b["run_id"], "rendered status collision across a/b"
+assert rendered_a["bundle_sha256"] == push_a["bundle_sha256"], "a rendered bundle sha != push"
+assert rendered_b["bundle_sha256"] == push_b["bundle_sha256"], "b rendered bundle sha != push"
+assert rendered_a["env"]["LEM_TOKEN"] == "secret:demo_token", "rendered argv must carry secret reference only"
+assert "lem-demo-value" not in json.dumps(rendered_a), "rendered argv leaked secret value"
+assert push_a["config_rev"] != push_b["config_rev"] and push_a["definition_rev"] == push_b["definition_rev"]
+
+wal_a_dir, wal_b_dir = dir_a + "/wal", dir_b + "/wal"
+assert os.path.isdir(wal_a_dir) and os.path.isdir(wal_b_dir) and wal_a_dir != wal_b_dir
+wal_a_file = os.path.join(wal_a_dir, a_o["run_id"] + ".jsonl")
+wal_b_file = os.path.join(wal_b_dir, b_o["run_id"] + ".jsonl")
+assert os.path.isfile(wal_a_file) and os.path.isfile(wal_b_file), "per-bridge WAL file missing"
+wal_a = [json.loads(l) for l in open(wal_a_file, encoding="utf-8") if l.strip()]
+wal_b = [json.loads(l) for l in open(wal_b_file, encoding="utf-8") if l.strip()]
+assert len(wal_a) == 24 and len(wal_b) == 400, (len(wal_a), len(wal_b))
+assert all(r["engine_id"] == "qwen4-eval-a" and r["run_id"] == a_o["run_id"] for r in wal_a)
+assert all(r["engine_id"] == "qwen4-eval-b" and r["run_id"] == b_o["run_id"] for r in wal_b)
+assert [r["raw"] for r in wal_a] == [r["raw"] for r in a_recs]
+assert [r["raw"] for r in wal_b] == [r["raw"] for r in b_recs]
+wal_a_names = sorted(os.listdir(wal_a_dir))
+wal_b_names = sorted(os.listdir(wal_b_dir))
+assert wal_a_names and wal_b_names
+assert all(n.startswith("qwen4-eval-a-") for n in wal_a_names), wal_a_names
+assert all(n.startswith("qwen4-eval-b-") for n in wal_b_names), wal_b_names
+assert not (set(wal_a_names) & set(wal_b_names)), "WAL file name collision across a/b"
+assert os.path.isfile(dir_a + "/bundle.json") and os.path.isfile(dir_b + "/bundle.json")
+
+# Separate store paths / index / run metadata for a and b.
+assert os.path.isfile(f"{store}/bridges/qwen4-eval-a/desired.toml")
+assert os.path.isfile(f"{store}/bridges/qwen4-eval-b/desired.toml")
+assert f"{store}/bridges/qwen4-eval-a/history/runs/{a_o['run_id']}/meta.json" != (
+    f"{store}/bridges/qwen4-eval-b/history/runs/{b_o['run_id']}/meta.json"
+)
+
+# §5.3: git tracks NO artifacts/ paths and NO raw-log jsonl; the only tracked .jsonl files
+# are §5.1 history/index.jsonl run records (open/close metadata, never log records/raws).
+tracked = subprocess.check_output(["git", "-C", store, "ls-files"]).decode().splitlines()
+assert tracked, "store tracks no files"
+assert not any(p.startswith("artifacts/") or "/artifacts/" in p for p in tracked), f"artifacts/ path tracked: {tracked}"
+assert not any(p.startswith("bridge-state") or "/bridge-state/" in p or p.endswith(".gz") for p in tracked), tracked
+jsonl_tracked = [p for p in tracked if p.endswith(".jsonl")]
+assert jsonl_tracked, "history indexes must be tracked"
+for p in jsonl_tracked:
+    assert re.fullmatch(r"bridges/[a-z0-9._-]+/history/index\.jsonl", p), f"unexpected tracked .jsonl path: {p}"
+    lines = [l for l in open(os.path.join(store, p), encoding="utf-8") if l.strip()]
+    assert lines, f"empty tracked index {p}"
+    assert all(len(l) < 2048 for l in lines), f"oversized tracked jsonl line (log blob?) in {p}"
+    for l in lines:
+        rec = json.loads(l)
+        assert rec.get("kind") in ("open", "close"), f"non-run-record in tracked index {p}: {rec}"
+        for forbidden in ("raw", "seq", "ts_source", "fields", "artifact_bytes"):
+            assert forbidden not in rec, f"log-record field {forbidden} in tracked history {p}"
+print(f"a/b multiplicity: a config_rev {a_o['config_rev'][:16]}… vs b {b_o['config_rev'][:16]}… differ; def_rev {a_o['definition_rev']} + model sha equal; artifacts 24 vs 400 records differ; separate bridge-state WAL/rendered dirs; {len(jsonl_tracked)} tracked .jsonl = only history/index.jsonl metadata")
+EOF
+then die "a/b multiplicity depth"; fi
+ok "M0 §4.5 multiplicity + §5.3: qwen4-eval-b own open/close/engine_id/meta/trailers; config_rev differs from a, definition_rev+model sha equal both, artifact shas differ; separate bridge-state dirs/WALs/rendered status; git tracks no artifacts/ or raw-log jsonl (only history/index.jsonl)"
+
+echo "== 5b. §4.4 secret values printed by the engine (stdout+stderr) are scrubbed by the bridge itself =="
 PLANTED_SECRET='lem-planted-secret-probe-7f3a'
-mkdir -p bridge-state/secrets
-printf '%s' "$PLANTED_SECRET" > bridge-state/secrets/print_probe_key
-chmod 400 bridge-state/secrets/print_probe_key
+# Snapshot repo-root files (outside runtime roots) BEFORE the secret checks: anything created or
+# modified under the engine's cwd (repo root) during the check is scanned for the planted secret
+# afterwards; unchanged source files (which legitimately contain this literal in verify.sh) are
+# not treated as leaks. Runtime roots are scanned in full except bridge-state/secrets.
+ROOT_BEFORE="$WORK/root-before.tsv"
+if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -printf '%p\t%T@\t%s\n' | sort > "$ROOT_BEFORE"; then
+  die "snapshot repo root files before secret check"
+fi
+if ! mkdir -p bridge-state/secrets; then die "mkdir bridge-state/secrets"; fi
+if ! printf '%s' "$PLANTED_SECRET" > bridge-state/secrets/print_probe_key; then die "write secrets/print_probe_key"; fi
+if ! chmod 400 bridge-state/secrets/print_probe_key; then die "chmod secrets/print_probe_key"; fi
+
+# secret-print-f: known 3-line script exercising BOTH channels: stdout secret, stderr secret,
+# plain tail. Short sleeps keep stdout/stderr interleave deterministic and below heartbeat 3.0.
 if ! $LEM bridge new --store store --bridge secret-print-f --definition strata --model none \
-      --exe /bin/sh --cwd "$PWD" --argv -c --argv 'echo "API_KEY=$API_KEY"; echo ok' \
-      --env API_KEY=secret:print_probe_key --heartbeat 0.5 >/dev/null; then
+      --exe /bin/sh --cwd "$PWD" \
+      --argv -c --argv 'echo "STDOUT_KEY=$API_KEY"; sleep 0.2; echo "STDERR_KEY=$API_KEY" 1>&2; sleep 0.2; echo "tail ok"' \
+      --env API_KEY=secret:print_probe_key --heartbeat 3.0 >/dev/null; then
   die "secret-print bridge new"
 fi
 if ! $LEM bridge push --store store --state bridge-state --bridge secret-print-f >/dev/null; then
@@ -522,64 +831,165 @@ if ! $LEM bridge run --store store --state bridge-state --artifacts artifacts \
       --bridge secret-print-f --online --reason "secret scrub probe" > "$WORK/run-secret.json"; then
   die "secret-print run"
 fi
-ART_SP=$(run_artifact_sha "$WORK/run-secret.json")
+if ! ART_SP=$(run_artifact_sha "$WORK/run-secret.json"); then die "artifact_sha256 parse: secret-print"; fi
 F_SP="artifacts/${ART_SP:0:2}/$ART_SP.jsonl"
 test -f "$F_SP" || die "secret-print artifact missing"
 [ "$(sha256sum "$F_SP" | awk '{print $1}')" = "$ART_SP" ] || die "secret-print artifact sha mismatch"
-if ! python3 - "$PLANTED_SECRET" "$WORK/run-secret.json" "$F_SP" <<'EOF'
-import json, os, sys
-needle, run_json, artifact = sys.argv[1:4]
+
+# secret-cap-h: max_line_bytes 16 cuts THROUGH a long line that contains the secret
+# (`pre-<secret>-post` + 24 chars). Scrub-before-cap must leave no secret prefix and keep the
+# [redacted] + [truncated N bytes] markers.
+if ! $LEM bridge new --store store --bridge secret-cap-h --definition strata --model none \
+      --exe /bin/sh --cwd "$PWD" --max-line 16 \
+      --argv -c --argv 'printf "pre-%s-post%s\n" "$API_KEY" AAAAAAAAAAAAAAAAAAAAAAAA' \
+      --env API_KEY=secret:print_probe_key --heartbeat 3.0 >/dev/null; then
+  die "secret-cap bridge new"
+fi
+if ! $LEM bridge push --store store --state bridge-state --bridge secret-cap-h >/dev/null; then
+  die "secret-cap bridge push"
+fi
+if ! $LEM bridge run --store store --state bridge-state --artifacts artifacts \
+      --bridge secret-cap-h --online --reason "secret cap probe" > "$WORK/run-secret-cap.json"; then
+  die "secret-cap run"
+fi
+if ! ART_SPC=$(run_artifact_sha "$WORK/run-secret-cap.json"); then die "artifact_sha256 parse: secret-cap"; fi
+F_SPC="artifacts/${ART_SPC:0:2}/$ART_SPC.jsonl"
+test -f "$F_SPC" || die "secret-cap artifact missing"
+[ "$(sha256sum "$F_SPC" | awk '{print $1}')" = "$ART_SPC" ] || die "secret-cap artifact sha mismatch"
+
+ROOT_AFTER="$WORK/root-after.tsv"
+if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -printf '%p\t%T@\t%s\n' | sort > "$ROOT_AFTER"; then
+  die "snapshot repo root files after secret check"
+fi
+if ! python3 - "$PLANTED_SECRET" "$WORK/run-secret.json" "$F_SP" \
+    "$WORK/run-secret-cap.json" "$F_SPC" "$WORK" "$ROOT_BEFORE" "$ROOT_AFTER" <<'EOF'
+import json, os, subprocess, sys
+needle, run_json, artifact, cap_json, cap_artifact, work, root_before, root_after = sys.argv[1:9]
+needle_bytes = needle.encode()
+prefix_bytes = needle[:12].encode()  # catches truncated/partial secret leaks too
+
 run = json.load(open(run_json, encoding="utf-8"))
-assert run["records"] > 0, "secret-print run produced no records"
+assert run["records"] == 3, f"secret-print run records = {run['records']}, expected exact 3"
 recs = [json.loads(l) for l in open(artifact, encoding="utf-8") if l.strip()]
-assert recs, "secret-print artifact empty"
-assert len(recs) == run["records"], f"artifact records {len(recs)} != run records {run['records']}"
+assert len(recs) == 3, f"secret-print artifact records = {len(recs)}, expected exact 3"
+expected = ["STDOUT_KEY=[redacted]", "STDERR_KEY=[redacted]", "tail ok"]
+assert [r["raw"] for r in recs] == expected, (
+    f"stdout+stderr secret lines must be preserved in order and scrubbed: {[r['raw'] for r in recs]}"
+)
+assert "STDOUT_KEY=[redacted]" in recs[0]["raw"] and "STDERR_KEY=[redacted]" in recs[1]["raw"]
 blob = json.dumps(recs, ensure_ascii=False)
 assert needle not in blob, f"artifact record leaked planted secret: {blob}"
-assert any(r.get("raw") == "API_KEY=[redacted]" for r in recs), (
-    f"printed secret line not scrubbed to [redacted]: {recs}"
-)
 wal = os.path.join(run["wal"], run["run_id"] + ".jsonl")
 assert os.path.isfile(wal), f"secret-print WAL missing: {wal}"
+wal_recs = [json.loads(l) for l in open(wal, encoding="utf-8") if l.strip()]
+assert len(wal_recs) == 3, f"WAL records = {len(wal_recs)}, expected 3"
+assert [r["raw"] for r in wal_recs] == expected, f"WAL raws differ from artifact: {[r['raw'] for r in wal_recs]}"
 wal_txt = open(wal, encoding="utf-8", errors="replace").read()
-assert needle not in wal_txt, f"WAL leaked planted secret: {wal_txt}"
-# No artifact jsonl, WAL file, or status/rendered/bundle file anywhere under the three
-# runtime roots may contain the literal secret. The read-only secrets dir itself is its
-# one legitimate home and is excluded.
-secrets_dir = os.path.abspath(os.path.join("bridge-state", "secrets"))
+assert needle not in wal_txt and needle[:12] not in wal_txt, f"WAL leaked planted secret: {wal_txt}"
+
+cap_run = json.load(open(cap_json, encoding="utf-8"))
+assert cap_run["records"] == 1, f"secret-cap run records = {cap_run['records']}, expected 1"
+cap_recs = [json.loads(l) for l in open(cap_artifact, encoding="utf-8") if l.strip()]
+assert len(cap_recs) == 1, f"secret-cap artifact records = {len(cap_recs)}"
+raw = cap_recs[0]["raw"]
+assert raw == "pre-[redacted]-p [truncated 27 bytes]", f"cap-truncated raw: {raw!r}"
+assert "[redacted]" in raw and "[truncated 27 bytes]" in raw, f"markers missing: {raw!r}"
+assert needle[:12] not in raw and needle not in raw, f"secret prefix leaked through cap: {raw!r}"
+assert cap_recs[0]["fields"].get("truncated") is True, cap_recs[0]
+cap_wal = os.path.join(cap_run["wal"], cap_run["run_id"] + ".jsonl")
+assert os.path.isfile(cap_wal), f"secret-cap WAL missing: {cap_wal}"
+cap_wal_recs = [json.loads(l) for l in open(cap_wal, encoding="utf-8") if l.strip()]
+assert len(cap_wal_recs) == 1 and cap_wal_recs[0]["raw"] == raw, cap_wal_recs
+
+def parse_manifest(path):
+    out = {}
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        parts = line.rsplit("\t", 2)
+        assert len(parts) == 3, f"bad root manifest line: {line!r}"
+        out[parts[0]] = (parts[1], parts[2])
+    return out
+
+before = parse_manifest(root_before)
+after = parse_manifest(root_after)
+changed_root = sorted(p for p, meta in after.items() if before.get(p) != meta)
+
+# Fail-closed scan: collect every read/walk error instead of skipping files.
+errors = []
 hits = []
-for root in ("store", "artifacts", "bridge-state"):
-    for dirpath, dirnames, filenames in os.walk(root):
-        if os.path.abspath(dirpath) == secrets_dir or os.path.abspath(dirpath).startswith(secrets_dir + os.sep):
+secrets_dir = os.path.abspath(os.path.join("bridge-state", "secrets"))
+roots = ["store", "artifacts", "bridge-state", work]
+
+def scan_bytes(p):
+    try:
+        data = open(p, "rb").read()
+    except OSError as e:
+        errors.append(f"unreadable {p}: {e}")
+        return
+    if needle_bytes in data or prefix_bytes in data:
+        hits.append(p)
+
+def on_walk_error(e):
+    errors.append(f"walk error: {e}")
+
+for root in roots:
+    if not os.path.exists(root):
+        errors.append(f"missing scan root: {root}")
+        continue
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=on_walk_error, followlinks=False):
+        da = os.path.abspath(dirpath)
+        if da == secrets_dir or da.startswith(secrets_dir + os.sep):
             dirnames[:] = []
             continue
         for fn in filenames:
-            p = os.path.join(dirpath, fn)
-            try:
-                data = open(p, "rb").read()
-            except OSError:
-                continue
-            if needle.encode() in data:
-                hits.append(p)
-assert not hits, f"planted secret leaked into runtime state files: {hits}"
-print(f"secret scrub: {len(recs)} records non-empty, API_KEY=[redacted], 0 leaks in store/ artifacts/ bridge-state/")
+            scan_bytes(os.path.join(dirpath, fn))
+
+# Repo-root/cwd files created or modified during the check (engine cwd == repo root).
+for p in changed_root:
+    scan_bytes(p)
+
+assert not errors, f"leak scan failed closed on read/walk errors: {errors[:5]} (total {len(errors)})"
+assert not hits, f"planted secret (or its 12-char prefix) leaked into state/root/work files: {hits}"
+
+# Scan git history text: `git log -p --all` renders every commit's textual diff, so compressed
+# objects cannot hide the literal.
+g = subprocess.run(["git", "-C", "store", "log", "-p", "--all"], capture_output=True)
+assert g.returncode == 0, f"git log -p --all scan failed rc={g.returncode}: {g.stderr[:300]!r}"
+assert needle_bytes not in g.stdout and prefix_bytes not in g.stdout, (
+    "planted secret literal/prefix appears in git history (git log -p --all)"
+)
+print(
+    f"secret scrub: stdout+stderr bridge {len(recs)} records == {expected}; cap bridge 1 record raw {raw!r} "
+    f"(no secret prefix, markers intact); 0 leaks in store/ artifacts/ bridge-state/ + {len(changed_root)} changed root files "
+    f"+ work; git log -p --all clean; read/walk errors 0"
+)
 EOF
 then die "secret-scrub leak guard"; fi
-ok "M0 §4.4: engine-printed resolved secret scrubbed to [redacted] — no leak in any artifact jsonl, WAL, or status/rendered state file under store/ artifacts/ bridge-state/; run produced records"
+ok "M0 §4.4: engine-printed secret scrubbed from BOTH stdout+stderr to [redacted] — exact 3 records, raws preserved in order; max_line_bytes cut-through-secret leaks no prefix and keeps markers; fail-closed scan (reads, git log -p --all, root/work) finds 0 leaks in artifact/WAL/rendered/bundle/status files"
 
 echo "== 6. kill the server: bridge boots from the persisted bundle alone (§17.4) =="
 wal_dir="bridge-state/bridges/qwen4-eval-a/wal"
-wal_before=$(find "$wal_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l)
-[ "$wal_before" -ge 1 ] || die "no online WAL entry before offline drill"
-head_store=$(git -C store rev-parse HEAD)
-mv store store.hidden
-if ! $LEM bridge run --state bridge-state --bridge qwen4-eval-a > "$WORK/run-a-offline.json"; then
-  mv store.hidden store || true
-  die "offline bridge run failed (store restored by trap on exit)"
+if ! wal_before=$(find "$wal_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l); then
+  die "count WAL files before offline drill"
 fi
-mv store.hidden store
-[ "$head_store" = "$(git -C store rev-parse HEAD)" ] || die "offline run touched git history"
-wal_after=$(find "$wal_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l)
+[ "$wal_before" -ge 1 ] || die "no online WAL entry before offline drill"
+if ! head_store=$(git -C store rev-parse HEAD); then die "rev-parse HEAD before offline drill"; fi
+if ! mv store store.hidden; then die "hide store -> store.hidden for offline drill"; fi
+if ! $LEM bridge run --state bridge-state --bridge qwen4-eval-a > "$WORK/run-a-offline.json"; then
+  if ! mv store.hidden store 2>/dev/null; then
+    cat "$WORK/run-a-offline.json" >&2 || true
+    die "offline bridge run failed; store.hidden restore failed (trap retries)"
+  fi
+  die "offline bridge run failed (store restored)"
+fi
+if ! mv store.hidden store; then die "restore store.hidden -> store after offline drill"; fi
+if ! head_after=$(git -C store rev-parse HEAD); then die "rev-parse HEAD after offline drill"; fi
+[ "$head_store" = "$head_after" ] || die "offline run touched git history"
+if ! wal_after=$(find "$wal_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l); then
+  die "count WAL files after offline drill"
+fi
 [ "$wal_after" -eq "$((wal_before + 1))" ] || die "WAL did not grow by one offline run ($wal_before -> $wal_after)"
 if ! python3 - "$WORK/run-a-online.json" "$WORK/run-a-offline.json" \
     "$WORK/push-qwen4-eval-a.json" bridge-state/bridges/qwen4-eval-a "$F_A" <<'EOF'
@@ -625,32 +1035,64 @@ then die "offline drill assertions"; fi
 ok "server offline: engine ran from cached bundle, records/raws match online line-for-line, WAL grew, bundle sha matches push, git untouched"
 
 echo "== 7. two doors, one registry (§17.7): CLI vs tools.json vs MCP =="
-if ! diff -u <($LEM tools list --json) store/interface/tools.json >/dev/null; then
+if ! $LEM tools list --json > "$WORK/cli-tools.json"; then die "lem tools list --json failed"; fi
+if ! diff -u "$WORK/cli-tools.json" store/interface/tools.json >/dev/null; then
   die "CLI tools list --json vs store/interface/tools.json differ"
 fi
-if ! git -C store show HEAD:interface/tools.json | diff -u - <($LEM tools list --json) >/dev/null; then
+if ! git -C store show HEAD:interface/tools.json > "$WORK/head-tools.json"; then
+  die "git show HEAD:interface/tools.json failed"
+fi
+if ! diff -u "$WORK/head-tools.json" "$WORK/cli-tools.json" >/dev/null; then
   die "committed HEAD:interface/tools.json vs CLI tools list --json differ"
 fi
 mcp_call() {
   local req="$1" outfile="$2"
-  printf '%s\n' "$req" | $LEM mcp --store store --artifacts artifacts > "$WORK/$outfile"
+  if ! printf '%s\n' "$req" | $LEM mcp --store store --artifacts artifacts > "$WORK/$outfile"; then
+    die "MCP call $outfile failed: $req"
+  fi
 }
 mcp_call '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' mcp-list.json
-if ! python3 - "$WORK/mcp-list.json" store/interface/tools.json <<'EOF'
+if ! python3 - "$WORK/cli-tools.json" "$WORK/mcp-list.json" <<'EOF'
 import json, sys
-resp = json.load(open(sys.argv[1], encoding="utf-8"))
-recs = json.load(open(sys.argv[2], encoding="utf-8"))
+cli_path, mcp_path = sys.argv[1:3]
+cli = json.load(open(cli_path, encoding="utf-8"))
+assert isinstance(cli, list) and cli, "tools list --json must be a non-empty array"
+cli_keys = {
+    "name", "description", "input_schema", "output_schema",
+    "mutating", "cost_class", "requires_role", "example",
+}
+# Build the expected MCP payload from the CLI array with ONLY input_schema -> inputSchema.
+expected = []
+for rec in cli:
+    assert isinstance(rec, dict), rec
+    assert set(rec.keys()) == cli_keys, f"CLI tool record keys: {sorted(rec.keys())}"
+    renamed = {"inputSchema" if k == "input_schema" else k: v for k, v in rec.items()}
+    assert "input_schema" not in renamed and "inputSchema" in renamed
+    expected.append(renamed)
+
+resp = json.load(open(mcp_path, encoding="utf-8"))
 assert resp["jsonrpc"] == "2.0" and resp["id"] == 1, resp
+assert isinstance(resp.get("result"), dict), resp
 mcp = resp["result"]["tools"]
-assert [t["name"] for t in mcp] == [r["name"] for r in recs]
-for m, r in zip(mcp, recs):
-    assert m["description"] == r["description"] and m["inputSchema"] == r["input_schema"]
-for r in recs:
-    assert {"name", "description", "input_schema", "output_schema", "mutating", "cost_class", "requires_role", "example"} <= set(r)
-print("door identity: MCP tools/list matches tools.json names/description/inputSchema; record fields intact")
+assert isinstance(mcp, list), type(mcp)
+assert len(mcp) == len(expected) == len(cli), (len(mcp), len(expected), len(cli))
+mcp_keys = (cli_keys - {"input_schema"}) | {"inputSchema"}
+for t in mcp:
+    assert isinstance(t, dict), t
+    assert set(t.keys()) == mcp_keys, f"MCP tool record keys: {sorted(t.keys())}"
+for m, e in zip(mcp, expected):
+    assert m == e, f"MCP tool record != CLI record re-keyed: {m} vs {e}"
+# Canonical byte compare: identical values/keys/array order, MCP = CLI array re-keyed only.
+mcp_json = json.dumps(mcp, sort_keys=True, ensure_ascii=False)
+exp_json = json.dumps(expected, sort_keys=True, ensure_ascii=False)
+assert mcp_json.encode("utf-8") == exp_json.encode("utf-8"), (
+    "MCP tools/list tools array is not byte-identical to the CLI array re-keyed "
+    f"input_schema->inputSchema:\nMCP: {mcp_json}\nEXPECTED: {exp_json}"
+)
+print(f"door identity: MCP tools/list tools array == CLI tools list array with ONLY input_schema→inputSchema re-keyed ({len(mcp)} tools, all 8 ToolRecord fields; canonical JSON byte-equal)")
 EOF
-then die "MCP vs CLI/JSON surface"; fi
-ok "M0: tools.json == committed HEAD == CLI == MCP tools/list (payload identity)"
+then die "MCP vs CLI normalized-key payload identity"; fi
+ok "M0 §12.5 exit #3 normalized-key identity: tools.json == committed HEAD == CLI tools list (byte-identical); MCP tools/list payload == CLI array with ONLY input_schema→inputSchema re-keyed (canonical-JSON byte-equal, all 8 ToolRecord fields per tool)"
 
 if ! $LEM logs search --store store --artifacts artifacts --bridge qwen4-eval-a \
       --query "out of memory" --json > "$WORK/cli-logs.json"; then
@@ -727,26 +1169,73 @@ EOF
 then die "engines/config two-door parity + MCP error path"; fi
 ok "M0: engines.list + config.get identical CLI↔MCP; MCP error path isError:true with documented error record"
 
+echo "== 7b. §12.5 CLI error door E2E: ghost bridge → exit 3 + one top-level error record + ≤1 stderr line =="
+CFG_RC=0
+$LEM config get --store store --bridge ghost --json >"$WORK/err-config.json" 2>"$WORK/err-config.stderr" || CFG_RC=$?
+LOGS_RC=0
+$LEM logs search --bridge ghost --query x --json >"$WORK/err-logs.json" 2>"$WORK/err-logs.stderr" || LOGS_RC=$?
+if ! python3 - "$CFG_RC" "$WORK/err-config.json" "$WORK/err-config.stderr" "$LOGS_RC" "$WORK/err-logs.json" "$WORK/err-logs.stderr" <<'EOF'
+import json, sys
+cfg_rc, cfg_out, cfg_err, logs_rc, logs_out, logs_err = sys.argv[1:7]
+
+def check(label, rc_text, out_path, err_path):
+    rc = int(rc_text)
+    assert rc == 3, f"{label}: exit code {rc}, expected 3 (no_such_bridge precondition §12.5)"
+    text = open(out_path, encoding="utf-8").read()
+    # Entire stdout must be exactly one JSON document: json.loads on the whole stream rejects
+    # prose/NDJSON/trailing garbage.
+    rec = json.loads(text)
+    assert isinstance(rec, dict), f"{label}: stdout must be one JSON object: {text[:200]}"
+    assert set(rec.keys()) == {"ok", "error"}, f"{label}: top-level keys {sorted(rec.keys())}; must be ok+error only"
+    assert rec["ok"] is False, rec
+    err = rec["error"]
+    assert isinstance(err, dict), err
+    assert set(err.keys()) == {"code", "message", "hint"}, f"{label}: error keys {sorted(err.keys())}"
+    assert err["code"] == "no_such_bridge", f"{label}: error code {err['code']!r}"
+    assert "ghost" in err["message"], f"{label}: message must name ghost: {err['message']!r}"
+    assert isinstance(err["hint"], str) and err["hint"], f"{label}: hint missing"
+    assert "result" not in rec, f"{label}: error record must not carry a result key"
+    err_lines = [l for l in open(err_path, encoding="utf-8").read().splitlines() if l.strip()]
+    assert len(err_lines) <= 1, f"{label}: stderr must carry ≤1 human line, got {len(err_lines)}: {err_lines}"
+    assert all("lem: usage" not in l for l in err_lines), f"{label}: duplicate usage line: {err_lines}"
+    print(f"{label}: rc=3, stdout one top-level error record code=no_such_bridge (no result), stderr lines {len(err_lines)}")
+
+check("config get ghost", cfg_rc, cfg_out, cfg_err)
+check("logs search ghost", logs_rc, logs_out, logs_err)
+EOF
+then die "CLI error-door E2E (config.get/logs.search ghost)"; fi
+ok "M0 §12.5 CLI error door E2E: config get + logs search ghost bridge → rc 3, stdout exactly one top-level {ok:false,error:{code:no_such_bridge,message,hint}}, no result key, stderr ≤1 human line, no duplicate usage"
+
 echo "== 8. rollback drill: git revert extract-rule commit, re-run, behavior restored (§5) =="
-pre_revert_count=$(git -C store rev-list --count HEAD)
-pre_revert_heads=$(git -C store rev-list HEAD)
+if ! pre_revert_count=$(git -C store rev-list --count HEAD); then die "commit count before revert"; fi
+if ! pre_revert_heads=$(git -C store rev-list HEAD); then die "commit list before revert"; fi
+if ! pre_revert_head=$(git -C store rev-parse HEAD); then die "rev-parse HEAD before revert"; fi
+# §5.1 rollback primitive: no history rewrite — raw `git revert` IS the sanctioned rollback
+# primitive. Its commit message is git-generated (`Revert "extract: append rule to strata"` +
+# `This reverts commit …`) and therefore carries NO Lem-* trailers; that is a documented,
+# explicit trailer exemption until P6/P8 `config.revert` replaces it (tracked there). Do not
+# "fix" the revert commit with raw git trailers here.
 if ! git -C store revert --no-edit "$EXTRACT_COMMIT" > "$WORK/revert.log" 2>&1; then
-  cat "$WORK/revert.log" >&2
+  cat "$WORK/revert.log" >&2 || true
   die "git revert extract-rule commit failed"
 fi
-post_revert_count=$(git -C store rev-list --count HEAD)
+if ! post_revert_count=$(git -C store rev-list --count HEAD); then die "commit count after revert"; fi
 [ "$post_revert_count" -eq "$((pre_revert_count + 1))" ] || die "revert did not add exactly one commit"
+if ! post_revert_head=$(git -C store rev-parse HEAD); then die "rev-parse HEAD after revert"; fi
+if ! revert_parent=$(git -C store rev-parse "HEAD^"); then die "revert commit parent rev-parse"; fi
+[ "$revert_parent" = "$pre_revert_head" ] || die "revert commit parent $revert_parent != pre-revert HEAD $pre_revert_head"
 if ! git -C store merge-base --is-ancestor "$EXTRACT_COMMIT" HEAD; then
   die "original extract commit is no longer in history (rewrite)"
 fi
 for sha in $pre_revert_heads; do
   if ! git -C store merge-base --is-ancestor "$sha" HEAD; then die "history rewrite: $sha no longer an ancestor"; fi
 done
-git -C store log --format=%s > "$WORK/store-subjects.txt"
+if ! git -C store log --format=%s > "$WORK/store-subjects.txt"; then die "git log subjects dump"; fi
 if ! grep -Fxq 'extract: append rule to strata' "$WORK/store-subjects.txt"; then
   die "original extract commit subject vanished from history"
 fi
-if [ -n "$(git -C store status --porcelain)" ]; then die "revert left dirty store state"; fi
+if ! store_status=$(git -C store status --porcelain); then die "git status failed after revert"; fi
+if [ -n "$store_status" ]; then die "revert left dirty store state: $store_status"; fi
 if ! python3 - store <<'EOF'
 import re, subprocess, sys
 store = sys.argv[1]
@@ -770,7 +1259,7 @@ if ! $LEM bridge run --store store --state bridge-state --artifacts artifacts --
       --online --reason "rollback re-run" > "$WORK/run-a-revert.json"; then
   die "rollback re-run failed"
 fi
-ART_R=$(run_artifact_sha "$WORK/run-a-revert.json")
+if ! ART_R=$(run_artifact_sha "$WORK/run-a-revert.json"); then die "artifact_sha256 parse: rollback"; fi
 F_R="artifacts/${ART_R:0:2}/$ART_R.jsonl"
 test -f "$F_R" || die "rollback artifact missing"
 [ "$(sha256sum "$F_R" | awk '{print $1}')" = "$ART_R" ] || die "rollback artifact sha mismatch"
@@ -788,8 +1277,8 @@ assert not any(r.get("event") == "oom" for r in recs), (
 )
 oom_line = [r for r in recs if "out of memory" in r.get("raw", "")]
 assert oom_line, "out-of-memory raw line disappeared (raw bytes are never rewritten)"
-assert all(r["level"] != "error" and r.get("event") != "oom" for r in oom_line), oom_line
-assert oom_line[0]["level"] == "info" and oom_line[0]["ts_source"] == "ingest", oom_line[0]
+assert all(r["level"] == "info" and r.get("event") != "oom" for r in oom_line), oom_line
+assert oom_line[0]["ts_source"] == "ingest", oom_line[0]
 assert all(r["config_rev"] == oom_line[0]["config_rev"] for r in recs)
 assert all(r["definition_rev"] == 1 for r in recs), "re-run records must carry reverted definition_rev=1"
 
@@ -826,17 +1315,22 @@ assert any(c["artifact_sha256"] == art_a for c in closes), "original run record 
 print(f"rollback re-run: {len(recs)} records, oom gone, definition_rev 1, bundle sha {push_n['bundle_sha256'][:16]}… (was {push_o['bundle_sha256'][:16]}…), old artifact {art_a[:16]}… kept")
 EOF
 then die "rollback re-run behavior assertions"; fi
-ok "rollback drill: revert removes oom rule — re-run artifact has no oom event, definition_rev back to 1, change set consistent, original commits/artifacts preserved"
+ok "rollback drill (§5.1-sanctioned raw git revert; git-generated subject, documented trailer exemption until P6/P8 config.revert): revert removes oom rule — re-run artifact has no oom event (level=info), definition_rev back to 1, change set consistent, original commits/artifacts preserved"
 
-# §11 purity gate (hard gate, not a counted check): no engine names anywhere in crates/
-! grep -rniE 'strata|qwen|llama|vllm|sglang|ollama|unsloth|iq4' crates/ || die "engine name in crates/ (§11 purity gate)"
+# §11 purity gate (hard gate, not a counted check): no engine names anywhere in crates/.
+# Fail-closed grep: rc 1 (no match) passes; rc 0 (match) dies; rc >= 2 (scan error) dies.
+grep_no_match "engine name in crates/ (§11 purity gate)" crates/ 'strata|qwen|llama|vllm|sglang|ollama|unsloth|iq4' -i -E
 
-# dependency audit: run it when cargo-deny exists, never fake a pass when it does not
+# dependency audit: run it when cargo-deny exists, never fake a pass when it does not; the
+# SKIP disclosure is repeated in the final summary count line.
+DENY_SUMMARY=""
 if cargo deny --version >/dev/null 2>&1; then
-    if ! cargo deny check; then die "cargo-deny"; fi
+    if ! cargo deny check; then die "cargo-deny check failed"; fi
+    DENY_SUMMARY="cargo-deny check green"
 else
     echo "SKIP cargo-deny (not installed)"
+    DENY_SUMMARY="cargo-deny SKIPPED (not installed)"
 fi
 
 echo
-echo "ALL $pass CHECKS PASSED"
+echo "ALL $pass CHECKS PASSED (cargo-deny: $DENY_SUMMARY)"

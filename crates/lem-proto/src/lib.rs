@@ -188,15 +188,17 @@ mod tests {
 
     #[test]
     fn utc_now_shape_and_sanity_window() {
-        let before = std::time::SystemTime::now()
+        let before_d = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+            .unwrap();
+        let before = before_d.as_secs() as i64;
+        let before_ms = before_d.as_millis() as i64;
         let s = now_utc();
-        let after = std::time::SystemTime::now()
+        let after_d = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+            .unwrap();
+        let after = after_d.as_secs() as i64;
+        let after_ms = after_d.as_millis() as i64;
 
         // Exact RFC 3339 with ms shape: YYYY-MM-DDTHH:MM:SS.mmmZ (24 chars).
         assert_eq!(s.len(), 24, "{s}");
@@ -227,11 +229,17 @@ mod tests {
         assert!((0..=59).contains(&ss), "second: {ss}");
         assert!((0..=999).contains(&ms), "millis: {ms}");
 
-        // The parsed fields reproduce the wall clock between the two probes.
+        // The parsed fields reproduce the wall clock between the two probes — and the parsed
+        // milliseconds are compared against the actual sub-millisecond wall-clock window.
         let secs = days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss;
         assert!(
             secs >= before && secs <= after,
             "now_utc={s} parsed epoch secs {secs} outside [{before}, {after}]"
+        );
+        let parsed_ms = secs * 1000 + ms;
+        assert!(
+            parsed_ms >= before_ms && parsed_ms <= after_ms,
+            "now_utc={s} parsed epoch ms {parsed_ms} outside probe window [{before_ms}, {after_ms}]"
         );
     }
 

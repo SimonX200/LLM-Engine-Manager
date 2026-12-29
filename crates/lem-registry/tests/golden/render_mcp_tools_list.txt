@@ -1,0 +1,87 @@
+{
+  "tools": [
+    {
+      "cost_class": "free",
+      "description": "List all bridge instances (name · definition · model, §4.5) with their latest recorded state.",
+      "example": "lem engines list --json",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "mutating": false,
+      "name": "engines.list",
+      "output_schema": {
+        "items": {
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "requires_role": "observer"
+    },
+    {
+      "cost_class": "free",
+      "description": "Read a bridge's desired config (raw TOML) plus its content-addressed revision id (§5).",
+      "example": "lem config get --bridge demo-a --json",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bridge": {
+            "description": "the bridge name (§4.5)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bridge"
+        ],
+        "type": "object"
+      },
+      "mutating": false,
+      "name": "config.get",
+      "output_schema": {
+        "type": "object"
+      },
+      "requires_role": "observer"
+    },
+    {
+      "cost_class": "cheap",
+      "description": "Substring search over a bridge's run artifacts (timestamped JSONL, §6). Returns matching records with run_id, seq and provenance fields; capped by limit.",
+      "example": "lem logs search --bridge demo-a --query 'loaded in' --json",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bridge": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "run": {
+            "description": "optional: restrict to one run_id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bridge",
+          "query"
+        ],
+        "type": "object"
+      },
+      "mutating": false,
+      "name": "logs.search",
+      "output_schema": {
+        "items": {
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "requires_role": "observer"
+    }
+  ]
+}

@@ -308,6 +308,45 @@ mod tests {
         }
     }
 
+    /// Exact §5.1 `Lem-Date` shape: UTC RFC 3339 with milliseconds and field ranges.
+    fn is_lem_date_rfc3339_ms(ts: &str) -> bool {
+        if ts.len() != 24 {
+            return false;
+        }
+        let b = ts.as_bytes();
+        if b[4] != b'-'
+            || b[7] != b'-'
+            || b[10] != b'T'
+            || b[13] != b':'
+            || b[16] != b':'
+            || b[19] != b'.'
+            || b[23] != b'Z'
+        {
+            return false;
+        }
+        let digit = |range: std::ops::Range<usize>| ts[range].bytes().all(|c| c.is_ascii_digit());
+        if ![0..4, 5..7, 8..10, 11..13, 14..16, 17..19, 20..23]
+            .iter()
+            .all(|r| digit(r.clone()))
+        {
+            return false;
+        }
+        let y: i64 = ts[0..4].parse().unwrap_or(0);
+        let m: i64 = ts[5..7].parse().unwrap_or(0);
+        let d: i64 = ts[8..10].parse().unwrap_or(0);
+        let hh: i64 = ts[11..13].parse().unwrap_or(0);
+        let mm: i64 = ts[14..16].parse().unwrap_or(0);
+        let ss: i64 = ts[17..19].parse().unwrap_or(0);
+        let ms: i64 = ts[20..23].parse().unwrap_or(0);
+        y >= 2025 && y <= 2100
+            && (1..=12).contains(&m)
+            && (1..=31).contains(&d)
+            && (0..=23).contains(&hh)
+            && (0..=59).contains(&mm)
+            && (0..=59).contains(&ss)
+            && (0..=999).contains(&ms)
+    }
+
     #[test]
     fn commit_per_mutation_and_revision_stability() {
         let tmp = TempDir::new("commit");
@@ -363,9 +402,13 @@ mod tests {
         assert!(body.contains("actor: tester"), "{body}");
         assert!(body.contains("reason: rollback to first value"), "{body}");
         assert!(body.contains("Lem-Actor: tester"), "{body}");
+        let lem_date = body
+            .lines()
+            .find_map(|l| l.strip_prefix("Lem-Date: "))
+            .unwrap_or_else(|| panic!("missing Lem-Date trailer: {body}"));
         assert!(
-            body.lines().any(|l| l.starts_with("Lem-Date: ") && l.ends_with('Z') && l.len() >= 30),
-            "missing Lem-Date trailer: {body}"
+            is_lem_date_rfc3339_ms(lem_date),
+            "Lem-Date trailer is not RFC3339-ms YYYY-MM-DDTHH:MM:SS.mmmZ: {lem_date:?}\n{body}"
         );
         assert!(body.contains(&format!("Lem-Revision: {r3}")), "{body}");
         // first commit trailer carries the first revision
@@ -493,14 +536,67 @@ mod tests {
         assert_eq!(s.read_index("b2").unwrap(), Vec::<serde_json::Value>::new());
     }
 
+    fn files_with_suffix(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.to_string_lossy().ends_with(suffix) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn artifact_immutable_and_named_by_hash() {
         let tmp = TempDir::new("artifact");
         let dir = tmp.path().join("artifacts");
-        let sha = put_artifact(&dir, b"hello world\n").unwrap();
-        assert_eq!(sha, sha256_hex(b"hello world\n"));
-        let again = put_artifact(&dir, b"hello world\n").unwrap();
-        assert_eq!(sha, again);
-        assert!(artifact_path(&dir, &sha).exists());
+        let content = b"hello world\n";
+        let sha = sha256_hex(content);
+        assert_eq!(sha, sha256_hex(content));
+        let p = artifact_path(&dir, &sha);
+
+        // An artifact path is content-addressed, so pre-existing bytes at that path are never
+        // rewritten: put_artifact sees the path exists and returns the hash untouched.
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let garbage = b"pre-existing-bytes-not-the-hash";
+        std::fs::write(&p, garbage).unwrap();
+        let got = put_artifact(&dir, content).unwrap();
+        assert_eq!(got, sha, "put must return the content hash");
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            garbage,
+            "existing artifact bytes must survive (immutability by construction)"
+        );
+        let again = put_artifact(&dir, content).unwrap();
+        assert_eq!(again, sha);
+        assert_eq!(std::fs::read(&p).unwrap(), garbage, "repeat put must not rewrite");
+
+        // Different content derives a DIFFERENT path; it can never be written under sha's path.
+        let other = b"different content\n";
+        let sha2 = put_artifact(&dir, other).unwrap();
+        assert_eq!(sha2, sha256_hex(other));
+        assert_ne!(sha2, sha, "different content ⇒ different content-addressed name");
+        assert_eq!(std::fs::read(artifact_path(&dir, &sha2)).unwrap(), other);
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            garbage,
+            "original sha path untouched by a different-content put"
+        );
+
+        // Fresh publish is atomic and leaves no .tmp residue; bytes match hash.
+        let third = b"fresh publish\n";
+        let sha3 = put_artifact(&dir, third).unwrap();
+        assert_eq!(sha3, sha256_hex(third));
+        assert_eq!(std::fs::read(artifact_path(&dir, &sha3)).unwrap(), third);
+        let tmp_files = files_with_suffix(&dir, ".tmp");
+        assert!(tmp_files.is_empty(), "artifact store left .tmp residue: {tmp_files:?}");
     }
 }

@@ -118,6 +118,7 @@ fn tools_list_returns_the_three_registry_tools_with_schemas() {
     );
     assert_eq!(responses.len(), 1);
     let resp = &responses[0];
+    assert_eq!(resp["jsonrpc"], serde_json::json!("2.0"));
     assert_eq!(resp["id"], serde_json::json!(2));
     let tools = resp["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools
@@ -126,7 +127,22 @@ fn tools_list_returns_the_three_registry_tools_with_schemas() {
         .collect();
     assert_eq!(names, vec!["engines.list", "config.get", "logs.search"]);
     let table = lem_registry::tools();
+    assert_eq!(tools.len(), table.len(), "every registry tool must be rendered");
+    let expected_keys = [
+        "cost_class",
+        "description",
+        "example",
+        "inputSchema",
+        "mutating",
+        "name",
+        "output_schema",
+        "requires_role",
+    ];
     for (t, expected) in tools.iter().zip(&table) {
+        let obj = t.as_object().expect("MCP tool object");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected_keys.to_vec(), "MCP tool must carry all 8 ToolRecord fields: {t}");
         assert!(!t["description"].as_str().unwrap_or("").is_empty());
         assert!(t["inputSchema"].is_object(), "inputSchema missing: {t}");
         // §12.5: MCP tools/list carries the SAME full ToolRecord payload; inputSchema is the
@@ -164,11 +180,12 @@ fn tools_call_happy_path_returns_result_text_with_is_error_false() {
     assert_eq!(content[0]["type"], serde_json::json!("text"));
     let payload: serde_json::Value =
         serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(resp["jsonrpc"], serde_json::json!("2.0"));
     assert_eq!(payload["bridge"], serde_json::json!("demo-bridge"));
     assert_eq!(payload["desired_toml"], serde_json::json!(toml));
     let rev = payload["revision"].as_str().unwrap();
-    assert_eq!(rev.len(), 16);
-    assert!(rev.chars().all(|c| c.is_ascii_hexdigit()), "revision {rev}");
+    let expected_rev = lem_proto::sha256_hex(toml.as_bytes())[..16].to_string();
+    assert_eq!(rev, expected_rev, "revision must be sha256(desired_toml)[:16]");
 }
 
 #[test]
@@ -181,6 +198,7 @@ fn tools_call_unknown_tool_sets_is_error_true_and_documented_error_record() {
     );
     assert_eq!(responses.len(), 1);
     let resp = &responses[0];
+    assert_eq!(resp["jsonrpc"], serde_json::json!("2.0"));
     assert_eq!(resp["id"], serde_json::json!(4));
     assert_eq!(resp["result"]["isError"], serde_json::json!(true));
     let content = resp["result"]["content"].as_array().unwrap();
@@ -189,6 +207,7 @@ fn tools_call_unknown_tool_sets_is_error_true_and_documented_error_record() {
     // mcp.rs error payload: documented error record {code,message,hint} (not ok/result wrapper).
     let err: serde_json::Value =
         serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err.as_object().unwrap().len(), 3, "MCP error record is {{code,message,hint}}: {err}");
     assert_eq!(err["code"], serde_json::json!("unknown_tool"));
     assert!(err["message"].as_str().unwrap().contains("no.such.tool"));
     assert_eq!(err["hint"], serde_json::json!("see `lem tools list --json`"));

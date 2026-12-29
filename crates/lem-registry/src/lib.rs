@@ -303,21 +303,86 @@ mod tests {
         rel
     }
 
+    /// Byte-exact golden fixtures for the three renderings of the single tool table. On a
+    /// mismatch the test prints the first differing line (actual vs golden) instead of two
+    /// opaque digests; the sha256 pins stay so any drift still fails loudly.
+    const GOLDEN_JSON: &str = include_str!("../tests/golden/render_json.txt");
+    const GOLDEN_MCP_TOOLS_LIST: &str = include_str!("../tests/golden/render_mcp_tools_list.txt");
+    const GOLDEN_CLI_HELP: &str = include_str!("../tests/golden/render_cli_help.txt");
+
+    fn tail_chars(s: &str) -> String {
+        let mut tail: Vec<char> = s.chars().rev().take(8).collect();
+        tail.reverse();
+        tail.into_iter().collect()
+    }
+
+    fn first_diff_line(actual: &str, golden: &str) -> Option<String> {
+        let a: Vec<&str> = actual.lines().collect();
+        let g: Vec<&str> = golden.lines().collect();
+        for i in 0..a.len().max(g.len()) {
+            let av = a.get(i).copied();
+            let gv = g.get(i).copied();
+            if av != gv {
+                return Some(format!(
+                    "line {}:\n    actual: {:?}\n    golden: {:?}",
+                    i + 1,
+                    av.unwrap_or("<missing line>"),
+                    gv.unwrap_or("<missing line>")
+                ));
+            }
+        }
+        if actual != golden {
+            return Some(format!(
+                "all lines match but trailing bytes differ (actual len {}, golden len {}; tails {:?} vs {:?})",
+                actual.len(),
+                golden.len(),
+                tail_chars(actual),
+                tail_chars(golden)
+            ));
+        }
+        None
+    }
+
+    fn assert_render_matches_golden(name: &str, actual: &str, golden: &str, pin: &str) {
+        assert_eq!(
+            sha256_hex(golden.as_bytes()),
+            pin,
+            "{name}: golden fixture drifted from its pinned sha256 (update fixture+pin together)"
+        );
+        let actual_sha = sha256_hex(actual.as_bytes());
+        if actual_sha != pin {
+            let diff = first_diff_line(actual, golden)
+                .unwrap_or_else(|| "identical lines but different trailing bytes".to_string());
+            panic!(
+                "{name}: rendering drifted from golden (pinned sha256 {pin})\n  first differing {diff}"
+            );
+        }
+        assert_eq!(actual_sha, pin, "{name}: sha256 pin");
+        assert_eq!(actual, golden, "{name}: byte-exact golden match");
+    }
+
     #[test]
     fn render_outputs_are_sha256_pinned() {
-        // Pinned digests of the three renderings of the single tool table. A drift in any
-        // rendering (field drop, reorder, whitespace) changes these bytes and fails loudly.
-        assert_eq!(
-            sha256_hex(render_json().as_bytes()),
-            "daf917b41c41239b24c844b3958547a6ed8a36c1deaf5a0a14f1df754bf85517"
+        // Pinned digests + golden fixtures of the three renderings of the single tool table.
+        // A drift in any rendering (field drop, reorder, whitespace) fails with the first
+        // differing line against golden instead of two opaque hashes.
+        assert_render_matches_golden(
+            "render_json (tools.json / lem tools list --json)",
+            &render_json(),
+            GOLDEN_JSON,
+            "daf917b41c41239b24c844b3958547a6ed8a36c1deaf5a0a14f1df754bf85517",
         );
-        assert_eq!(
-            sha256_hex(render_mcp_tools_list().as_bytes()),
-            "aa93789226aa59f7aab931a0b29d4577556cc390f4653dabf230a796dadc9b70"
+        assert_render_matches_golden(
+            "render_mcp_tools_list (lem mcp tools/list)",
+            &render_mcp_tools_list(),
+            GOLDEN_MCP_TOOLS_LIST,
+            "aa93789226aa59f7aab931a0b29d4577556cc390f4653dabf230a796dadc9b70",
         );
-        assert_eq!(
-            sha256_hex(render_cli_help().as_bytes()),
-            "794b02a3be482d3276f987e82f03dade5e69eef9e4d96a2216ea3657e2ab9866"
+        assert_render_matches_golden(
+            "render_cli_help (lem help)",
+            &render_cli_help(),
+            GOLDEN_CLI_HELP,
+            "794b02a3be482d3276f987e82f03dade5e69eef9e4d96a2216ea3657e2ab9866",
         );
     }
 
@@ -370,11 +435,30 @@ mod tests {
     /// compact human `lem help` line is a summary, so it is (correctly) not asserted here.
     #[test]
     fn machine_door_renders_full_tool_record_schema_fields() {
+        // Unit side covers the machine rendering `render_json()` only. `lem tools describe`
+        // parity against `lem tools list --json` is exercised through the real binary in
+        // crates/lem/tests/cli.rs::tools_describe_matches_list_record_for_every_tool, so the
+        // tautological `to_value(t) == t` self-comparison is deliberately not repeated here.
         let listed: serde_json::Value = serde_json::from_str(&render_json()).unwrap();
         let listed = listed.as_array().expect("tools list --json payload is an array");
         let table = tools();
         assert_eq!(listed.len(), table.len(), "tools list --json must render every tool");
+        let expected_keys = [
+            "name",
+            "description",
+            "input_schema",
+            "output_schema",
+            "mutating",
+            "cost_class",
+            "requires_role",
+            "example",
+        ];
         for (rec, t) in listed.iter().zip(&table) {
+            let obj = rec.as_object().unwrap_or_else(|| panic!("tool record not an object: {rec}"));
+            assert_eq!(obj.len(), expected_keys.len(), "tool {} has unexpected extra/missing fields", t.name);
+            for k in expected_keys {
+                assert!(obj.contains_key(k), "tools list --json for {} omits {k}", t.name);
+            }
             assert_eq!(rec["name"], t.name);
             assert_eq!(
                 rec["input_schema"], t.input_schema,
@@ -384,18 +468,6 @@ mod tests {
             assert_eq!(
                 rec["output_schema"], t.output_schema,
                 "tools list --json for {} omits output_schema",
-                t.name
-            );
-            let described = serde_json::to_value(t).unwrap();
-            assert_eq!(described["name"], t.name);
-            assert_eq!(
-                described["input_schema"], t.input_schema,
-                "tools describe for {} omits input_schema",
-                t.name
-            );
-            assert_eq!(
-                described["output_schema"], t.output_schema,
-                "tools describe for {} omits output_schema",
                 t.name
             );
         }
