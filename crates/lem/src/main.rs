@@ -2,7 +2,7 @@ mod mcp;
 
 use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::{now_utc, Bundle, RunClose, RunOpen};
-use lem_store::{put_artifact, Store, UsageError};
+use lem_store::{put_artifact, validate_commit_meta, validate_definition_name, Store, UsageError};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
@@ -249,6 +249,12 @@ fn c_definition_commit(a: &[String]) -> R<()> {
         .and_then(|n| n.as_str())
         .ok_or("definition.toml needs [id].name")?
         .to_string();
+    // Atomic rejection: validate name + metadata BEFORE any definitions/<name>/ write or bump.
+    validate_definition_name(&name)?;
+    let actor = actor(a);
+    let reason = reason(a);
+    let msg = format!("definition: {name} updated");
+    validate_commit_meta(&msg, &actor, &reason)?;
     let def_rel = format!("definitions/{name}/definition.toml");
     let ext_rel = format!("definitions/{name}/extract.toml");
     let mut v = v;
@@ -265,9 +271,9 @@ fn c_definition_commit(a: &[String]) -> R<()> {
     store.write_uncommitted(&ext_rel, ext_src.as_bytes())?;
     let commit = store.commit_files(
         &[def_rel.as_str(), ext_rel.as_str()],
-        &format!("definition: {name} updated"),
-        &actor(a),
-        &reason(a),
+        &msg,
+        &actor,
+        &reason,
     )?;
     print_ok(&serde_json::json!({"definition": name, "commit": commit}))?;
     Ok(())
@@ -279,6 +285,12 @@ fn c_extract_append(a: &[String]) -> R<()> {
         .ok_or_else(|| CliFail::new("usage", "usage: --name"))?;
     let block = opt(a, "--block")
         .ok_or_else(|| CliFail::new("usage", "usage: --block '<toml>'"))?;
+    // Atomic rejection: validate the definition name + metadata BEFORE any write.
+    validate_definition_name(&name)?;
+    let actor = actor(a);
+    let reason = reason(a);
+    let msg = format!("extract: append rule to {name}");
+    validate_commit_meta(&msg, &actor, &reason)?;
     let rel = format!("definitions/{name}/extract.toml");
     if !store.exists(&rel) {
         return Err(format!("no extract.toml for {name} (commit the definition first)").into());
@@ -305,9 +317,9 @@ fn c_extract_append(a: &[String]) -> R<()> {
     }
     let commit = store.commit_files(
         &[rel.as_str(), drel.as_str()],
-        &format!("extract: append rule to {name}"),
-        &actor(a),
-        &reason(a),
+        &msg,
+        &actor,
+        &reason,
     )?;
     print_ok(&serde_json::json!({"definition": name, "commit": commit, "extract_sha256_16": store.staged_revision_of(&rel)?}))?;
     Ok(())
@@ -330,6 +342,11 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     if store.exists(&rel) {
         return Err(format!("bridge {bridge} already exists").into());
     }
+    // Atomic rejection: validate metadata BEFORE constructing or writing anything.
+    let actor = actor(a);
+    let reason = reason(a);
+    let msg = format!("bridge new: {bridge}");
+    validate_commit_meta(&msg, &actor, &reason)?;
     let mut t = toml::map::Map::new();
     t.insert("bridge".into(), bridge.clone().into());
     let mut d = toml::map::Map::new();
@@ -386,9 +403,9 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     store.write_uncommitted(&rel, toml::to_string_pretty(&toml::Value::Table(t))?.as_bytes())?;
     let commit = store.commit_files(
         &[rel.as_str()],
-        &format!("bridge new: {bridge}"),
-        &actor(a),
-        &reason(a),
+        &msg,
+        &actor,
+        &reason,
     )?;
     print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "revision": store.staged_revision_of(&rel)?}))?;
     Ok(())
@@ -417,6 +434,11 @@ fn c_bridge_set(a: &[String]) -> R<()> {
     if !store.exists(&rel) {
         return Err(CliFail::new("no_such_bridge", format!("no bridge {bridge}")).into());
     }
+    let actor = actor(a);
+    let reason = reason(a);
+    // Atomic rejection: reject invalid actor/reason before reading or mutating; the full
+    // subject (which includes user-supplied change text) is validated again before the write.
+    validate_commit_meta(&format!("bridge {bridge}: set"), &actor, &reason)?;
     let mut v: toml::Value = store.read_str(&rel)?.parse()?;
     let mut changed = vec![];
     {
@@ -462,13 +484,15 @@ fn c_bridge_set(a: &[String]) -> R<()> {
     if changed.is_empty() {
         return Err("nothing to change (--env/--del-env/--argv-append/--argv-json)".into());
     }
+    let msg = format!("bridge {bridge}: {}", changed.join(", "));
+    validate_commit_meta(&msg, &actor, &reason)?;
     store.write_uncommitted(&rel, toml::to_string_pretty(&v)?.as_bytes())?;
     // ONE commit per mutation (§5.1), with what changed in the subject line
     let commit = store.commit_files(
         &[rel.as_str()],
-        &format!("bridge {bridge}: {}", changed.join(", ")),
-        &actor(a),
-        &reason(a),
+        &msg,
+        &actor,
+        &reason,
     )?;
     print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "changed": changed, "revision": store.staged_revision_of(&rel)?}))?;
     Ok(())
@@ -577,10 +601,16 @@ fn c_bridge_run(a: &[String]) -> R<()> {
     let secrets = opt(a, "--secrets")
         .map(PathBuf::from)
         .unwrap_or_else(|| state.join("secrets"));
+    let online = a.iter().any(|x| x == "--online");
+    let actor = actor(a);
+    let reason = reason(a);
+    if online {
+        // Atomic rejection: refuse bad actor/reason before spawning or mutating anything.
+        validate_commit_meta("run record", &actor, &reason)?;
+    }
     let started_at = now_utc();
     let outcome = run_bridge(&bundle, &paths, secrets.exists().then_some(secrets.as_path()))?;
     let ended_at = now_utc();
-    let online = a.iter().any(|x| x == "--online");
     let mut out = serde_json::json!({
         "bridge": bridge, "run_id": outcome.run_id, "records": outcome.records,
         "exit_code": outcome.exit_code, "crash_class": outcome.crash_class,
@@ -588,6 +618,12 @@ fn c_bridge_run(a: &[String]) -> R<()> {
         "bundle_sha256": bundle.content_sha256(),
     });
     if online {
+        let msg = format!(
+            "run {}: exit {:?} ({} records)",
+            outcome.run_id, outcome.exit_code, outcome.records
+        );
+        // Validate full subject + metadata BEFORE artifact publish/index append/meta write.
+        validate_commit_meta(&msg, &actor, &reason)?;
         let artifacts = artifacts_path(a);
         let sha = put_artifact(&artifacts, &outcome.artifact_bytes)?;
         let store = open_store(a)?;
@@ -623,9 +659,9 @@ fn c_bridge_run(a: &[String]) -> R<()> {
         let idx_rel = format!("bridges/{bridge}/history/index.jsonl");
         let commit = store.commit_files(
             &[idx_rel.as_str(), meta_rel.as_str()],
-            &format!("run {}: exit {:?} ({} records)", outcome.run_id, outcome.exit_code, outcome.records),
-            &actor(a),
-            &reason(a),
+            &msg,
+            &actor,
+            &reason,
         )?;
         out["artifact_sha256"] = sha.into();
         out["run_commit"] = commit.into();
@@ -671,15 +707,32 @@ fn c_tools_render(a: &[String]) -> R<()> {
     // §12.5: `interface/tools.json` is a committed rendering in the store. `--commit` renders,
     // stages and commits it THROUGH lem-store so the §5.1 actor/reason/Lem-Revision trailers
     // apply; the plain `--out` path remains the uncommitted write used by tools.json checks.
-    if a.iter().any(|x| x == "--commit") {
+    let commit_flag = a.iter().any(|x| x == "--commit");
+    if commit_flag && a.iter().any(|x| x == "--out") {
+        // --commit always targets interface/tools.json: the two destination flags conflict.
+        return c_emit(serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "bad_args",
+                "message": "--out cannot be combined with --commit (--commit always targets interface/tools.json)",
+                "hint": "use `lem tools render --out <path>` (uncommitted) or `lem tools render --commit`",
+            }
+        }));
+    }
+    if commit_flag {
         let store = open_store(a)?;
         let rel = "interface/tools.json";
+        let actor = actor(a);
+        let reason = reason(a);
+        let msg = "interface: tools.json rendering (§5)";
+        // Atomic rejection: validate metadata BEFORE writing interface/tools.json.
+        validate_commit_meta(msg, &actor, &reason)?;
         store.write_uncommitted(rel, lem_registry::render_json().as_bytes())?;
         let commit = store.commit_files(
             &[rel],
-            "interface: tools.json rendering (§5)",
-            &actor(a),
-            &reason(a),
+            msg,
+            &actor,
+            &reason,
         )?;
         let revision = store.staged_revision_of(rel)?;
         print_ok(&serde_json::json!({

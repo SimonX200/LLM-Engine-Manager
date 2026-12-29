@@ -190,7 +190,13 @@ fn invoke(name: &str, args: &serde_json::Value, store: &Store, artifacts: &Path)
                 )),
             }
         }
-        other => unreachable!("{other}"),
+        // Defensive: the tools() pre-check above should catch unknown names, but if the table
+        // and dispatch ever drift, return the same error record instead of panicking.
+        other => ToolOutcome::Error(err_record(
+            "unknown_tool",
+            format!("no tool named {other}"),
+            "see `lem tools list --json`",
+        )),
     }
 }
 

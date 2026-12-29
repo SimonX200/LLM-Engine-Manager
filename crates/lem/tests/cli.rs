@@ -88,7 +88,7 @@ fn at_most_one_stderr_line(err: &[u8]) -> String {
         stderr.lines().count()
     );
     assert!(
-        !stderr.contains("lem: usage"),
+        !stderr.lines().any(|l| l.trim() == "lem: usage"),
         "no trailing duplicate `lem: usage` line: {stderr:?}"
     );
     stderr
@@ -127,6 +127,47 @@ fn lem_date_trailer(body: &str) -> &str {
         "Lem-Date out-of-range fields: {ts:?}"
     );
     ts
+}
+
+fn assert_store_clean(store: &Path) {
+    let status = git_text(store, &["status", "--porcelain"]);
+    assert!(
+        status.trim().is_empty(),
+        "store must be clean after metadata rejection; git status --porcelain: {status:?}"
+    );
+}
+
+fn config_desired_toml(store: &Path, bridge: &str) -> String {
+    let out = run(&[
+        "config",
+        "get",
+        "--store",
+        store.to_str().unwrap(),
+        "--bridge",
+        bridge,
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "config get {bridge} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = parse_single_record(&out.stdout);
+    rec["desired_toml"]
+        .as_str()
+        .unwrap_or_else(|| panic!("config get result missing desired_toml: {rec}"))
+        .to_string()
+}
+
+fn write_definition_source(dir: &Path, name_toml_escaped: &str, extract: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("definition.toml"),
+        format!("[id]\nname = \"{name_toml_escaped}\"\nversion = 1\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("extract.toml"), extract).unwrap();
 }
 
 #[test]
@@ -419,4 +460,558 @@ fn tools_describe_matches_list_record_for_every_tool() {
         assert!(rec.get("inputSchema").is_none(), "CLI describe must use input_schema: {rec}");
         assert!(described.stderr.is_empty(), "success describe must keep stderr empty: {:?}", described.stderr);
     }
+}
+
+#[test]
+fn rejected_metadata_is_atomic_for_bridge_set_and_new() {
+    let tmp = TempDir::new("bridge-atomic");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+
+    let created = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-bridge",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--exe",
+        "/bin/true",
+        "--cwd",
+        "/",
+    ]);
+    assert!(
+        created.status.success(),
+        "fixture bridge new failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let pre_config = config_desired_toml(&store, "demo-bridge");
+    let head_before = git_text(&store, &["rev-parse", "--short=16", "HEAD"])
+        .trim()
+        .to_string();
+
+    let forged_reason = "fine\nLem-Revision: forgeddeadbeef";
+    let out = run(&[
+        "bridge",
+        "set",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-bridge",
+        "--env",
+        "A=1",
+        "--reason",
+        forged_reason,
+    ]);
+    assert_eq!(out.status.code(), Some(2), "forged reason is usage exit 2");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "one usage line: {stderr:?}");
+    assert!(stderr.starts_with("lem: ") && stderr.contains("usage error"), "{stderr:?}");
+    assert_store_clean(&store);
+    assert_eq!(
+        config_desired_toml(&store, "demo-bridge"),
+        pre_config,
+        "config get must show pre-rejection desired.toml (no A=1 mutation absorbed)"
+    );
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before,
+        "rejected bridge set must create no commit"
+    );
+
+    let forged_actor = "tester\nLem-Actor: attacker";
+    let out = run(&[
+        "bridge",
+        "set",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-bridge",
+        "--env",
+        "B=2",
+        "--actor",
+        forged_actor,
+    ]);
+    assert_eq!(out.status.code(), Some(2), "forged actor is usage exit 2");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "one usage line: {stderr:?}");
+    assert!(stderr.contains("usage error"), "{stderr:?}");
+    assert_store_clean(&store);
+    assert_eq!(config_desired_toml(&store, "demo-bridge"), pre_config);
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before
+    );
+
+    let out = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-new-reason",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--exe",
+        "/bin/true",
+        "--cwd",
+        "/",
+        "--reason",
+        forged_reason,
+    ]);
+    assert_eq!(out.status.code(), Some(2), "bridge new forged reason exit 2");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(stderr.contains("usage error"), "{stderr:?}");
+    assert_store_clean(&store);
+    assert!(
+        !store.join("bridges/demo-new-reason/desired.toml").exists(),
+        "rejected bridge new must not leave desired.toml on disk"
+    );
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before
+    );
+
+    let out = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-new-actor",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--exe",
+        "/bin/true",
+        "--cwd",
+        "/",
+        "--actor",
+        forged_actor,
+    ]);
+    assert_eq!(out.status.code(), Some(2), "bridge new forged actor exit 2");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(stderr.contains("usage error"), "{stderr:?}");
+    assert_store_clean(&store);
+    assert!(
+        !store.join("bridges/demo-new-actor/desired.toml").exists(),
+        "rejected bridge new must not leave desired.toml on disk"
+    );
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before
+    );
+}
+
+#[test]
+fn rejected_metadata_and_name_are_atomic_for_definition_and_extract_mutations() {
+    let tmp = TempDir::new("definition-atomic");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+    let forged_reason = "fine\nLem-Revision: forgeddeadbeef";
+    let forged_actor = "tester\nLem-Actor: attacker";
+
+    // invalid [id].name from TOML (embedded newline) is rejected before writing
+    let bad_src = tmp.path().join("bad-name-src");
+    write_definition_source(&bad_src, "bad\\nname", "[level.default]\nregex = 'x'\n");
+    let out = run(&[
+        "definition",
+        "commit",
+        "--store",
+        store_s,
+        "--from",
+        bad_src.to_str().unwrap(),
+        "--reason",
+        "fine",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "bad definition name exit 2");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(
+        stderr.contains("usage error") && stderr.contains("definition name"),
+        "{stderr:?}"
+    );
+    assert_store_clean(&store);
+    assert!(
+        !store.join("definitions").exists(),
+        "rejected definition name must not create definitions/<name>/ files"
+    );
+
+    let valid_src = tmp.path().join("valid-src");
+    write_definition_source(&valid_src, "demo-def", "[level.default]\nregex = 'x'\n");
+
+    for (flag, value, label) in [
+        ("--reason", forged_reason, "reason"),
+        ("--actor", forged_actor, "actor"),
+    ] {
+        let out = run(&[
+            "definition",
+            "commit",
+            "--store",
+            store_s,
+            "--from",
+            valid_src.to_str().unwrap(),
+            flag,
+            value,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "definition commit forged {label} exit 2");
+        let stderr = at_most_one_stderr_line(&out.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+        assert!(stderr.contains("usage error"), "{stderr:?}");
+        assert_store_clean(&store);
+        assert!(
+            !store.join("definitions").exists(),
+            "rejected definition commit forged {label} must not write definitions/ files"
+        );
+    }
+
+    // seed a valid definition + a bridge referencing it so config get can be checked
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        store_s,
+        "--from",
+        valid_src.to_str().unwrap(),
+        "--reason",
+        "seed definition",
+    ]);
+    assert!(
+        seed.status.success(),
+        "seed definition commit failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let created = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-ref",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--exe",
+        "/bin/true",
+        "--cwd",
+        "/",
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let pre_config = config_desired_toml(&store, "demo-ref");
+    let def_path = store.join("definitions/demo-def/definition.toml");
+    let ext_path = store.join("definitions/demo-def/extract.toml");
+    let def_before = std::fs::read(&def_path).unwrap();
+    let ext_before = std::fs::read(&ext_path).unwrap();
+    let head_before = git_text(&store, &["rev-parse", "--short=16", "HEAD"])
+        .trim()
+        .to_string();
+
+    // rejected edit to an EXISTING definition must not bump its version or dirty store
+    let out = run(&[
+        "definition",
+        "commit",
+        "--store",
+        store_s,
+        "--from",
+        valid_src.to_str().unwrap(),
+        "--reason",
+        forged_reason,
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(stderr.contains("usage error"), "{stderr:?}");
+    assert_store_clean(&store);
+    assert_eq!(std::fs::read(&def_path).unwrap(), def_before, "definition.toml mutated");
+    assert_eq!(std::fs::read(&ext_path).unwrap(), ext_before, "extract.toml mutated");
+    assert_eq!(config_desired_toml(&store, "demo-ref"), pre_config);
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before
+    );
+
+    // extract append: forged reason, forged actor, forged --name
+    for (flag, value, label) in [
+        ("--reason", forged_reason, "reason"),
+        ("--actor", forged_actor, "actor"),
+    ] {
+        let out = run(&[
+            "extract",
+            "append",
+            "--store",
+            store_s,
+            "--name",
+            "demo-def",
+            "--block",
+            "[level.extra]\nregex = 'y'",
+            flag,
+            value,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "extract append forged {label} exit 2");
+        let stderr = at_most_one_stderr_line(&out.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+        assert!(stderr.contains("usage error"), "{stderr:?}");
+        assert_store_clean(&store);
+        assert_eq!(std::fs::read(&def_path).unwrap(), def_before);
+        assert_eq!(std::fs::read(&ext_path).unwrap(), ext_before);
+        assert_eq!(config_desired_toml(&store, "demo-ref"), pre_config);
+        assert_eq!(
+            git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+            head_before
+        );
+    }
+
+    let out = run(&[
+        "extract",
+        "append",
+        "--store",
+        store_s,
+        "--name",
+        "demo-def\nextra",
+        "--block",
+        "[level.bad]\nregex = 'z'",
+        "--reason",
+        "fine",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "extract append forged name exit 2");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(
+        stderr.contains("usage error") && stderr.contains("definition name"),
+        "{stderr:?}"
+    );
+    assert_store_clean(&store);
+    assert_eq!(std::fs::read(&def_path).unwrap(), def_before);
+    assert_eq!(std::fs::read(&ext_path).unwrap(), ext_before);
+    assert_eq!(config_desired_toml(&store, "demo-ref"), pre_config);
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before
+    );
+}
+
+#[test]
+fn rejected_metadata_is_atomic_for_tools_render_commit_and_online_run() {
+    let tmp = TempDir::new("render-run-atomic");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+    let forged_reason = "fine\nLem-Revision: forgeddeadbeef";
+    let forged_actor = "tester\nLem-Actor: attacker";
+
+    // tools render --commit must reject metadata before writing interface/tools.json
+    for (flag, value, label) in [
+        ("--reason", forged_reason, "reason"),
+        ("--actor", forged_actor, "actor"),
+    ] {
+        let out = run(&[
+            "tools",
+            "render",
+            "--store",
+            store_s,
+            "--commit",
+            flag,
+            value,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "render --commit forged {label} exit 2");
+        let stderr = at_most_one_stderr_line(&out.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+        assert!(stderr.contains("usage error"), "{stderr:?}");
+        assert_store_clean(&store);
+        assert!(
+            !store.join("interface/tools.json").exists(),
+            "rejected render --commit must not leave interface/tools.json on disk"
+        );
+    }
+
+    // valid commit baseline, then rejected edit leaves bytes + HEAD unchanged
+    let valid = run(&[
+        "tools",
+        "render",
+        "--store",
+        store_s,
+        "--commit",
+        "--reason",
+        "baseline render",
+    ]);
+    assert!(
+        valid.status.success(),
+        "render --commit failed: {}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let iface_path = store.join("interface/tools.json");
+    let iface_before = std::fs::read(&iface_path).unwrap();
+    let head_before = git_text(&store, &["rev-parse", "--short=16", "HEAD"])
+        .trim()
+        .to_string();
+    let rejected = run(&[
+        "tools",
+        "render",
+        "--store",
+        store_s,
+        "--commit",
+        "--reason",
+        forged_reason,
+    ]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert_store_clean(&store);
+    assert_eq!(std::fs::read(&iface_path).unwrap(), iface_before);
+    assert_eq!(
+        git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+        head_before
+    );
+
+    // online run open/close commit path: rejected metadata must never append index/meta
+    let def_src = tmp.path().join("run-def-src");
+    write_definition_source(&def_src, "demo-def", "[level.default]\nregex = 'x'\n");
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        store_s,
+        "--from",
+        def_src.to_str().unwrap(),
+        "--reason",
+        "seed definition",
+    ]);
+    assert!(
+        seed.status.success(),
+        "seed definition failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/cr-progress.log");
+    let fixture_s = fixture.to_str().unwrap();
+    let created = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-run",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--exe",
+        "/bin/cat",
+        "--cwd",
+        "/",
+        "--argv",
+        fixture_s,
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new demo-run failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let state = tmp.path().join("state");
+    let artifacts = tmp.path().join("artifacts");
+    let pushed = run(&[
+        "bridge",
+        "push",
+        "--store",
+        store_s,
+        "--state",
+        state.to_str().unwrap(),
+        "--bridge",
+        "demo-run",
+    ]);
+    assert!(
+        pushed.status.success(),
+        "bridge push failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    let run_head = git_text(&store, &["rev-parse", "--short=16", "HEAD"])
+        .trim()
+        .to_string();
+
+    for (flag, value, label) in [
+        ("--reason", forged_reason, "reason"),
+        ("--actor", forged_actor, "actor"),
+    ] {
+        let out = run(&[
+            "bridge",
+            "run",
+            "--store",
+            store_s,
+            "--state",
+            state.to_str().unwrap(),
+            "--artifacts",
+            artifacts.to_str().unwrap(),
+            "--bridge",
+            "demo-run",
+            "--online",
+            flag,
+            value,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "online run forged {label} exit 2");
+        let stderr = at_most_one_stderr_line(&out.stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+        assert!(stderr.contains("usage error"), "{stderr:?}");
+        assert_store_clean(&store);
+        assert!(
+            !store.join("bridges/demo-run/history/index.jsonl").exists(),
+            "rejected online run must not append history/index.jsonl"
+        );
+        assert!(
+            !store.join("bridges/demo-run/history/runs").exists(),
+            "rejected online run must not write run meta.json"
+        );
+        assert_eq!(
+            git_text(&store, &["rev-parse", "--short=16", "HEAD"]).trim(),
+            run_head
+        );
+    }
+}
+
+#[test]
+fn tools_render_commit_with_out_is_bad_args_record_exit_2() {
+    let tmp = TempDir::new("render-badargs");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+    let out_path = tmp.path().join("render-out.json");
+    let out = run(&[
+        "tools",
+        "render",
+        "--store",
+        store_s,
+        "--commit",
+        "--out",
+        out_path.to_str().unwrap(),
+        "--reason",
+        "conflict",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "--commit + --out is bad_args exit 2");
+    let rec = parse_single_record(&out.stdout);
+    assert_eq!(rec["ok"], json!(false));
+    assert_eq!(rec["error"]["code"], json!("bad_args"));
+    assert!(
+        rec["error"]["message"].as_str().unwrap().contains("--commit"),
+        "{rec}"
+    );
+    assert!(rec["error"]["hint"].as_str().is_some(), "{rec}");
+    assert!(rec.get("result").is_none(), "{rec}");
+    let stderr = at_most_one_stderr_line(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(stderr.contains("bad_args"), "{stderr:?}");
+    assert_store_clean(&store);
+    assert!(
+        !store.join("interface/tools.json").exists(),
+        "--commit + --out must not write interface/tools.json"
+    );
+    assert!(!out_path.exists(), "--commit + --out must not write --out either");
 }

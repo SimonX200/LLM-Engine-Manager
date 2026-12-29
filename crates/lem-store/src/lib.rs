@@ -61,12 +61,31 @@ fn git_bytes(dir: &Path, args: &[&str]) -> R<Vec<u8>> {
 /// Reject commit-message injection: metadata fields are single-line records, never a channel
 /// for extra trailers (`Lem-Revision`, `Lem-Actor`, ...). Contract: reject with a usage error
 /// rather than silently collapsing newlines.
-fn reject_ctrl(field: &str, value: &str) -> R<()> {
+fn reject_ctrl(field: &str, value: &str) -> Result<(), UsageError> {
     if value.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
-        return Err(Box::new(UsageError(format!(
+        return Err(UsageError(format!(
             "usage error: commit {field} must not contain newline, CR or NUL"
-        ))));
+        )));
     }
+    Ok(())
+}
+
+/// Pre-write validation for commit metadata (`msg`, `actor`, `reason`) — the SAME rules as the
+/// defense-in-depth check inside `Store::commit_files`. CLI mutation paths call this BEFORE any
+/// `write_uncommitted` so a rejected metadata field is atomic: the store stays byte-identical to
+/// its pre-rejection state (no mutated `desired.toml`, no dirty git index).
+pub fn validate_commit_meta(msg: &str, actor: &str, reason: &str) -> Result<(), UsageError> {
+    reject_ctrl("message", msg)?;
+    reject_ctrl("actor", actor)?;
+    reject_ctrl("reason", reason)?;
+    Ok(())
+}
+
+/// Pre-write validation for a definition name (TOML `[id].name` or CLI `--name`): same
+/// single-line/injection rule as `commit_files`' `Lem-Definition` validation. Must run before
+/// writing `definitions/<name>/…` files.
+pub fn validate_definition_name(name: &str) -> Result<(), UsageError> {
+    reject_ctrl("definition name", name)?;
     Ok(())
 }
 
@@ -100,35 +119,59 @@ impl Store {
     /// the same staged bytes (no TOCTOU). Metadata fields (`msg`, `actor`, `reason`, definition
     /// name) are validated before composition so no field can inject an extra trailer line.
     pub fn commit_files(&self, rels: &[&str], msg: &str, actor: &str, reason: &str) -> R<String> {
-        reject_ctrl("message", msg)?;
-        reject_ctrl("actor", actor)?;
-        reject_ctrl("reason", reason)?;
+        // Defense-in-depth: CLI paths also call validate_commit_meta/validate_definition_name
+        // before writing anything, so rejection happens atomically on disk too.
+        validate_commit_meta(msg, actor, reason)?;
         let def_name = definition_name(rels);
         if let Some(name) = &def_name {
-            reject_ctrl("definition name", name)?;
+            validate_definition_name(name)?;
         }
-        for rel in rels {
-            git(&self.path, &["add", "--", rel])?;
-        }
-        let mut full = format!(
-            "{msg}\n\nactor: {actor}\nreason: {reason}\nLem-Actor: {actor}\nLem-Date: {}",
-            now_utc()
-        );
-        for rel in rels {
-            full.push_str(&format!("\nLem-Revision: {}", self.staged_revision_of(rel)?));
-        }
-        if let Some(name) = def_name {
-            let drel = format!("definitions/{name}/definition.toml");
-            if staged_blob_exists(&self.path, &drel) {
-                full.push_str(&format!(
-                    "\nLem-Definition: {name}@{}",
-                    self.staged_revision_of(&drel)?
-                ));
+        let result = (|| -> R<String> {
+            for rel in rels {
+                git(&self.path, &["add", "--", rel])?;
+            }
+            let mut full = format!(
+                "{msg}\n\nactor: {actor}\nreason: {reason}\nLem-Actor: {actor}\nLem-Date: {}",
+                now_utc()
+            );
+            for rel in rels {
+                // a staged deletion has no index blob: skip its Lem-Revision trailer.
+                if let Some(rev) = self.staged_revision_if_blob(rel)? {
+                    full.push_str(&format!("\nLem-Revision: {rev}"));
+                }
+            }
+            if let Some(name) = &def_name {
+                let drel = format!("definitions/{name}/definition.toml");
+                if staged_blob_exists(&self.path, &drel)? {
+                    full.push_str(&format!(
+                        "\nLem-Definition: {name}@{}",
+                        self.staged_revision_of(&drel)?
+                    ));
+                }
+            }
+            git(&self.path, &["commit", "--allow-empty", "-m", &full])?;
+            let sha = git(&self.path, &["rev-parse", "--short=16", "HEAD"])?;
+            Ok(sha)
+        })();
+        match result {
+            Ok(sha) => Ok(sha),
+            Err(e) => {
+                // Any git failure after staging starts must not leave a dirty index. Best-effort
+                // `git reset` unstages all; if reset itself fails the original error is returned.
+                let _ = git(&self.path, &["reset"]);
+                Err(e)
             }
         }
-        git(&self.path, &["commit", "--allow-empty", "-m", &full])?;
-        let sha = git(&self.path, &["rev-parse", "--short=16", "HEAD"])?;
-        Ok(sha)
+    }
+
+    /// Revision id of the staged blob, or `None` when the index holds no blob for `rel` (a
+    /// staged deletion/rename source, §5.1): such paths carry no `Lem-Revision` trailer.
+    /// Fail-closed on git errors (corrupt index/repo ⇒ Err, never silently None).
+    fn staged_revision_if_blob(&self, rel: &str) -> R<Option<String>> {
+        if !staged_blob_exists(&self.path, rel)? {
+            return Ok(None);
+        }
+        Ok(Some(self.staged_revision_of(rel)?))
     }
 
     /// revision id of the staged blob, i.e. the exact bytes this commit will contain (§5:
@@ -244,15 +287,24 @@ fn definition_name(rels: &[&str]) -> Option<String> {
     })
 }
 
-/// Whether `rel` exists in the index as a staged blob (`git cat-file -e :<rel>`).
-fn staged_blob_exists(dir: &Path, rel: &str) -> bool {
-    Command::new("git")
+/// Whether `rel` exists in the index as a staged blob (`git ls-files --stage -- <rel>`).
+/// Fail-closed: a git failure (corrupt index/repo, spawn error) returns Err instead of being
+/// mapped to `false`, so a corrupt repo cannot silently drop the `Lem-Definition` trailer.
+/// A staged deletion/rename source has no index entry: that is a normal `Ok(false)`.
+fn staged_blob_exists(dir: &Path, rel: &str) -> R<bool> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["cat-file", "-e", &format!(":{rel}")])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .args(["ls-files", "--stage", "--", rel])
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files --stage -- {rel} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
 /// Content-addressed artifact store (§5.3, §15): file name IS the hash; an existing artifact is
@@ -481,6 +533,118 @@ mod tests {
         assert_eq!(
             git(&s.path, &["rev-parse", "--short=16", "HEAD"]).unwrap(),
             base
+        );
+    }
+
+    #[test]
+    fn staged_deletion_skips_revision_trailer_and_leaves_clean_index() {
+        let tmp = TempDir::new("delete");
+        let s = Store::init(tmp.path()).unwrap();
+        let rel = "bridges/b1/desired.toml";
+        s.write_uncommitted(rel, b"a = 1\n").unwrap();
+        let base = s.commit_files(&[rel], "set a", "tester", "baseline").unwrap();
+
+        std::fs::remove_file(s.path.join(rel)).unwrap();
+        let del = s
+            .commit_files(&[rel], "delete bridge config", "tester", "removed")
+            .unwrap();
+        assert_ne!(del, base, "deletion is its own commit");
+
+        let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains("delete bridge config"), "{body}");
+        assert!(body.contains("actor: tester") && body.contains("reason: removed"), "{body}");
+        assert!(
+            !body.contains("Lem-Revision:"),
+            "a staged deletion has no blob revision trailer: {body}"
+        );
+        let cached = git(&s.path, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(cached.trim().is_empty(), "dirty index after deletion commit: {cached}");
+        let status = git(&s.path, &["status", "--porcelain"]).unwrap();
+        assert!(status.trim().is_empty(), "store dirty after deletion commit: {status}");
+        let names = git(
+            &s.path,
+            &["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "HEAD"],
+        )
+        .unwrap();
+        assert!(
+            names.lines().any(|l| l.starts_with('D') && l.ends_with(rel)),
+            "commit did not record the deletion: {names}"
+        );
+    }
+
+    #[test]
+    fn commit_files_failure_after_staging_unstages_all() {
+        let tmp = TempDir::new("resetfail");
+        let s = Store::init(tmp.path()).unwrap();
+        let rel = "bridges/b1/desired.toml";
+        s.write_uncommitted(rel, b"a = 1\n").unwrap();
+        s.commit_files(&[rel], "set a", "tester", "baseline").unwrap();
+        let head_before = git(&s.path, &["rev-parse", "--short=16", "HEAD"]).unwrap();
+
+        s.write_uncommitted(rel, b"a = 2\n").unwrap();
+        // first `git add` stages rel; second add fails inside commit_files after staging
+        let err = s
+            .commit_files(
+                &[rel, "bridges/missing/nope.toml"],
+                "set a",
+                "tester",
+                "mid failure",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("git add") || err.contains("pathspec"), "{err}");
+        assert_eq!(
+            git(&s.path, &["rev-parse", "--short=16", "HEAD"]).unwrap(),
+            head_before
+        );
+        let cached = git(&s.path, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(
+            cached.trim().is_empty(),
+            "failure left a dirty index instead of git reset: {cached}"
+        );
+        let status = String::from_utf8_lossy(
+            &git_bytes(&s.path, &["status", "--porcelain"]).unwrap(),
+        )
+        .into_owned();
+        assert!(
+            status
+                .lines()
+                .all(|l| l.starts_with(" M ") || l.starts_with("?? ")),
+            "worktree change must remain unstaged: {status:?}"
+        );
+        assert!(
+            status.lines().any(|l| l.starts_with(" M ") && l.ends_with(rel)),
+            "worktree edit preserved unstaged: {status:?}"
+        );
+    }
+
+    #[test]
+    fn staged_blob_exists_is_fail_closed_and_false_only_for_absent_index_entry() {
+        let tmp = TempDir::new("blobexists");
+        let s = Store::init(tmp.path()).unwrap();
+        let def = "definitions/demo/definition.toml";
+        s.write_uncommitted(def, b"[id]\nname = \"demo\"\nversion = 1\n").unwrap();
+        s.commit_files(&[def], "definition: demo", "tester", "baseline").unwrap();
+        assert!(staged_blob_exists(&s.path, def).unwrap());
+        assert!(
+            !staged_blob_exists(&s.path, "definitions/nope/definition.toml").unwrap(),
+            "path absent from index is Ok(false)"
+        );
+
+        // staged deletion: tracked file removed and removal staged ⇒ no index entry ⇒ Ok(false)
+        std::fs::remove_file(s.path.join(def)).unwrap();
+        git(&s.path, &["add", "--", def]).unwrap();
+        assert!(
+            !staged_blob_exists(&s.path, def).unwrap(),
+            "staged deletion must be detected as absent index entry"
+        );
+
+        // corrupt index: git itself fails ⇒ Err, never mapped to false
+        std::fs::write(s.path.join(".git/index"), b"not-a-valid-git-index").unwrap();
+        let err = staged_blob_exists(&s.path, def).unwrap_err().to_string();
+        assert!(
+            err.contains("ls-files") && err.contains("index"),
+            "corrupt index must propagate a git error: {err}"
         );
     }
 
