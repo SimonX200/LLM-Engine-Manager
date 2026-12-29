@@ -50,8 +50,18 @@ pub fn serve(store_path: &Path, artifacts: &Path) -> Result<(), Box<dyn std::err
             }
             other => err(&id, -32601, &format!("method not found: {other}")),
         };
-        writeln!(stdout.lock(), "{resp}")?;
-        stdout.lock().flush()?;
+        // A closed reader is end-of-stream, not an error (§15): BrokenPipe → break →
+        // Ok(()) → exit 0, never a "lem: Broken pipe" panic.
+        let mut out = stdout.lock();
+        match out
+            .write_all(resp.as_bytes())
+            .and_then(|()| out.write_all(b"\n"))
+            .and_then(|()| out.flush())
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }

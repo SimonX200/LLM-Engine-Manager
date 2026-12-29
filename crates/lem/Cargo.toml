@@ -16,5 +16,3 @@ lem-proto.workspace = true
 lem-store.workspace = true
 lem-registry.workspace = true
 lem-bridge.workspace = true
-
-[dev-dependencies]

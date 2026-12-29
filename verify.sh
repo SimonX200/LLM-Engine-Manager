@@ -161,5 +161,15 @@ mcp_ans=$(printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":
   || die "doors answered differently"
 ok "M0: tools.json == CLI == MCP; both doors answer the same question identically"
 
+# §11 purity gate (hard gate, not a counted check): no engine names anywhere in crates/
+! grep -rniE 'strata|qwen|llama|vllm|sglang|ollama|unsloth|iq4' crates/ || die "engine name in crates/ (§11 purity gate)"
+
+# dependency audit: run it when cargo-deny exists, never fake a pass when it does not
+if cargo deny --version >/dev/null 2>&1; then
+    cargo deny check || die "cargo-deny"
+else
+    echo "SKIP cargo-deny (not installed)"
+fi
+
 echo
 echo "ALL $pass CHECKS PASSED"

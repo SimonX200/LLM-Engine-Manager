@@ -208,6 +208,22 @@ fn parse_spec(toml_text: &str) -> R<CompiledSpec> {
     CompiledSpec::compile(&spec)
 }
 
+/// §6 line cap: BYTE-based and UTF-8-safe. A line longer than `max_line_bytes` is cut at the
+/// largest char boundary ≤ the cap (never mid-character), and the marker reports the number of
+/// bytes removed. Returns `(truncated, raw)`.
+fn cap_line(raw_full: &str, max_line_bytes: usize) -> (bool, String) {
+    if raw_full.len() <= max_line_bytes {
+        return (false, raw_full.to_string());
+    }
+    let mut cut_at = max_line_bytes;
+    while !raw_full.is_char_boundary(cut_at) {
+        cut_at -= 1;
+    }
+    let cut = &raw_full[..cut_at];
+    let n = raw_full.len() - cut_at;
+    (true, format!("{cut} [truncated {n} bytes]"))
+}
+
 // ---------------------------------------------------------------- bundle persistence (§4.4)
 
 pub struct BridgePaths {
@@ -398,15 +414,13 @@ pub fn run_bridge(
 
     let mut emit = |bytes: &[u8], kind: RecordKind, seq_v: u64, idle_s: Option<f64>| {
         let raw_full = String::from_utf8_lossy(bytes).to_string();
-        let (truncated, raw) = if raw_full.len() > b.max_line_bytes {
-            let n = raw_full.len() - b.max_line_bytes;
-            let cut: String = raw_full.chars().take(b.max_line_bytes).collect();
-            (true, format!("{cut} [truncated {n} bytes]"))
-        } else {
-            (false, raw_full.clone())
-        };
+        let (truncated, raw) = cap_line(&raw_full, b.max_line_bytes);
         let raw = raw.strip_suffix('\n').unwrap_or(&raw).to_string();
-        let (ts_native, ts_source, level, event, mut fields) = spec.ingest(&raw, &run_date);
+        let (ts_native, ts_source, mut level, event, mut fields) = spec.ingest(&raw, &run_date);
+        if kind == RecordKind::Gap {
+            // §6: a gap marker is `{"level":"gap","idle_s":N}` — never a log level.
+            level = "gap".into();
+        }
         if truncated {
             fields.insert("truncated".into(), serde_json::json!(true));
         }
@@ -516,18 +530,39 @@ mod tests {
     /// — the only legal source of engine-specific fixtures — plus the generic `[error.oom]`
     /// block the seed deliberately leaves out (verify.sh appends it as the M1
     /// "rule edit = one commit" step). No engine name appears in this file.
+    ///
+    /// Selection is explicit, never "whatever sorts first": `LEM_TEST_SEED` names the seed;
+    /// without an override there must be exactly ONE directory under `definitions/` carrying an
+    /// `extract.toml` (in this repo that single seed is the default — no engine name may appear
+    /// in this file, the §11 gate greps `crates/` for them). Ambiguity fails loudly.
     fn spec_toml() -> String {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut seeds: Vec<_> = std::fs::read_dir(root.join("definitions"))
-            .expect("definitions/ at the repo root (§19.1)")
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        seeds.sort();
-        let mut s = std::fs::read_to_string(seeds[0].join("extract.toml"))
-            .expect("an engine seed with extract.toml under definitions/");
-        s.push_str(
-            "\n[error.oom]\nany_of = ['out of memory', 'bad_alloc']\nunless = ['no error']\nevent = \"oom\"\n",
-        );
+        let defs = root.join("definitions");
+        let path = match std::env::var("LEM_TEST_SEED") {
+            Ok(name) => defs.join(name).join("extract.toml"),
+            Err(_) => {
+                let mut seeds: Vec<PathBuf> = std::fs::read_dir(&defs)
+                    .unwrap_or_else(|e| panic!("definitions/ at the repo root (§19.1): {e}"))
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_dir() && p.join("extract.toml").exists())
+                    .collect();
+                assert!(
+                    seeds.len() == 1,
+                    "expected exactly one extract.toml seed under definitions/ (or set LEM_TEST_SEED), found {seeds:?}"
+                );
+                seeds.remove(0).join("extract.toml")
+            }
+        };
+        let mut s =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        // append the generic [error.oom] block only when the seed does not already carry it
+        // (a real table header line — the seed's prose may merely mention the name)
+        let has_oom = s.lines().any(|l| l.trim_start().starts_with("[error.oom]"));
+        if !has_oom {
+            s.push_str(
+                "\n[error.oom]\nany_of = ['out of memory', 'bad_alloc']\nunless = ['no error']\nevent = \"oom\"\n",
+            );
+        }
         s
     }
 
@@ -640,9 +675,18 @@ mod tests {
         b.bridge = "gap-test".into();
         let o = run_bridge(&b, &paths, None).unwrap();
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
-        let kinds: Vec<RecordKind> =
-            txt.lines().map(|l| serde_json::from_str::<LogRecord>(l).unwrap().kind).collect();
-        assert!(kinds.contains(&RecordKind::Gap), "{kinds:?}");
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let gaps: Vec<&LogRecord> = recs.iter().filter(|r| r.kind == RecordKind::Gap).collect();
+        assert!(
+            !gaps.is_empty(),
+            "{:#?}",
+            recs.iter().map(|r| r.kind).collect::<Vec<_>>()
+        );
+        for g in gaps {
+            // §6: the gap marker is {"level":"gap","idle_s":N} — never a log level
+            assert_eq!(g.level, "gap", "gap record must carry level=gap");
+            assert!(g.idle_s.is_some(), "gap record must carry idle_s");
+        }
     }
 
     #[test]
@@ -658,7 +702,39 @@ mod tests {
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
         let rec: LogRecord = serde_json::from_str(txt.lines().next().unwrap()).unwrap();
         assert!(rec.raw.contains("[truncated 9900 bytes]"), "{}", &rec.raw);
+        // §6: the cap is byte-based — the kept part is exactly max_line_bytes bytes
+        assert!(
+            rec.raw.starts_with(&"x".repeat(100)),
+            "cut must keep exactly 100 bytes, got {}",
+            rec.raw.len()
+        );
         assert_eq!(rec.fields["truncated"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn cap_line_is_byte_based_and_utf8_safe() {
+        // exactly at the cap → no marker
+        let (trunc, out) = cap_line(&"x".repeat(100), 100);
+        assert!(!trunc);
+        assert_eq!(out, "x".repeat(100));
+        // cap + 1 → marker with N = 1 byte removed
+        let (trunc, out) = cap_line(&"x".repeat(101), 100);
+        assert!(trunc);
+        assert_eq!(out, format!("{} [truncated 1 bytes]", "x".repeat(100)));
+        // multibyte: 60 × "é" = 120 bytes, cap 100 → cut on a char boundary, N byte-correct
+        let s = "é".repeat(60);
+        assert_eq!(s.len(), 120);
+        let (trunc, out) = cap_line(&s, 100);
+        assert!(trunc);
+        let cut = out.strip_suffix(" [truncated 20 bytes]").expect("byte-correct marker");
+        assert_eq!(cut.len(), 100);
+        assert_eq!(cut.chars().count(), 50);
+        assert!(cut.chars().all(|c| c == 'é'));
+        // a cap landing mid-character snaps down to the boundary below (101 → 100)
+        let (trunc, out) = cap_line(&s, 101);
+        assert!(trunc);
+        let cut = out.strip_suffix(" [truncated 20 bytes]").expect("boundary snap-down");
+        assert_eq!(cut.len(), 100);
     }
 
     #[test]

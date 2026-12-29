@@ -49,14 +49,28 @@ impl Store {
 
     /// one mutation = one commit (§5.1). Returns the commit sha (16 hex) and appends no history
     /// rewriting anywhere. `--allow-empty` so an intentional re-commit is still a record.
+    ///
+    /// Message composition is central here (§5.1): the subject as passed, then the structured
+    /// metadata — actor and reason — and the content-addressed trailers `Lem-Revision: <16 hex>`
+    /// (one per committed file, the same value `revision_of` reports, so a commit can never
+    /// misname its bytes) plus `Lem-Definition: <name>@<rev>` for definition commits.
     pub fn commit_files(&self, rels: &[&str], msg: &str, actor: &str, reason: &str) -> R<String> {
         for rel in rels {
             git(&self.path, &["add", "--", rel])?;
         }
-        let full = format!(
+        let mut full = format!(
             "{msg}\n\nactor: {actor}\nreason: {reason}\nLem-Actor: {actor}\nLem-Date: {}",
             now_utc()
         );
+        for rel in rels {
+            full.push_str(&format!("\nLem-Revision: {}", self.revision_of(rel)?));
+        }
+        if let Some(name) = definition_name(rels) {
+            let drel = format!("definitions/{name}/definition.toml");
+            if self.exists(&drel) {
+                full.push_str(&format!("\nLem-Definition: {name}@{}", self.revision_of(&drel)?));
+            }
+        }
         git(&self.path, &["commit", "--allow-empty", "-m", &full])?;
         let sha = git(&self.path, &["rev-parse", "--short=16", "HEAD"])?;
         Ok(sha)
@@ -151,6 +165,17 @@ impl Store {
             &["log", &format!("-{n}"), "--pretty=%h %ad %s", "--date=short"],
         )?)
     }
+}
+
+/// `definitions/<name>/…` ⇒ the definition a commit belongs to (§5.1 `Lem-Definition` tag).
+fn definition_name(rels: &[&str]) -> Option<String> {
+    rels.iter().find_map(|rel| {
+        let mut p = rel.split('/');
+        match (p.next(), p.next(), p.next()) {
+            (Some("definitions"), Some(name), Some(_)) => Some(name.to_string()),
+            _ => None,
+        }
+    })
 }
 
 /// Content-addressed artifact store (§5.3, §15): file name IS the hash; an existing artifact is

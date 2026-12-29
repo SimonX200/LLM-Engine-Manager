@@ -4,9 +4,21 @@ use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::{now_utc, Bundle, RunClose, RunOpen};
 use lem_store::{put_artifact, Store};
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// The ONE output path for the whole binary (§12.5): writes `s` to `w` via `io::Write` and
+/// flushes. A closed reader (`lem tools list | head -n 0`) is end-of-stream, not a failure —
+/// `BrokenPipe` maps to success, so the process exits 0 instead of panicking.
+fn emit(w: &mut impl Write, s: &str) -> R<()> {
+    match w.write_all(s.as_bytes()).and_then(|()| w.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -14,8 +26,10 @@ fn main() {
         Ok(()) => 0,
         Err(e) => {
             let s = e.to_string();
-            eprintln!("lem: {s}");
-            if s == "usage" {
+            // stderr is best-effort too: a closed pipe there must not mask the real error.
+            let _ = emit(&mut std::io::stderr().lock(), &format!("lem: {s}\n"));
+            // any usage-shaped error is a usage error (§12.5: exit 2), not just the bare word
+            if s.starts_with("usage") {
                 2
             } else {
                 1
@@ -91,7 +105,7 @@ fn dispatch(a: &[String]) -> R<()> {
         ("bridge", "push") => c_bridge_push(a),
         ("bridge", "run") => c_bridge_run(a),
         ("tools", "list") => {
-            print!("{}", lem_registry::render_json());
+            emit(&mut std::io::stdout().lock(), &lem_registry::render_json())?;
             Ok(())
         }
         ("tools", "describe") => c_tools_describe(a),
@@ -116,9 +130,12 @@ fn dispatch(a: &[String]) -> R<()> {
         }
         ("mcp", _) => mcp::serve(&store_path(a), &artifacts_path(a)),
         ("help", _) | ("", _) => {
-            eprintln!(
-                "usage: lem <store|definition|extract|bridge|tools|engines|config|logs|mcp> …\n{}",
-                lem_registry::render_cli_help()
+            let _ = emit(
+                &mut std::io::stderr().lock(),
+                &format!(
+                    "usage: lem <store|definition|extract|bridge|tools|engines|config|logs|mcp> …\n{}",
+                    lem_registry::render_cli_help()
+                ),
             );
             Err("usage".into())
         }
@@ -126,8 +143,10 @@ fn dispatch(a: &[String]) -> R<()> {
     }
 }
 
-fn print_ok(v: &serde_json::Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap());
+fn print_ok(v: &serde_json::Value) -> R<()> {
+    let mut s = serde_json::to_string_pretty(v).unwrap();
+    s.push('\n');
+    emit(&mut std::io::stdout().lock(), &s)
 }
 
 // ---------------------------------------------------------------- store + definitions
@@ -135,17 +154,26 @@ fn print_ok(v: &serde_json::Value) {
 fn c_store_init(a: &[String]) -> R<()> {
     let p = store_path(a);
     if p.join(".git").exists() {
-        println!("store already initialized: {}", p.display());
+        emit(
+            &mut std::io::stdout().lock(),
+            &format!("store already initialized: {}\n", p.display()),
+        )?;
         return Ok(());
     }
     Store::init(&p)?;
-    println!("initialized git store at {}", p.display());
+    emit(
+        &mut std::io::stdout().lock(),
+        &format!("initialized git store at {}\n", p.display()),
+    )?;
     Ok(())
 }
 
 fn c_store_log(a: &[String]) -> R<()> {
     let n = opt(a, "--n").and_then(|v| v.parse().ok()).unwrap_or(20usize);
-    println!("{}", open_store(a)?.log(n)?);
+    emit(
+        &mut std::io::stdout().lock(),
+        &format!("{}\n", open_store(a)?.log(n)?),
+    )?;
     Ok(())
 }
 
@@ -181,7 +209,7 @@ fn c_definition_commit(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"definition": name, "commit": commit}));
+    print_ok(&serde_json::json!({"definition": name, "commit": commit}))?;
     Ok(())
 }
 
@@ -219,7 +247,7 @@ fn c_extract_append(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"definition": name, "commit": commit, "extract_sha256_16": store.revision_of(&rel)?}));
+    print_ok(&serde_json::json!({"definition": name, "commit": commit, "extract_sha256_16": store.revision_of(&rel)?}))?;
     Ok(())
 }
 
@@ -285,7 +313,7 @@ fn c_bridge_new(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "revision": store.revision_of(&rel)?}));
+    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "revision": store.revision_of(&rel)?}))?;
     Ok(())
 }
 
@@ -360,7 +388,7 @@ fn c_bridge_set(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "changed": changed, "revision": store.revision_of(&rel)?}));
+    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "changed": changed, "revision": store.revision_of(&rel)?}))?;
     Ok(())
 }
 
@@ -448,7 +476,7 @@ fn c_bridge_push(a: &[String]) -> R<()> {
         "config_rev": b.config_rev,
         "definition_rev": b.definition_rev,
         "persisted_at": paths.bundle(&bridge).display().to_string(),
-    }));
+    }))?;
     Ok(())
 }
 
@@ -520,7 +548,7 @@ fn c_bridge_run(a: &[String]) -> R<()> {
         out["artifact_sha256"] = sha.into();
         out["run_commit"] = commit.into();
     }
-    print_ok(&out);
+    print_ok(&out)?;
     if outcome.exit_code != Some(0) {
         return Err(format!("engine exited with {:?}", outcome.exit_code).into());
     }
@@ -533,7 +561,7 @@ fn c_tools_describe(a: &[String]) -> R<()> {
     let name = pos(a, 2).into_iter().next().ok_or("usage: tools describe <name>")?;
     match lem_registry::tools().into_iter().find(|t| t.name == name) {
         Some(t) => {
-            print_ok(&serde_json::to_value(t)?);
+            print_ok(&serde_json::to_value(t)?)?;
             Ok(())
         }
         None => Err(format!("unknown tool {name}").into()),
@@ -558,7 +586,7 @@ fn c_tools_render(a: &[String]) -> R<()> {
         std::fs::create_dir_all(d)?;
     }
     std::fs::write(&p, lem_registry::render_json())?;
-    println!("wrote {}", p.display());
+    emit(&mut std::io::stdout().lock(), &format!("wrote {}\n", p.display()))?;
     Ok(())
 }
 
@@ -569,13 +597,13 @@ fn c_call(a: &[String], tool: &str, args: &serde_json::Value) -> R<()> {
 
 fn c_emit(out: serde_json::Value) -> R<()> {
     if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-        print_ok(&out["result"]);
+        print_ok(&out["result"])?;
         Ok(())
     } else {
         let code = out["error"]["code"].as_str().unwrap_or("internal").to_string();
         let msg = out["error"]["message"].as_str().unwrap_or("").to_string();
         if code == "bad_args" || code == "unknown_tool" || code == "no_such_bridge" {
-            eprintln!("lem: {code}: {msg}");
+            let _ = emit(&mut std::io::stderr().lock(), &format!("lem: {code}: {msg}\n"));
             Err("usage".into())
         } else {
             Err(msg.into())
