@@ -12,3 +12,6 @@ ui/dist/
 # The folder is kept via .gitkeep; everything inside it is local-only by design.
 .progress/*
 !.progress/.gitkeep
+
+# local pi harness config (agent overrides, workflows) — never committed
+.pi/
