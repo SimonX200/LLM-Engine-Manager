@@ -59,6 +59,11 @@ one host; [P10](PLAN-10-multi-host-arbiter.md) moves authority to per-host arbit
 - `/hosts/{host}/gpus` view populated (§8) for the single host.
 - Scheduler-lite activates: labels + host match start filtering (still one host, but the code path is
   the real one).
+- **Ledger continuity (v0) — owner decision 2026-12-29, review B3 option C:** a server restart
+  **reconstructs** reservations from live bridge reports (bundles carry the grant, §4.4; bridges
+  report `starting`/`ready` with their grant on reconnect) before the allocator's first placement;
+  no separate ledger persistence in v0 — M10's arbiter inherits the doctrine (TTL/epoch), it does
+  not reinvent it (§9.1, §15 *Ledger continuity (v0)*).
 
 ## Not in this phase
 
@@ -82,6 +87,8 @@ refused with the reason when VRAM is short. Demo against a **real** engine (§13
 3. Two simultaneous first-runs of one model on one card cannot both assume the card is theirs (single flight, §9.1).
 4. A container that silently inherits a wider cpuset is reported as drift, not run silently (§9.2).
 5. Kill/restart of a placed bridge reproduces the identical grant → diffable, no shuffle (§9.2 core-id order).
+6. Server restart **during a live model load**: reservations are reconstructed from bridge reports
+   before the next placement; no double-booking, the loading bridge is undisturbed (review B3).
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 

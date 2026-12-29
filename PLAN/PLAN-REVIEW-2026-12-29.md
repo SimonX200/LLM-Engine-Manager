@@ -82,6 +82,8 @@ that P7–P9 reservations are best-effort single-host (acceptable for dev engine
 ledger in redb already in P7. **Recommend the latter** — it is a few days in the right crate
 (`lem-allocator`) and removes a known trap; add “server restart → no double-booking, bridges
 undisturbed” to the [P4](PLAN-04-http-api-and-gui.md)/[P7](PLAN-07-allocator-gpu-cpu.md) exit checklists.
+*(Owner 2026-12-29: option **C** chosen instead — reconstruct from live bridge reports, no new
+persistence; same drills, §15 *Ledger continuity (v0)*.)*
 
 **B4 · API is unauthenticated from P4 until P8.** §2 declares one trust domain, so this is a *choice*,
 not an oversight — but it’s implicit. Make it explicit in P4: bind to loopback/configured CIDR, log
@@ -166,8 +168,9 @@ PLAN-03 opens with the A2 split spike, PLAN-04 got B4/C5 items, PLAN-11 now *dec
 PLAN-12 owns manager self-update, PLAN-13 verifies instead of deferring.
 **Decided 2026-12-29 (owner), implemented same day:** item 4 → `lem` stays as the name (§16 Q5,
 PLAN.md status line); item 5 → two release trains, **v0 = P1–P9 / v1 = P10–P13** (§13 intro, §13.1,
-P9 close-out item, P13 header). **Open:** item 6 (B3 variant — persist reservations in P7 vs
-reconstruct-from-bridge-reports vs declare best-effort).
+P9 close-out item, P13 header); item 6 (B3) → **option C** — reservations reconstructed from live
+bridge reports, locked as §15 *Ledger continuity (v0)* + §9.1 rule + P4/P7 drills + P10 promotion
+note. The review is now fully dispositioned.
 
 1. **Now (docs-only, one commit):** resolve A1 (dev-harness row), B6 (§13-M3 wording), C1/C3/C4 nits;
    apply B5 edits to [PLAN-11](PLAN-11-resource-telemetry.md)/[PLAN-13](PLAN-13-hardening-and-docs.md).
@@ -175,7 +178,7 @@ reconstruct-from-bridge-reports vs declare best-effort).
 3. **Before P3 starts:** run A2 spike; write the split table into §7 and the outcome into §15.
 4. **During P1 (Q5):** pick the real CLI name — cheapest moment it will ever have.
 5. **Decision from the owner:** B1 release-train cut (P1–P9 / P10–P13) — yes changes §13 intro and P13 scope only.
-6. **During P4/P7:** B3 ledger-persistence call + restart drills; B4 bind-address note.
+6. **During P4/P7:** B3 ledger-persistence call + restart drills; B4 bind-address note. ✅ (B3=C, B4 done)
 7. **During P12:** B2 manager-update scope.
 
 *This file is a review, not a spec: where it contradicts [PLAN.md](PLAN.md), PLAN.md wins until an

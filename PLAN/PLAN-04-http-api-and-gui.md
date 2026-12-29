@@ -69,6 +69,9 @@ real load (§13 note).
    without loss — the bridge-side budget alone is not the system's (review C5).
 7. The [P2](PLAN-02-bridge-v1.md) kill-server-5-min drill re-run against `lem-http` reproduces its
    result exactly — harness gone, contract kept (§15, review A1).
+8. Server restart with an engine running: bridges reconnect, the fleet view rebuilds from status
+   frames, the engine is undisturbed (ledger reconstruction itself is exercised from
+   [P7](PLAN-07-allocator-gpu-cpu.md) on — §15 *Ledger continuity (v0)*, review B3).
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 

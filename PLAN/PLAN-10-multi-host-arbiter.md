@@ -38,7 +38,10 @@ instead of aspirational. `lem-arbiter` joins the workspace here (§18).
 - **Failure matrix implemented (§4.7):** server-loss (nothing moves, only new placements stop),
   arbiter-loss (ledger freezes, bridges run on cached grants, new starts refused
   `arbiter_unreachable`), host-gone (reservations expire at TTL, runs marked `host_lost`, re-place),
-  both-return (arbiter rebuilds ledger **from live processes**, server reconciles, orphan grants released).
+  both-return (arbiter rebuilds ledger **from live processes**, server reconciles, orphan grants
+  released — this promotes the v0 bridge-report reconstruction of
+  [P7](PLAN-07-allocator-gpu-cpu.md)/§15 *Ledger continuity (v0)*, unchanged in spirit, now with
+  TTL and epochs around it).
 - **Single-writer rules enforced (§4.7, §14):** arbiters and bridges never write git; one arbiter per
   host is the only ledger writer; the server's fleet view reconciles from reports.
 - **Artifacts stay local, index global (§4.7):** run bytes live on the producing host (plus mirror

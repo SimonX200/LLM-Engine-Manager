@@ -746,6 +746,12 @@ it and commits the answer.
   each assume the card is theirs and both OOM — the one way a measured allocator can still be wrong twice. The
   flight is per `(model, quant, context class)`, bounded by `first_run_wait_s` (afterwards: refuse, naming the
   active first run), and it never waits behind a tune lease — the lease wins, the other bridge plans elsewhere.
+- **A server restart survives in-flight reservations.** From M7 the ledger already exists, while §4.7's
+  arbiter machinery lands only at M10 — so the v0 server applies §4.7's doctrine early: after a restart
+  it **reconstructs reservations from live bridge reports before its first placement** (the bundle
+  carries the grant, §4.4; bridges report `starting`/`ready` with their grant on reconnect). An
+  engine mid-load stays booked and never shares its card with a fresh placement because the server
+  forgot (review B3, option C; §15 *Ledger continuity (v0)*).
 - **Refusal is arithmetic and actionable**: need, per-host free VRAM after reservations, where it almost fit,
   and the knobs — smaller context, fewer layers on GPU, `count = 2`, another host, unload a pinned bridge by name.
 - **Placement is visible**: the chosen card set, the ledger row it came from, and estimate vs. observed live on
@@ -1184,6 +1190,7 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Request vocabulary | One canonical name per concept (`max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `stop`, `grammar`, `reasoning_effort`), mapped per engine to its own spelling and shape | No OpenAI field exists for engine-internal decoding, and every engine spells its extensions differently; a GUI and a tuner need one vocabulary, with the native name visible beside it (§4.10) |
 | M2–M3 test transport | A **dev-only loopback harness** — authenticated socket, JSONL frames — stands in for the server until `lem-http` lands at M4; never shipped, deleted endpoint-for-endpoint by M4 | M2's acceptance needs a server that can *go offline* before the HTTP crate exists, and §4.6 keeps WS framing inside `lem-http` — the harness keeps that ordering true instead of quietly moving M4 earlier (review A1) |
 | MCP stdio path | `lem mcp` (stdio) reaches the core entry point **in-process** on the same machine (M0: `lem-store`); the HTTP facade is the remote door — §12's “facade over the API” governs remote access | One rule resolves the §12-vs-§18 ambiguity: M0's direct-to-store shim is not a deviation, it is the local case of the rule (review C2) |
+| Ledger continuity (v0) | A server restart **reconstructs** VRAM/core reservations from live bridge reports (bundles carry the grant, §4.4; bridges report state incl. `starting` with their grant on reconnect); no placement before one full report round of registered bridges. No separate ledger persistence until M10 brings TTL/epoch with the arbiter | The ledger exists from M7 but its §4.7 safeguards land at M10 — reconstructing from processes is that same doctrine applied early, so in-flight reservations survive a server crash and P10 only moves the logic, not invents it (review B3, option C) |
 
 ## 16. Open questions
 
