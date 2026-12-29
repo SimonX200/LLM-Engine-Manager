@@ -525,6 +525,34 @@ pub fn run_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
+
+    /// RAII temp-dir guard: `/tmp/lem-br-*` is removed even when a test panics mid-way.
+    struct TempDir {
+        path: PathBuf,
+    }
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "lem-br-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir { path }
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     /// The spec under test is data, not code (§11): the engine seed from `definitions/`
     /// — the only legal source of engine-specific fixtures — plus the generic `[error.oom]`
@@ -600,18 +628,63 @@ mod tests {
     }
 
     #[test]
+    fn timestamps_that_do_not_match_the_spec_fall_back_to_ingest() {
+        // Negative cases: all carry timestamp-looking text but fail the spec's exact rule
+        // shapes. None may be promoted to ts_source=Native or carry ts_native.
+        let negatives = [
+            // date-time WITHOUT the spec's required prefix brackets
+            "2026-10-07 21:43:08 engine started",
+            // wrong prefix brackets (the rule's literal prefix does not match)
+            "[other] 2026-10-07 21:43:08 engine started",
+            // HH:MM:SS without the required .mmm milliseconds
+            "13:10:51 still loading",
+            // slash-date shape instead of the spec's dash-date
+            "2026/10/07 21:43:08 engine started",
+        ];
+        for line in negatives {
+            let (ts, src, _, _, _) = spec().ingest(line, "2026-12-29");
+            assert_eq!(src, TsSource::Ingest, "line wrongly accepted as native: {line}");
+            assert!(ts.is_none(), "line wrongly got ts_native: {line} -> {ts:?}");
+        }
+        // The positive shapes still work (spec-samples lines 0 and 1 are covered above too).
+        let s = samples();
+        let (ts, src, _, _, _) = spec().ingest(&s[1], "2026-12-29");
+        assert_eq!(src, TsSource::Native);
+        assert_eq!(ts.as_deref(), Some("2026-12-29T13:10:51.123Z"));
+    }
+
+    #[test]
     fn error_rule_fires_but_unless_excuses() {
         let s = samples();
         let (_, _, lv, ev, _) = spec().ingest(&s[3], "2026-12-29");
         assert_eq!(lv, "error");
         assert_eq!(ev.as_deref(), Some("oom"));
-        // the trap line from the real log: contains "error" but is not one
+        // The real log's non-matching trap line: contains "error" but no any_of token at all.
         let (_, _, lv, ev, _) = spec().ingest(&s[4], "2026-12-29");
         assert_ne!(lv, "error");
         assert!(ev.is_none());
         // WARNING maps via value_map
         let (_, _, lv, _, _) = spec().ingest(&s[5], "2026-12-29");
         assert_eq!(lv, "warn");
+
+        // A trap line that genuinely meets any_of AND unless: the unless clause must excuse it.
+        let trap: Vec<String> = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/unless-trap.log"),
+        )
+        .expect("tests/fixtures/unless-trap.log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(trap.len(), 2);
+        assert!(trap[0].contains("out of memory") && trap[0].contains("no error"));
+        let (_, _, lv, ev, _) = spec().ingest(&trap[0], "2026-12-29");
+        assert_ne!(lv, "error", "unless did not excuse the any_of+unless trap line");
+        assert!(ev.is_none(), "trap line must not become an oom event");
+
+        assert!(trap[1].contains("out of memory") && !trap[1].contains("no error"));
+        let (_, _, lv, ev, _) = spec().ingest(&trap[1], "2026-12-29");
+        assert_eq!(lv, "error", "any_of-only sibling line must fire");
+        assert_eq!(ev.as_deref(), Some("oom"));
     }
 
     #[test]
@@ -624,9 +697,9 @@ mod tests {
         assert_eq!(f["decode_toks_per_s"], serde_json::json!(50.0));
     }
 
-    fn test_bundle(exe: &str, args: Vec<String>, tag: &str) -> (Bundle, BridgePaths) {
-        let root = std::env::temp_dir().join(format!("lem-br-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn test_bundle(exe: &str, args: Vec<String>, tag: &str) -> (Bundle, BridgePaths, TempDir) {
+        let tmp = TempDir::new(tag);
+        let state_root = tmp.path().join("state");
         let b = Bundle {
             bridge: "unit-test".into(),
             definition: "unit-def".into(),
@@ -643,12 +716,12 @@ mod tests {
             heartbeat_s: 0.3,
             max_line_bytes: 4096,
         };
-        (b, BridgePaths { state_root: root })
+        (b, BridgePaths { state_root }, tmp)
     }
 
     #[test]
     fn cr_rewrites_share_one_seq_as_updates() {
-        let (mut b, paths) = test_bundle(
+        let (mut b, paths, _tmp) = test_bundle(
             "/bin/sh",
             vec!["-c".into(), "printf 'load: 1%%\\rload: 2%%\\rload: 3%%\\n'".into()],
             "cr",
@@ -658,16 +731,20 @@ mod tests {
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
         let lines: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].seq, lines[1].seq); // §6.1: one line, many updates
+        // §6.1: all three updates of one physical line share seq 1, and the raws stay intact
+        assert_eq!(lines.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 1, 1]);
+        assert_eq!(
+            lines.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(),
+            vec!["load: 1%", "load: 2%", "load: 3%"]
+        );
         assert_eq!(lines[0].kind, RecordKind::Line);
         assert_eq!(lines[1].kind, RecordKind::Update);
         assert_eq!(lines[2].kind, RecordKind::Update);
-        assert_eq!(lines[2].raw, "load: 3%");
     }
 
     #[test]
     fn silence_produces_gap_marker() {
-        let (mut b, paths) = test_bundle(
+        let (mut b, paths, _tmp) = test_bundle(
             "/bin/sh",
             vec!["-c".into(), "echo a; sleep 0.7; echo b".into()],
             "gap",
@@ -676,22 +753,37 @@ mod tests {
         let o = run_bridge(&b, &paths, None).unwrap();
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
         let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let kinds: Vec<RecordKind> = recs.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds.first(), Some(&RecordKind::Line));
+        assert_eq!(kinds.last(), Some(&RecordKind::Line));
         let gaps: Vec<&LogRecord> = recs.iter().filter(|r| r.kind == RecordKind::Gap).collect();
         assert!(
-            !gaps.is_empty(),
+            !gaps.is_empty() && kinds[1..kinds.len() - 1].iter().all(|k| *k == RecordKind::Gap),
             "{:#?}",
-            recs.iter().map(|r| r.kind).collect::<Vec<_>>()
+            kinds
         );
-        for g in gaps {
+        assert_eq!(recs.len(), gaps.len() + 2, "line, gaps…, line only");
+        let mut gap_seqs = Vec::new();
+        for g in &gaps {
             // §6: the gap marker is {"level":"gap","idle_s":N} — never a log level
             assert_eq!(g.level, "gap", "gap record must carry level=gap");
-            assert!(g.idle_s.is_some(), "gap record must carry idle_s");
+            assert_eq!(g.raw, "", "gap marker has no raw line");
+            assert!(g.ts_native.is_none(), "gap marker must not carry ts_native");
+            let idle = g.idle_s.expect("gap record must carry idle_s");
+            assert!(idle >= b.heartbeat_s, "idle_s {idle} < heartbeat {}", b.heartbeat_s);
+            gap_seqs.push(g.seq);
         }
+        // gap seqs are distinct from each other and from the line seqs
+        let mut all_seqs: Vec<u64> = recs.iter().map(|r| r.seq).collect();
+        all_seqs.sort_unstable();
+        all_seqs.dedup();
+        assert_eq!(all_seqs.len(), recs.len(), "gap seqs must be distinct");
+        assert_eq!(gap_seqs.len(), gaps.len());
     }
 
     #[test]
     fn long_line_truncates_with_marker() {
-        let (mut b, paths) = test_bundle(
+        let (mut b, paths, _tmp) = test_bundle(
             "/bin/sh",
             vec!["-c".into(), format!("printf '{}\\n'", "x".repeat(10_000))],
             "trunc",
@@ -738,20 +830,144 @@ mod tests {
     }
 
     #[test]
-    fn missing_secret_refuses_never_empty() {
-        let (mut b, paths) = test_bundle("/bin/true", vec![], "secret");
+    fn missing_secret_refuses_and_never_spawns_engine() {
+        let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret");
         b.bridge = "secret-test".into();
+        let marker = tmp.path().join("engine-spawn-marker");
+        b.args = vec!["-c".into(), format!("touch {}", marker.display())];
         b.env.insert("API_KEY".into(), "secret:absent_key".into());
         let e = run_bridge(&b, &paths, None).unwrap_err().to_string();
         assert!(e.contains("missing_secret: absent_key"), "{e}");
+
+        // refusal happens before spawn: no marker, no pid, no WAL directory or files
+        assert!(!marker.exists(), "engine was spawned despite missing secret");
+        assert!(!paths.dir("secret-test").join("pid").exists(), "pid file written");
+        assert!(
+            !paths.wal("secret-test").exists(),
+            "WAL dir exists for a refused run"
+        );
+
         let st: serde_json::Value =
             serde_json::from_slice(&std::fs::read(paths.dir("secret-test").join("status.json")).unwrap()).unwrap();
         assert_eq!(st["state"], "waiting_for_secret");
+        assert_eq!(st["missing"], serde_json::json!(["absent_key"]));
+        // rendered argv keeps the reference, never a resolved value
+        let rendered: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.rendered("secret-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rendered["env"]["API_KEY"], "secret:absent_key");
+    }
+
+    fn state_files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+        let mut hits = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if let Ok(bytes) = std::fs::read(&p) {
+                        if String::from_utf8_lossy(&bytes).contains(needle) {
+                            hits.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn resolved_secret_reaches_engine_and_state_keeps_only_reference() {
+        let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-ok");
+        b.bridge = "secret-ok-test".into();
+        b.env.insert("API_KEY".into(), "secret:demo_key".into());
+        let secret_value = "lem-resolved-secret-value";
+        let secrets = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
+        let received = tmp.path().join("engine-received.txt");
+        b.args = vec![
+            "-c".into(),
+            format!("printf '%s' \"$API_KEY\" > {}; echo delivered", received.display()),
+        ];
+        paths.persist_bundle(&b).unwrap();
+        let o = run_bridge(&b, &paths, Some(&secrets)).unwrap();
+        assert_eq!(o.exit_code, Some(0));
+
+        // the engine got the resolved value, not the reference or an empty string
+        assert_eq!(std::fs::read_to_string(&received).unwrap(), secret_value);
+
+        // rendered argv and bundle carry the reference only — and no state file leaks the value
+        let rendered: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.rendered("secret-ok-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rendered["env"]["API_KEY"], "secret:demo_key");
+        let bundle: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.bundle("secret-ok-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bundle["env"]["API_KEY"], "secret:demo_key");
+        let leaked = state_files_containing(&paths.state_root, secret_value);
+        assert!(leaked.is_empty(), "plaintext secret leaked into state files: {leaked:?}");
+
+        // the engine's stdout record is still present in WAL/artifact (value not printed here)
+        let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].raw, "delivered");
+        let wal_file = paths.wal("secret-ok-test").join(format!("{}.jsonl", o.run_id));
+        assert!(wal_file.exists(), "WAL file missing for successful run");
+        assert!(!std::fs::read_to_string(&wal_file).unwrap().contains(secret_value));
+    }
+
+    /// §4.4: "Values are additionally scrubbed from log records by the bridge itself,
+    /// independent of whether the definition's [redact.*] rules happen to catch them."
+    /// Current production code does NOT scrub secret values from log records; this test
+    /// documents the spec violation and is ignored so the suite stays honest and green.
+    /// Reported to the orchestrator instead of fixing production code (task rule).
+    #[test]
+    #[ignore = "§4.4 spec violation: secret values printed by the engine reach WAL/log records unscrubbed; reported, not fixed"]
+    fn resolved_secret_printed_to_stdout_must_be_scrubbed_from_log_records() {
+        let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-leak");
+        b.bridge = "secret-leak-test".into();
+        b.env.insert("API_KEY".into(), "secret:demo_key".into());
+        let secret_value = "lem-resolved-secret-value";
+        let secrets = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
+        b.args = vec!["-c".into(), "echo \"API_KEY=$API_KEY\"".into()];
+        paths.persist_bundle(&b).unwrap();
+        let o = run_bridge(&b, &paths, Some(&secrets)).unwrap();
+        assert_eq!(o.exit_code, Some(0));
+
+        // rendered argv / bundle still hold references only
+        let rendered: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.rendered("secret-leak-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rendered["env"]["API_KEY"], "secret:demo_key");
+        let bundle: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.bundle("secret-leak-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bundle["env"]["API_KEY"], "secret:demo_key");
+
+        // §4.4 requires the bridge itself to scrub values from log records
+        let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
+        let wal_file = paths.wal("secret-leak-test").join(format!("{}.jsonl", o.run_id));
+        assert!(wal_file.exists());
+        let wal_txt = std::fs::read_to_string(&wal_file).unwrap();
+        assert!(!txt.contains(secret_value), "artifact raw leaked secret: {txt}");
+        assert!(!wal_txt.contains(secret_value), "WAL raw leaked secret: {wal_txt}");
     }
 
     #[test]
     fn bundle_persist_roundtrip_atomic_prev() {
-        let (mut b, paths) = test_bundle("/bin/true", vec![], "persist");
+        let (mut b, paths, _tmp) = test_bundle("/bin/true", vec![], "persist");
         b.bridge = "persist-test".into();
         paths.persist_bundle(&b).unwrap();
         b.env.insert("LEM_UNIT_KEEPALIVE".into(), "1".into());

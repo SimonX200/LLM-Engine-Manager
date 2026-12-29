@@ -168,23 +168,212 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Inverse of `civil_from_days` (Howard Hinnant, public domain) — test-only helper so
+    /// assertions are independent of the implementation under test.
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = y - if m <= 2 { 1 } else { 0 };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    }
+
+    fn digits(s: &str, range: &std::ops::Range<usize>) -> bool {
+        s[range.clone()].bytes().all(|b| b.is_ascii_digit())
+    }
+
     #[test]
-    fn utc_now_shape_and_sanity() {
+    fn utc_now_shape_and_sanity_window() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         let s = now_utc();
-        assert!(s.ends_with('Z') && s.len() == 24, "{s}");
-        assert!(&s[0..4] >= "2025");
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        // Exact RFC 3339 with ms shape: YYYY-MM-DDTHH:MM:SS.mmmZ (24 chars).
+        assert_eq!(s.len(), 24, "{s}");
+        assert_eq!(s.as_bytes()[4], b'-', "{s}");
+        assert_eq!(s.as_bytes()[7], b'-', "{s}");
+        assert_eq!(s.as_bytes()[10], b'T', "{s}");
+        assert_eq!(s.as_bytes()[13], b':', "{s}");
+        assert_eq!(s.as_bytes()[16], b':', "{s}");
+        assert_eq!(s.as_bytes()[19], b'.', "{s}");
+        assert_eq!(s.as_bytes()[23], b'Z', "{s}");
+        for r in [0..4, 5..7, 8..10, 11..13, 14..16, 17..19, 20..23] {
+            assert!(digits(&s, &r), "non-digit at {r:?} in {s}");
+        }
+
+        let y: i64 = s[0..4].parse().unwrap();
+        let m: i64 = s[5..7].parse().unwrap();
+        let d: i64 = s[8..10].parse().unwrap();
+        let hh: i64 = s[11..13].parse().unwrap();
+        let mm: i64 = s[14..16].parse().unwrap();
+        let ss: i64 = s[17..19].parse().unwrap();
+        let ms: i64 = s[20..23].parse().unwrap();
+
+        assert!(y >= 2025 && y <= 2100, "year out of sanity window: {y}");
+        assert!((1..=12).contains(&m), "month: {m}");
+        assert!((1..=31).contains(&d), "day: {d}");
+        assert!((0..=23).contains(&hh), "hour: {hh}");
+        assert!((0..=59).contains(&mm), "minute: {mm}");
+        assert!((0..=59).contains(&ss), "second: {ss}");
+        assert!((0..=999).contains(&ms), "millis: {ms}");
+
+        // The parsed fields reproduce the wall clock between the two probes.
+        let secs = days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss;
+        assert!(
+            secs >= before && secs <= after,
+            "now_utc={s} parsed epoch secs {secs} outside [{before}, {after}]"
+        );
     }
+
     #[test]
-    fn civil_roundtrip_epoch() {
+    fn civil_roundtrip_epoch_and_edge_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
-        // 2000-01-01 is day 10957
-        assert_eq!(civil_from_days(10957), (2000, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31)); // pre-epoch
+        assert_eq!(civil_from_days(11016), (2000, 2, 29)); // leap day
+        assert_eq!(civil_from_days(20816), (2026, 12, 29));
+        for (y, m, d, known_days) in [
+            (1969, 12, 31, -1),
+            (1970, 1, 1, 0),
+            (2000, 2, 29, 11016),
+            (2026, 12, 29, 20816),
+        ] {
+            assert_eq!(days_from_civil(y, m, d), known_days);
+            assert_eq!(civil_from_days(known_days), (y, m as u32, d as u32));
+        }
     }
+
     #[test]
     fn sha_stable() {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    fn sample_bundle() -> Bundle {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("MODE".into(), "safe".into());
+        Bundle {
+            bridge: "unit-bridge".into(),
+            definition: "unit-def".into(),
+            definition_rev: 1,
+            config_rev: "0123456789abcdef".into(),
+            model: "unit-model".into(),
+            model_sha256: "deadbeef".into(),
+            exe: "/bin/true".into(),
+            args: vec!["a".into(), "b".into()],
+            cwd: "/tmp".into(),
+            env,
+            extraction_spec: "[level.default]\nregex = 'x'\n".into(),
+            start_delay_s: 0.0,
+            heartbeat_s: 1.5,
+            max_line_bytes: 4096,
+        }
+    }
+
+    #[test]
+    fn bundle_content_sha256_stable_and_sensitive_to_env_and_spec() {
+        let b = sample_bundle();
+        let base = b.content_sha256();
+        assert_eq!(base.len(), 64);
+        assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
+        // identical content ⇒ identical hash
+        assert_eq!(b.clone().content_sha256(), base);
+
+        // env mutation changes the content hash
+        let mut env_changed = b.clone();
+        env_changed.env.insert("SECRET_REF".into(), "secret:unit_key".into());
+        assert_ne!(env_changed.content_sha256(), base);
+
+        // extraction spec mutation changes the content hash
+        let mut spec_changed = b.clone();
+        spec_changed.extraction_spec.push_str("\n# changed rule\n");
+        assert_ne!(spec_changed.content_sha256(), base);
+
+        // changing an env VALUE (same key) also changes it
+        let mut env_value_changed = b.clone();
+        env_value_changed.env.insert("MODE".into(), "fast".into());
+        assert_ne!(env_value_changed.content_sha256(), base);
+    }
+
+    fn base_record() -> LogRecord {
+        LogRecord {
+            run_id: "unit-run".into(),
+            engine_id: "unit-bridge".into(),
+            config_rev: "0123456789abcdef".into(),
+            definition_rev: 1,
+            seq: 1,
+            ingest_ts: "2026-12-29T00:00:00.000Z".into(),
+            mono_ns: 1,
+            kind: RecordKind::Line,
+            ts_native: None,
+            ts_source: TsSource::Ingest,
+            level: "info".into(),
+            raw: "raw line".into(),
+            event: None,
+            fields: serde_json::Map::new(),
+            idle_s: None,
+        }
+    }
+
+    #[test]
+    fn log_record_serde_omits_empty_options_and_lowercases_enums() {
+        let v = serde_json::to_value(base_record()).unwrap();
+        let obj = v.as_object().unwrap();
+        assert!(!obj.contains_key("ts_native"), "omitted Option leaked: {v}");
+        assert!(!obj.contains_key("event"), "omitted Option leaked: {v}");
+        assert!(!obj.contains_key("idle_s"), "omitted Option leaked: {v}");
+        assert!(!obj.contains_key("fields"), "empty fields leaked: {v}");
+        assert_eq!(obj["kind"], json!("line"));
+        assert_eq!(obj["ts_source"], json!("ingest"));
+
+        for (kind, expected) in [
+            (RecordKind::Line, "line"),
+            (RecordKind::Update, "update"),
+            (RecordKind::Gap, "gap"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{expected}\"")
+            );
+        }
+        for (src, expected) in [(TsSource::Native, "native"), (TsSource::Ingest, "ingest")] {
+            assert_eq!(
+                serde_json::to_string(&src).unwrap(),
+                format!("\"{expected}\"")
+            );
+        }
+
+        // Present options / fields serialize and survive a roundtrip.
+        let mut full = base_record();
+        full.kind = RecordKind::Gap;
+        full.ts_source = TsSource::Native;
+        full.ts_native = Some("2026-10-07T21:43:08Z".into());
+        full.event = Some("oom".into());
+        full.idle_s = Some(1.2);
+        full.fields.insert("seconds".into(), json!(1.8));
+        let s = serde_json::to_string(&full).unwrap();
+        let back: LogRecord = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.kind, RecordKind::Gap);
+        assert_eq!(back.ts_source, TsSource::Native);
+        assert_eq!(back.ts_native.as_deref(), Some("2026-10-07T21:43:08Z"));
+        assert_eq!(back.event.as_deref(), Some("oom"));
+        assert_eq!(back.idle_s, Some(1.2));
+        assert_eq!(back.fields["seconds"], json!(1.8));
+        // omitted options deserialize back to None (not required keys)
+        let sparse = serde_json::to_string(&base_record()).unwrap();
+        let back_sparse: LogRecord = serde_json::from_str(&sparse).unwrap();
+        assert!(back_sparse.ts_native.is_none() && back_sparse.event.is_none() && back_sparse.idle_s.is_none());
+        assert!(back_sparse.fields.is_empty());
     }
 }

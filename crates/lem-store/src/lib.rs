@@ -201,11 +201,40 @@ pub fn artifact_path(root: &Path, sha: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
+
+    /// RAII temp-dir guard: cleaned even when a test panics mid-way (§ tests must not leak).
+    struct TempDir {
+        path: PathBuf,
+    }
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "lem-store-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir { path }
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn commit_per_mutation_and_revision_stability() {
-        let dir = std::env::temp_dir().join(format!("lem-store-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let s = Store::init(&dir).unwrap();
+        let tmp = TempDir::new("commit");
+        let s = Store::init(tmp.path()).unwrap();
         s.write_uncommitted("bridges/b1/desired.toml", b"a = 1\n").unwrap();
         let c1 = s
             .commit_files(&["bridges/b1/desired.toml"], "set a", "pi-main", "test")
@@ -218,20 +247,111 @@ mod tests {
         let r2 = s.revision_of("bridges/b1/desired.toml").unwrap();
         assert_ne!(c1, c2, "two mutations = two commits");
         assert_ne!(r1, r2, "content changed ⇒ new revision");
-        // identical content = identical revision (stable ids)
-        assert_eq!(r2.clone(), s.revision_of("bridges/b1/desired.toml").unwrap());
+        assert_eq!(r2, sha256_hex(b"a = 2\n")[..16].to_string());
         assert_eq!(s.bridges(), vec!["b1".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn content_addressing_third_commit_exists_and_reuses_revision_of_first() {
+        let tmp = TempDir::new("content");
+        let s = Store::init(tmp.path()).unwrap();
+        let rel = "bridges/b1/desired.toml";
+
+        s.write_uncommitted(rel, b"a = 1\n").unwrap();
+        let c1 = s.commit_files(&[rel], "set a to 1", "tester", "first value").unwrap();
+        let r1 = s.revision_of(rel).unwrap();
+        assert_eq!(r1, sha256_hex(b"a = 1\n")[..16].to_string());
+
+        s.write_uncommitted(rel, b"a = 2\n").unwrap();
+        let c2 = s.commit_files(&[rel], "set a to 2", "tester", "second value").unwrap();
+        let r2 = s.revision_of(rel).unwrap();
+        assert_ne!(c1, c2);
+        assert_ne!(r1, r2, "content changed ⇒ new revision");
+
+        // content returns to the first value: a NEW commit (the mutation is recorded — never
+        // deduped) but the content-addressed revision equals the first revision.
+        s.write_uncommitted(rel, b"a = 1\n").unwrap();
+        let c3 = s.commit_files(&[rel], "set a back to 1", "tester", "rollback to first value").unwrap();
+        let r3 = s.revision_of(rel).unwrap();
+        assert_ne!(c3, c1, "third mutation must be its own commit (not deduped)");
+        assert_ne!(c3, c2);
+        assert_eq!(r3, r1, "same content ⇒ same content-addressed revision");
+        assert_eq!(r3, sha256_hex(b"a = 1\n")[..16].to_string());
+
+        assert_eq!(s.log(10).unwrap().lines().count(), 3, "three mutations = three commits");
+
+        // §5.1 trailers: actor, reason, Lem-Actor, Lem-Date, Lem-Revision (0b95990)
+        let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains("set a back to 1"), "{body}");
+        assert!(body.contains("actor: tester"), "{body}");
+        assert!(body.contains("reason: rollback to first value"), "{body}");
+        assert!(body.contains("Lem-Actor: tester"), "{body}");
+        assert!(
+            body.lines().any(|l| l.starts_with("Lem-Date: ") && l.ends_with('Z') && l.len() >= 30),
+            "missing Lem-Date trailer: {body}"
+        );
+        assert!(body.contains(&format!("Lem-Revision: {r3}")), "{body}");
+        // first commit trailer carries the first revision
+        let first_args = vec!["log", "-1", "--format=%B", c1.as_str()];
+        let first_body = git(&s.path, &first_args).unwrap();
+        assert!(first_body.contains(&format!("Lem-Revision: {r1}")), "{first_body}");
+        assert!(first_body.contains("actor: tester") && first_body.contains("reason: first value"));
+    }
+
+    #[test]
+    fn definition_commit_carries_lem_definition_trailer_with_matching_rev() {
+        let tmp = TempDir::new("defcommit");
+        let s = Store::init(tmp.path()).unwrap();
+        let def = "definitions/demo/definition.toml";
+        let ext = "definitions/demo/extract.toml";
+        s.write_uncommitted(def, b"[id]\nname = \"demo\"\nversion = 1\n").unwrap();
+        s.write_uncommitted(ext, b"[level.default]\nregex = 'x'\n").unwrap();
+        s.commit_files(
+            &[def, ext],
+            "definition: demo updated",
+            "tester",
+            "seed definition",
+        )
+        .unwrap();
+        let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        let def_rev = s.revision_of(def).unwrap();
+        let ext_rev = s.revision_of(ext).unwrap();
+        assert!(body.contains(&format!("Lem-Revision: {def_rev}")), "{body}");
+        assert!(body.contains(&format!("Lem-Revision: {ext_rev}")), "{body}");
+        assert!(body.contains(&format!("Lem-Definition: demo@{def_rev}")), "{body}");
+        assert!(body.contains("actor: tester") && body.contains("reason: seed definition"));
+    }
+
+    #[test]
+    fn append_and_read_index_roundtrip_preserves_order() {
+        let tmp = TempDir::new("index");
+        let s = Store::init(tmp.path()).unwrap();
+        assert_eq!(s.read_index("nobody").unwrap(), Vec::<serde_json::Value>::new());
+
+        let open = json!({"kind": "open", "run_id": "r1", "seq": 1});
+        let close = json!({"kind": "close", "run_id": "r1", "artifact_sha256": "abc"});
+        let open2 = json!({"kind": "open", "run_id": "r2", "seq": 2});
+        s.append_index("b1", &open).unwrap();
+        s.append_index("b1", &close).unwrap();
+        s.append_index("b1", &open2).unwrap();
+
+        let got = s.read_index("b1").unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], open);
+        assert_eq!(got[1], close);
+        assert_eq!(got[2], open2);
+        // appended, not rewritten: a second bridge has its own file
+        assert_eq!(s.read_index("b2").unwrap(), Vec::<serde_json::Value>::new());
+    }
+
     #[test]
     fn artifact_immutable_and_named_by_hash() {
-        let dir = std::env::temp_dir().join(format!("lem-art-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = TempDir::new("artifact");
+        let dir = tmp.path().join("artifacts");
         let sha = put_artifact(&dir, b"hello world\n").unwrap();
         assert_eq!(sha, sha256_hex(b"hello world\n"));
         let again = put_artifact(&dir, b"hello world\n").unwrap();
         assert_eq!(sha, again);
         assert!(artifact_path(&dir, &sha).exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

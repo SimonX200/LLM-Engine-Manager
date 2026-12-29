@@ -207,11 +207,134 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn tools_table_is_byte_stable() {
-        assert_eq!(render_json(), render_json());
-        assert_eq!(render_mcp_tools_list(), render_mcp_tools_list());
+    use lem_proto::sha256_hex;
+    use lem_store::put_artifact;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir {
+        path: PathBuf,
     }
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "lem-reg-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir { path }
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn setup(tag: &str) -> (TempDir, Store, PathBuf) {
+        let tmp = TempDir::new(tag);
+        let store = Store::init(&tmp.path().join("store")).unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        (tmp, store, artifacts)
+    }
+
+    fn write_bridge(store: &Store, bridge: &str, toml: &str) -> String {
+        let rel = format!("bridges/{bridge}/desired.toml");
+        store.write_uncommitted(&rel, toml.as_bytes()).unwrap();
+        store.commit_files(&[&rel], "bridge new: test fixture", "tester", "unit test")
+            .unwrap();
+        let rev = store.revision_of(&rel).unwrap();
+        assert_eq!(rev, sha256_hex(toml.as_bytes())[..16].to_string());
+        rel
+    }
+
+    #[test]
+    fn render_outputs_are_sha256_pinned() {
+        // Pinned digests of the three renderings of the single tool table. A drift in any
+        // rendering (field drop, reorder, whitespace) changes these bytes and fails loudly.
+        assert_eq!(
+            sha256_hex(render_json().as_bytes()),
+            "daf917b41c41239b24c844b3958547a6ed8a36c1deaf5a0a14f1df754bf85517"
+        );
+        assert_eq!(
+            sha256_hex(render_mcp_tools_list().as_bytes()),
+            "9875d588a36f167549f590193effd3d2cf0ff79a016d3dc6f5c405c2164917a8"
+        );
+        assert_eq!(
+            sha256_hex(render_cli_help().as_bytes()),
+            "794b02a3be482d3276f987e82f03dade5e69eef9e4d96a2216ea3657e2ab9866"
+        );
+    }
+
+    #[test]
+    fn render_json_and_cli_help_preserve_per_tool_fields() {
+        let records: Vec<serde_json::Value> = serde_json::from_str(&render_json()).unwrap();
+        let table = tools();
+        assert_eq!(records.len(), table.len(), "all tools must render");
+        for (r, t) in records.iter().zip(&table) {
+            assert_eq!(r["name"], t.name);
+            assert_eq!(r["description"], t.description);
+            assert_eq!(r["input_schema"], t.input_schema);
+            assert_eq!(r["output_schema"], t.output_schema, "output_schema dropped");
+            assert_eq!(r["mutating"], t.mutating);
+            assert_eq!(r["cost_class"], t.cost_class);
+            assert_eq!(r["requires_role"], t.requires_role);
+            assert_eq!(r["example"], t.example);
+        }
+
+        // CLI help renders each record's metadata: name, description, mutating, role, cost, example.
+        let help = render_cli_help();
+        let lines: Vec<&str> = help.lines().collect();
+        for t in tools() {
+            let idx = lines
+                .iter()
+                .position(|l| l.starts_with(&format!("{} — ", t.name)))
+                .unwrap_or_else(|| panic!("tool {} missing from CLI help: {help}", t.name));
+            let header = lines[idx];
+            assert!(header.contains(&t.description), "description missing: {header}");
+            assert!(header.contains(&format!("mutating={}", t.mutating)), "{header}");
+            assert!(header.contains(&format!("role={}", t.requires_role)), "{header}");
+            assert!(header.contains(&format!("cost={}", t.cost_class)), "{header}");
+            let example_line = lines
+                .get(idx + 1)
+                .unwrap_or_else(|| panic!("example line missing for {}: {help}", t.name));
+            assert!(
+                example_line.contains(&format!("e.g. {}", t.example)),
+                "example missing for {}: {example_line}",
+                t.name
+            );
+        }
+        // NOTE (reported, not fixed): render_cli_help currently does not render
+        // input_schema/output_schema at all (PLAN §12.5 every-door record rendering gap).
+    }
+
+    /// PLAN §12.5: the tool record includes JSON Schema input and output schema and "every door
+    /// renders that same record: CLI subcommand and help, MCP tools/list, tools.json, …".
+    /// Current `render_cli_help` renders name/description/mutating/role/cost/example but no
+    /// schemas. Genuine production spec gap — ignored here and reported, not fixed (task rule).
+    #[test]
+    #[ignore = "§12.5 spec gap: render_cli_help omits input_schema/output_schema; reported, not fixed"]
+    fn cli_help_renders_full_tool_record_schema_fields() {
+        let help = render_cli_help();
+        for t in tools() {
+            let schema = serde_json::to_string(&t.output_schema).unwrap();
+            assert!(
+                help.contains(&schema),
+                "CLI help for {} omits output_schema {schema}:\n{help}",
+                t.name
+            );
+        }
+    }
+
     #[test]
     fn mcp_surface_matches_record_table() {
         let mcp: serde_json::Value = serde_json::from_str(&render_mcp_tools_list()).unwrap();
@@ -227,5 +350,153 @@ mod tests {
             assert_eq!(m["description"], r.description);
             assert_eq!(m["inputSchema"], r.input_schema);
         }
+    }
+
+    #[test]
+    fn call_unknown_tool_and_bad_args_are_error_records() {
+        // no_such_bridge is covered separately below (it exposes a §12.5 production bug).
+        let (_tmp, store, artifacts) = setup("call-err");
+
+        let unknown = call("no.such.tool", &json!({}), &store, &artifacts);
+        assert_eq!(unknown["ok"], json!(false));
+        assert_eq!(unknown["error"]["code"], json!("unknown_tool"));
+        assert!(unknown["error"]["message"].as_str().unwrap().contains("no.such.tool"));
+        assert_eq!(unknown["error"]["hint"], json!("see `lem tools list --json`"));
+        assert!(unknown.get("result").is_none());
+
+        let bad_cfg = call("config.get", &json!({}), &store, &artifacts);
+        assert_eq!(bad_cfg["ok"], json!(false));
+        assert_eq!(bad_cfg["error"]["code"], json!("bad_args"));
+        assert!(bad_cfg["error"]["message"].as_str().unwrap().contains("bridge is required"));
+
+        let bad_logs_1 = call("logs.search", &json!({"bridge": "b"}), &store, &artifacts);
+        assert_eq!(bad_logs_1["error"]["code"], json!("bad_args"));
+        let bad_logs_2 = call(
+            "logs.search",
+            &json!({"query": "needle"}),
+            &store,
+            &artifacts,
+        );
+        assert_eq!(bad_logs_2["error"]["code"], json!("bad_args"));
+        let bad_logs_3 = call("logs.search", &json!({}), &store, &artifacts);
+        assert_eq!(bad_logs_3["error"]["code"], json!("bad_args"));
+
+    }
+
+    /// §12.5: errors are records `{"ok":false,"error":{code,message,hint}}`. Current `call()`
+    /// wraps the `config.get` no_such_bridge error record inside `Ok(...)`, so the top-level
+    /// answer becomes `{"ok":true,"result":{"ok":false,"error":...}}` (and the CLI exits 0,
+    /// MCP reports isError:false). Genuine production spec violation — ignored here and reported,
+    /// not fixed (task rule).
+    #[test]
+    #[ignore = "§12.5 spec violation: config.get no_such_bridge is wrapped as ok:true/result; reported, not fixed"]
+    fn config_get_no_such_bridge_is_a_top_level_error_record() {
+        let (_tmp, store, artifacts) = setup("call-nosuch");
+        let no_bridge = call("config.get", &json!({"bridge": "ghost"}), &store, &artifacts);
+        assert_eq!(no_bridge["ok"], json!(false));
+        assert_eq!(no_bridge["error"]["code"], json!("no_such_bridge"));
+        assert!(no_bridge["error"]["message"].as_str().unwrap().contains("ghost"));
+        assert!(!no_bridge["error"]["hint"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn engines_list_returns_config_rev_and_last_index_entry() {
+        let (_tmp, store, artifacts) = setup("engines");
+        let toml = "bridge = \"demo-b\"\n\n[definition]\nname = \"d\"\n";
+        write_bridge(&store, "demo-b", toml);
+        let rev = store.revision_of("bridges/demo-b/desired.toml").unwrap();
+
+        let open = json!({"kind": "open", "run_id": "r1"});
+        let close = json!({"kind": "close", "run_id": "r1", "artifact_sha256": "abc"});
+        store.append_index("demo-b", &open).unwrap();
+        store.append_index("demo-b", &close).unwrap();
+
+        let out = call("engines.list", &json!({}), &store, &artifacts);
+        assert_eq!(out["ok"], json!(true));
+        let arr = out["result"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let e = arr[0].as_object().unwrap();
+        assert_eq!(e.keys().count(), 3, "engines.list shape: bridge, config_rev, last_index_entry");
+        assert_eq!(arr[0]["bridge"], json!("demo-b"));
+        assert_eq!(arr[0]["config_rev"], json!(rev));
+        assert_eq!(arr[0]["last_index_entry"], close, "last entry must be the latest index line");
+    }
+
+    #[test]
+    fn logs_search_limit_run_filter_and_artifact_missing_never_silent() {
+        let (_tmp, store, artifacts) = setup("search");
+        write_bridge(&store, "demo-b", "bridge = \"demo-b\"\n");
+
+        // run r1: 5 matching lines, run r2: 2 matching lines
+        let artifact1 = b"{\"raw\":\"needle r1-a\",\"seq\":1}\n{\"raw\":\"needle r1-b\",\"seq\":2}\n{\"raw\":\"needle r1-c\",\"seq\":3}\n{\"raw\":\"needle r1-d\",\"seq\":4}\n{\"raw\":\"needle r1-e\",\"seq\":5}\n";
+        let sha1 = put_artifact(&artifacts, artifact1).unwrap();
+        let artifact2 = b"{\"raw\":\"needle r2-a\",\"seq\":1}\n{\"raw\":\"needle r2-b\",\"seq\":2}\n";
+        let sha2 = put_artifact(&artifacts, artifact2).unwrap();
+        store
+            .append_index(
+                "demo-b",
+                &json!({"kind": "close", "run_id": "r1", "artifact_sha256": sha1}),
+            )
+            .unwrap();
+        store
+            .append_index(
+                "demo-b",
+                &json!({"kind": "close", "run_id": "r2", "artifact_sha256": sha2}),
+            )
+            .unwrap();
+
+        // limit cap: at most `limit` hits, in artifact order
+        let capped = call(
+            "logs.search",
+            &json!({"bridge": "demo-b", "query": "needle", "limit": 2}),
+            &store,
+            &artifacts,
+        );
+        assert_eq!(capped["ok"], json!(true));
+        let hits = capped["result"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "limit cap ignored");
+        assert_eq!(hits[0]["raw"], json!("needle r1-a"));
+        assert_eq!(hits[1]["raw"], json!("needle r1-b"));
+        assert!(hits.iter().all(|h| h["run_id_search"] == json!("r1")));
+        assert!(hits.iter().all(|h| h["seq"].is_u64()));
+
+        // run filter: restrict to r2
+        let filtered = call(
+            "logs.search",
+            &json!({"bridge": "demo-b", "query": "needle", "run": "r2"}),
+            &store,
+            &artifacts,
+        );
+        let fhits = filtered["result"].as_array().unwrap();
+        assert_eq!(fhits.len(), 2);
+        assert_eq!(fhits[0]["raw"], json!("needle r2-a"));
+        assert_eq!(fhits[1]["raw"], json!("needle r2-b"));
+        assert!(fhits.iter().all(|h| h["run_id_search"] == json!("r2")));
+
+        // artifact_missing (§5.3 never-silent): commit a close record, then DELETE the artifact.
+        let artifact3 = b"{\"raw\":\"needle r3-a\",\"seq\":1}\n";
+        let sha3 = put_artifact(&artifacts, artifact3).unwrap();
+        let p3 = artifact_path(&artifacts, &sha3);
+        assert!(p3.exists());
+        store
+            .append_index(
+                "demo-b",
+                &json!({"kind": "close", "run_id": "r3", "artifact_sha256": sha3}),
+            )
+            .unwrap();
+        std::fs::remove_file(&p3).unwrap();
+        assert!(!p3.exists());
+
+        let missing = call(
+            "logs.search",
+            &json!({"bridge": "demo-b", "query": "needle", "run": "r3"}),
+            &store,
+            &artifacts,
+        );
+        assert_eq!(missing["ok"], json!(true));
+        let mhits = missing["result"].as_array().unwrap();
+        assert_eq!(mhits.len(), 1, "missing artifact must stay visible, not silently empty");
+        assert_eq!(mhits[0]["run_id"], json!("r3"));
+        assert_eq!(mhits[0]["artifact_missing"], json!(true));
     }
 }

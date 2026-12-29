@@ -1,0 +1,2 @@
+strata serve: CUDA error: out of memory allocating 1024 MiB (no error reported)
+strata serve: CUDA error: out of memory allocating 2048 MiB on CUDA0
