@@ -75,7 +75,7 @@ store (M1): *a run is attributable to a committed config*, and *one registry ser
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 
-- **Q5** naming (`lem` vs. a real CLI name) — cheapest to change now.
+- **Q5** naming — **decided 2026-12-29: `lem` stays** (§16); recorded here so the phase does not re-open it.
 - **Q2** definition governance: plain commit vs. a `review` state before bridges receive a definition —
   touches M1's commit rules.
 - **Q19** `stdin_protocol` posture: this phase ships declare-and-record only (decision can stay open).

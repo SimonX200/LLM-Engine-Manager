@@ -1,6 +1,6 @@
 # PLAN — LLM Engine Manager
 
-Status: **design, pre-implementation** · 2026-12-23 · English · working title `lem` (rename welcome)
+Status: **design, pre-implementation** · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
 
 Implementation is cut into 13 phases ([§13.1](#131-phase-plan)), one file per phase
 (`PLAN-01-…` … `PLAN-13-…`). The phase files are working scopes with explicit dependencies and
@@ -1048,6 +1048,10 @@ Two properties worth stating on their own:
 
 Each milestone maps to a phase file with its own scope and dependencies — see
 [§13.1](#131-phase-plan); M0 and M1 are executed together as Phase 1, every other milestone is one phase.
+Milestones ship in two **release trains** (decided 2026-12-29): **v0 — single host = M0–M9 (P1–P9)**:
+engines, GUI, history, allocation, MCP agents, auto-tune — a fully usable manager on one machine;
+**v1 — fleet = M10–M13 (P10–P13)**: multi-host, telemetry, deployment shapes, hardening. Trains are
+shipping decisions; the dependency DAG in §13.1 stays the contract.
 
 | # | Deliverable | Acceptance |
 | --- | --- | --- |
@@ -1112,6 +1116,10 @@ How to read the order:
 
 - **The table and the phase files are the contract; the diagram shows the load-bearing edges only**
   (e.g. P3→P9 and the P1→P8 registry-seed edge are in the table but not drawn).
+- **Release trains (decided 2026-12-29):** v0 =
+  [P1](PLAN-01-spike-and-config-store.md)–[P9](PLAN-09-auto-tune.md) (single-host product; closed by
+  P9's demo + docs pass), v1 = [P10](PLAN-10-multi-host-arbiter.md)–[P13](PLAN-13-hardening-and-docs.md)
+  (fleet). The cut is DAG-clean: every v0 phase depends only on v0 phases.
 - **Canonical order is P1 → P13 in number order; the DAG is what binds.** Where they disagree, the edges win.
 - **Parallel windows:** after [P4](PLAN-04-http-api-and-gui.md), phases P5, P6 and P7 touch different
 crates and can run in parallel. [P8](PLAN-08-tool-registry-mcp.md) waits for P5 **and** P6 because its
@@ -1183,7 +1191,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 2. **Definition governance**: can anyone commit a definition, or must a definition change pass an explicit `review` state before bridges receive it — the plan/execute pattern applied to data?
 3. **Hot reload reach**: how many target engines actually support it, or is restart-with-fast-reload good enough?
 4. **Model files**: manage weights too (download, dedupe, hash, pin) or only reference existing paths in v1?
-5. **Naming**: `LLM Engine Manager` is a working title; the CLI still needs a short name.
+5. ~~**Naming**~~ — **decided 2026-12-29**: `lem` is the CLI/product name (the `lem-*` crate and
+   service names already assume it); `LLM Engine Manager` stays the repo/descriptive name.
 6. **Tuner reach**: should a tune job be allowed to change `gpus`/`cpu` or the model reference, or only args/env marked `tunable` in v1?
 7. **Tool folder for sandboxes**: `$HOME/.local/share/lem`, `/opt/lem`, or a read-only mount into the agent's sandbox — and do per-tool skill folders earn more than one shared `AGENTS.md`?
 8. **Co-location cap**: a hard maximum of owners per card, or purely VRAM-driven packing (which could put ten 3B bridges on one card and hurt latency)?

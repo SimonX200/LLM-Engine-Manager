@@ -6,6 +6,7 @@
 | --- | --- |
 | Phase | **P13** of [P1…P13](PLAN.md#131-phase-plan) — final |
 | Milestone | M13 — [§13](PLAN.md#13-milestones) |
+| Release train | v1 (fleet) — v0 was closed at [P9](PLAN-09-auto-tune.md) |
 | Spec | [PLAN.md](PLAN.md) §5.3, §4.4, §9.3 (volume/retention), §12 (agent auth), §11, §16 (authoritative — wins over this file) |
 | Order | previous → [PLAN-12 · Deployment targets](PLAN-12-deployment-targets.md) · next → — (v1 complete) |
 | Depends on | **all of [P1](PLAN-01-spike-and-config-store.md)–[P12](PLAN-12-deployment-targets.md)** — this phase hardens what they shipped; nothing here may need a `src/` change that one of them should have owned, so findings roll *back* into the owning phase's area |

@@ -6,6 +6,7 @@
 | --- | --- |
 | Phase | **P9** of [P1…P13](PLAN.md#131-phase-plan) |
 | Milestone | M9 — [§13](PLAN.md#13-milestones) |
+| Release train | **closes v0** (single host — §13, §13.1) |
 | Spec | [PLAN.md](PLAN.md) §12.4, §4.10, §9 (fit checks it must respect), §8 (tune views) (authoritative — wins over this file) |
 | Order | previous → [PLAN-08 · Tool registry & MCP](PLAN-08-tool-registry-mcp.md) · next → [PLAN-10 · Multi-host arbiter](PLAN-10-multi-host-arbiter.md) |
 | Depends on | [P8](PLAN-08-tool-registry-mcp.md) (`tune.*` tool records, roles, budgets, `request.probe`), [P7](PLAN-07-allocator-gpu-cpu.md) (fit check refuses unplaceable spaces; refit during sweeps), [P3](PLAN-03-log-extraction.md) (objectives = declared `[metric.*]`/probe values; jobs pin the rule revision they scored with), [P5](PLAN-05-engine-definitions.md) (a real `tunable` surface on real engines), [P6](PLAN-06-history-and-search.md) (candidates are ordinary comparable runs), [P4](PLAN-04-http-api-and-gui.md) (`/engines/{id}/tune`, `/tune/{job_id}`) |
@@ -68,6 +69,9 @@ Demo against a **real** engine (§13 note).
 4. A candidate that OOMs ends the **branch**, not the afternoon (`stop_on_error_events` via P3 error events).
 5. `apply_best` on a `apply = "manual"` engine ends at a proposed commit needing a human promote (§12.4).
 6. Report demonstrates the noise floor with a real no-change verdict for a within-noise candidate.
+7. **v0 train close-out** (decided 2026-12-29): the single-host demo plus a docs/install quick-pass
+   for the `lem up` shape run here; fleet-only items (host certs, multi-host chaos, mirror policy)
+   are explicitly deferred to [P12](PLAN-12-deployment-targets.md)/[P13](PLAN-13-hardening-and-docs.md).
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 
