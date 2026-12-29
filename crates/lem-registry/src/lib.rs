@@ -43,7 +43,7 @@ pub fn tools() -> Vec<ToolRecord> {
             mutating: false,
             cost_class: "free".into(),
             requires_role: "observer".into(),
-            example: "lem config get --bridge qwen4-eval-a --json".into(),
+            example: "lem config get --bridge demo-a --json".into(),
         },
         ToolRecord {
             name: "logs.search".into(),
@@ -62,7 +62,7 @@ pub fn tools() -> Vec<ToolRecord> {
             mutating: false,
             cost_class: "cheap".into(),
             requires_role: "observer".into(),
-            example: "lem logs search --bridge qwen4-eval-a --query 'loaded in' --json".into(),
+            example: "lem logs search --bridge demo-a --query 'loaded in' --json".into(),
         },
     ]
 }

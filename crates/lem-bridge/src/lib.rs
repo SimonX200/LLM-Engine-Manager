@@ -512,75 +512,80 @@ pub fn run_bridge(
 mod tests {
     use super::*;
 
-    const SPEC: &str = r#"
-[timestamp.native]
-regex = '\[strata\] (?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2})'
-at = "anywhere"
-
-[timestamp.hhmmss]
-regex = '^(?P<stamp>\d{2}:\d{2}:\d{2}\.\d{3})'
-date_from = "run_start"
-
-[level.default]
-regex = '\b(?P<level>DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b'
-value_map = { WARNING = "warn", FATAL = "error" }
-default_level = "info"
-
-[error.oom]
-any_of = ['out of memory', 'bad_alloc']
-unless = ['no error']
-event = "oom"
-
-[event.model_loaded]
-regex = 'loaded in (?P<seconds>\d+\.\d+) s'
-fields = { seconds = "float" }
-
-[metric.decode_tps]
-regex = 'generated in \d+ ms \((?P<v>[\d.]+) tok/s\)'
-name = "decode_toks_per_s"
-"#;
+    /// The spec under test is data, not code (§11): the engine seed from `definitions/`
+    /// — the only legal source of engine-specific fixtures — plus the generic `[error.oom]`
+    /// block the seed deliberately leaves out (verify.sh appends it as the M1
+    /// "rule edit = one commit" step). No engine name appears in this file.
+    fn spec_toml() -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut seeds: Vec<_> = std::fs::read_dir(root.join("definitions"))
+            .expect("definitions/ at the repo root (§19.1)")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        seeds.sort();
+        let mut s = std::fs::read_to_string(seeds[0].join("extract.toml"))
+            .expect("an engine seed with extract.toml under definitions/");
+        s.push_str(
+            "\n[error.oom]\nany_of = ['out of memory', 'bad_alloc']\nunless = ['no error']\nevent = \"oom\"\n",
+        );
+        s
+    }
 
     fn spec() -> CompiledSpec {
-        parse_spec(SPEC).unwrap()
+        parse_spec(&spec_toml()).unwrap()
+    }
+
+    /// One sample line per case, order-stable, paired with the seed spec above
+    /// (engine-specific fixture data lives in tests/fixtures/, §11):
+    /// 0 native ts · 1 time-only ts · 2 no ts · 3 oom · 4 oom trap · 5 WARNING map ·
+    /// 6 model_loaded · 7 tok/s metric
+    fn samples() -> Vec<String> {
+        std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/spec-samples.log"),
+        )
+        .expect("tests/fixtures/spec-samples.log")
+        .lines()
+        .map(str::to_string)
+        .collect()
     }
 
     #[test]
     fn native_ts_only_when_spec_matches() {
-        let (ts, src, _, _, _) = spec().ingest("[strata] 2026-10-07 21:43:08 engine started", "2026-12-29");
+        let s = samples();
+        let (ts, src, _, _, _) = spec().ingest(&s[0], "2026-12-29");
         assert_eq!(src, TsSource::Native);
         assert_eq!(ts.as_deref(), Some("2026-10-07T21:43:08Z"));
         // a line with no native ts falls back to ingest (§6.4) — and `date_from` handles time-only
-        let (ts, src, _, _, _) = spec().ingest("13:10:51.123 still loading", "2026-12-29");
+        let (ts, src, _, _, _) = spec().ingest(&s[1], "2026-12-29");
         assert_eq!(src, TsSource::Native);
         assert_eq!(ts.as_deref(), Some("2026-12-29T13:10:51.123Z"));
-        let (ts, src, _, _, _) = spec().ingest("strata serve: no ts here", "2026-12-29");
+        let (ts, src, _, _, _) = spec().ingest(&s[2], "2026-12-29");
         assert_eq!(src, TsSource::Ingest);
         assert!(ts.is_none());
     }
 
     #[test]
     fn error_rule_fires_but_unless_excuses() {
-        let (_, _, lv, ev, _) = spec().ingest("CUDA error: out of memory allocating 12 GiB", "2026-12-29");
+        let s = samples();
+        let (_, _, lv, ev, _) = spec().ingest(&s[3], "2026-12-29");
         assert_eq!(lv, "error");
         assert_eq!(ev.as_deref(), Some("oom"));
         // the trap line from the real log: contains "error" but is not one
-        let (_, _, lv, ev, _) = spec().ingest("strata verify: captured the window (upload no error, sync no error)", "2026-12-29");
+        let (_, _, lv, ev, _) = spec().ingest(&s[4], "2026-12-29");
         assert_ne!(lv, "error");
         assert!(ev.is_none());
         // WARNING maps via value_map
-        let (_, _, lv, _, _) = spec().ingest("WARNING something odd", "2026-12-29");
+        let (_, _, lv, _, _) = spec().ingest(&s[5], "2026-12-29");
         assert_eq!(lv, "warn");
     }
 
     #[test]
     fn events_and_metrics_extract_typed() {
-        let (_, _, _, ev, f) = spec().ingest("strata-vision: model files loaded in 1.8 s", "2026-12-29");
+        let s = samples();
+        let (_, _, _, ev, f) = spec().ingest(&s[6], "2026-12-29");
         assert_eq!(ev.as_deref(), Some("model_loaded"));
         assert_eq!(f["seconds"], serde_json::json!(1.8));
-        let (_, _, _, _, f) = spec().ingest(
-            "strata serve: prompt 100 tokens = 0 reused + 100 read in 40 ms (2500.0 tok/s), 9 generated in 180 ms (50.0 tok/s)",
-            "2026-12-29",
-        );
+        let (_, _, _, _, f) = spec().ingest(&s[7], "2026-12-29");
         assert_eq!(f["decode_toks_per_s"], serde_json::json!(50.0));
     }
 
@@ -588,8 +593,8 @@ name = "decode_toks_per_s"
         let root = std::env::temp_dir().join(format!("lem-br-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let b = Bundle {
-            bridge: "qwen4-eval-t".into(),
-            definition: "strata".into(),
+            bridge: "unit-test".into(),
+            definition: "unit-def".into(),
             definition_rev: 1,
             config_rev: "deadbeefdeadbeef".into(),
             model: "test".into(),
@@ -598,7 +603,7 @@ name = "decode_toks_per_s"
             args,
             cwd: "/".into(),
             env: BTreeMap::new(),
-            extraction_spec: SPEC.into(),
+            extraction_spec: spec_toml(),
             start_delay_s: 0.0,
             heartbeat_s: 0.3,
             max_line_bytes: 4096,
@@ -673,10 +678,10 @@ name = "decode_toks_per_s"
         let (mut b, paths) = test_bundle("/bin/true", vec![], "persist");
         b.bridge = "persist-test".into();
         paths.persist_bundle(&b).unwrap();
-        b.env.insert("STRATA_SSD_KEEPALIVE".into(), "1".into());
+        b.env.insert("LEM_UNIT_KEEPALIVE".into(), "1".into());
         paths.persist_bundle(&b).unwrap();
         let loaded = paths.load_bundle("persist-test").unwrap().unwrap();
-        assert_eq!(loaded.env["STRATA_SSD_KEEPALIVE"], "1");
+        assert_eq!(loaded.env["LEM_UNIT_KEEPALIVE"], "1");
         assert!(paths.bundle_prev("persist-test").exists());
         assert_eq!(paths.load_bundle("ghost").unwrap().map(|_| ()), None);
     }

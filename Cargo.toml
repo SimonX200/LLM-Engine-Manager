@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lem", "crates/lem-bridge", "crates/lem-registry", "crates/lem-store", "crates/lem-proto"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.0.1"
@@ -18,5 +18,5 @@ lem-store = { path = "crates/lem-store" }
 lem-registry = { path = "crates/lem-registry" }
 lem-bridge = { path = "crates/lem-bridge" }
 
-# Spike note (§18/§19): no lem-http, no lem-arbiter here. regex (not regex-lite) in the
+# Workspace note (§18/§19): no lem-http, no lem-arbiter here yet. regex (not regex-lite) in the
 # bridge is deliberate for M0 — the regex-lite split is gated by the P3 day-one spike (A2).

@@ -1,10 +1,10 @@
 tmp
 
-# m0-spike runtime state — never committed (§18 note: nested git repo = trap)
-m0-spike/store/
-m0-spike/artifacts/
-m0-spike/bridge-state/
-m0-spike/target/
+# runtime state — never committed (§19.4, generalising the §18 note: a nested git
+# store repo inside the tree is a trap; verify.sh creates these at the root)
+/store/
+/artifacts/
+/bridge-state/
 target/
 ui/dist/
 

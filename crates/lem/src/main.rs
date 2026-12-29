@@ -238,7 +238,8 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     let mut t = toml::map::Map::new();
     t.insert("bridge".into(), bridge.clone().into());
     let mut d = toml::map::Map::new();
-    d.insert("name".into(), opt(a, "--definition").unwrap_or("strata".into()).into());
+    // the definition name is data, never a code default (§11): the flag is required
+    d.insert("name".into(), opt(a, "--definition").ok_or("usage: --definition <name>")?.into());
     d.insert("revision".into(), toml::Value::Integer(0));
     t.insert("definition".into(), d.into());
     let mut m = toml::map::Map::new();

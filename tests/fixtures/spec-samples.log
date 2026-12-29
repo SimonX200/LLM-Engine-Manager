@@ -1,0 +1,8 @@
+[strata] 2026-10-07 21:43:08 engine started
+13:10:51.123 still loading
+strata serve: no ts here
+CUDA error: out of memory allocating 12 GiB
+strata verify: captured the window (upload no error, sync no error)
+WARNING something odd
+strata-vision: model files loaded in 1.8 s
+strata serve: prompt 100 tokens = 0 reused + 100 read in 40 ms (2500.0 tok/s), 9 generated in 180 ms (50.0 tok/s)

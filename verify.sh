@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PLAN-01 acceptance script (M0 §17 + M1, §13 rows M0/M1). Everything under ./store,
-# ./artifacts, ./bridge-state is runtime state and git-ignored by the source repo (§18).
-# Run from m0-spike/. Real engine substitute: fixtures replay via /bin/cat — the line
+# ./artifacts, ./bridge-state is runtime state and git-ignored by the source repo (§19.4).
+# Run from the repo root. Real engine substitute: fixtures replay via /bin/cat — the line
 # reader and the store contract are the real ones (full engine supervision: P2).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -18,7 +18,7 @@ ok "workspace builds, unit tests green (cr/gap/truncation/secret/roundtrip/store
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 rm -rf store artifacts bridge-state
 $LEM store init
-$LEM definition commit --store store --from fixtures/seed/definitions/strata --reason "M0 seed" >/dev/null
+$LEM definition commit --store store --from definitions/strata --reason "M0 seed" >/dev/null
 $LEM tools render --out store/interface/tools.json >/dev/null
 git -C store add interface/tools.json >/dev/null 2>&1 || true
 git -C store commit -q -m "interface: tools.json rendering (§5)" --allow-empty >/dev/null
@@ -27,10 +27,10 @@ ok "git store init + definition commit + interface/tools.json committed"
 
 echo "== 2. bridges a/b: same definition, same model (§17.4 duplicate case) =="
 $LEM bridge new --store store --bridge qwen4-eval-a --definition strata --model unsloth-UD-IQ4_XS \
-  --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv fixtures/strata-mixed.log \
+  --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/strata-mixed.log \
   --heartbeat 0.5 --env PATH=/usr/bin:/bin >/dev/null
 $LEM bridge new --store store --bridge qwen4-eval-b --definition strata --model unsloth-UD-IQ4_XS \
-  --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv fixtures/cr-progress.log \
+  --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/cr-progress.log \
   --heartbeat 0.5 >/dev/null
 $LEM bridge new --store store --bridge gap-c       --definition strata --model none \
   --exe /bin/sh --cwd "$PWD" --argv -c --argv 'echo strata generate: dense weights loading; sleep 1.2; echo done' \
@@ -40,7 +40,7 @@ ok "three bridges + reserved-word refusal (§4.5)"
 
 echo "== 3. M1: 3 arg edits, 2 env edits, 1 extraction rule — one commit each =="
 c_before=$(git -C store rev-list --count HEAD)
-$LEM bridge set --store store --bridge qwen4-eval-a --argv-append fixtures/no-timestamps.log >/dev/null
+$LEM bridge set --store store --bridge qwen4-eval-a --argv-append tests/fixtures/no-timestamps.log >/dev/null
 $LEM bridge set --store store --bridge qwen4-eval-a --env STRATA_SSD_KEEPALIVE=0 >/dev/null
 $LEM bridge set --store store --bridge qwen4-eval-a --env LEM_TOKEN=secret:demo_token >/dev/null
 $LEM extract append --store store --name strata --block '[error.oom]
