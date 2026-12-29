@@ -48,7 +48,8 @@ reason commit messages stay self-contained (phase + task named).
 ```
 .progress/
 ├── current.md   # one live claim: who is working on what, right now
-├── log.md       # append-only journal, one line per meaningful step
+├── log.md       # append-only journal, one line per meaningful step — the index
+├── progress-<YYYY-MM-DD>-<topic>.md   # one file per work topic — the story (see below)
 └── notes/       # optional per-task scratch (ignored, free-form)
 ```
 
@@ -70,6 +71,30 @@ reason commit messages stay self-contained (phase + task named).
   ≤ ~160 chars per line; detail belongs in the commit message, not here.
 - **Never** log secrets, tokens, engine output, or diffs — this file is a shared room, not a dump.
 - Append-only: correct mistakes with a new line; never rewrite history.
+- If a topic file (below) covers the work, boundary lines name it: `topic:progress-<date>-<slug>.md`.
+
+### `progress-<YYYY-MM-DD>-<topic>.md` — topic files
+
+`log.md` answers *what happened, in order, across everything*; a topic file answers *how one topic
+unfolded* and keeps that followable **after the fact** — which is why they are dated and never
+rewritten. One coherent topic (a phase slice, a refactor, an investigation, a decision thread) =
+one file.
+
+- **Create at topic start** as `progress-<UTC-date-of-first-entry>-<kebab-topic>.md`, e.g.
+  `progress-2026-12-29-plan-phases-and-repo-scaffold.md`. The date never changes; closing is marked
+  in the header, not by renaming.
+- **Header at creation:**
+  `agent: <name or branch> | phase: P<N> (<M milestone>) | task: <PLAN-0N exit-checklist # / §-ref>`
+  `status: active   started: <UTC RFC 3339>   ended: -`  *(status: active | done | partial | blocked)*
+- **Body: append `HH:MM UTC` entries as work happens** — the detail that does not fit a journal
+  line: reasoning, dead ends, measurements, decision records, command results worth keeping.
+  Never rewrite an entry; corrections get their own timestamp.
+- **End with an Outcome block:** what landed (commits/range), what did not, follow-ups (as
+  exit-checklist refs or §16 Q numbers); then set `status:` and `ended:`.
+- **Relation to `log.md`:** the journal stays the cross-topic index — its boundary lines carry the
+  `topic:` reference. Grep `log.md` for the overview, open the topic file for the story.
+- Topic files obey every `.progress` rule: local-only, no secrets or diffs, disposable — anything
+  worth keeping forever belongs in commits, phase files, or PRs, never only here.
 
 ### PR etiquette
 
