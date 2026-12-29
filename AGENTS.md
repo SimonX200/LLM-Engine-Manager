@@ -20,8 +20,9 @@ work here**; [PLAN/PLAN.md](PLAN/PLAN.md) governs **what to build** — on any c
 
 ## Hard rules (CI enforces most; §14 of the PLAN is the full list)
 
-- **Engine names never appear in `crates/`** (§11). Engine-specific test fixtures live in
-  `definitions/` — nowhere else.
+- **Engine names never appear in `crates/`** (§11). Engine-specific **definition** fixtures
+  (definitions + extraction specs) live in `definitions/` — the only legal source of those;
+  captured **log** fixtures for tests live in `tests/fixtures/` (§19.1).
 - `lem-http` is a web leaf: handlers decode → one `lem-core` call → encode; `axum`/`hyper`/`tower`
   are banned everywhere else (§4.6). `lem-server`/`lem-node` are composition roots — `main()` only.
 - `lem-bridge` depends on nothing shared with the server except `lem-proto` (wire types, zero logic).

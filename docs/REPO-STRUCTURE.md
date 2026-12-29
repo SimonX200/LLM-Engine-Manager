@@ -3,24 +3,44 @@
 This file is the **guide**; [PLAN/PLAN.md §19](../PLAN/PLAN.md#19-appendix--repo--binary-layout) is
 the **norm**. On any conflict, §19 wins — fix this file, not reality.
 
-Status: **pre-implementation** — no code yet. Everything below marked *(from M0)* or *(from MX)*
-lands with the phase named in [§13.1](../PLAN/PLAN.md#131-phase-plan); the M0 spike tree is described
-in [§18](../PLAN/PLAN.md#18-appendix--m0-spike-layout) and lifted into `crates/` during Phase 1
-([PLAN-01](../PLAN/PLAN-01-spike-and-config-store.md)).
+Status: **P1 (M0+M1) closed 2026-12-29** — the workspace is real (§1 below). Everything marked
+*(from MX)* lands with the phase named in [§13.1](../PLAN/PLAN.md#131-phase-plan); the M0 spike tree
+([§18](../PLAN/PLAN.md#18-appendix--m0-spike-layout)) was lifted into `crates/` during Phase 1
+([PLAN-01](../PLAN/PLAN-01-spike-and-config-store.md), `ba5cffe`) and is gone.
 
 ## 1. Today (what actually exists)
 
+P1 is closed: `cargo build --workspace` is green, unit tests pass, and `./verify.sh` runs all 12
+acceptance checks. Runtime state (`store/`, `artifacts/`, `bridge-state/`, `target/`) is created at
+the root by verify.sh and git-ignored (§19.4).
+
 ```
 LLM-Engine-Manager/
-├── README.md          entry point for humans
-├── AGENTS.md          working rules for agents/contributors (+ .progress/ protocol)
-├── LICENSE            MIT
-├── docs/              this folder (user docs grow here from M13, §19.1)
+├── Cargo.toml / Cargo.lock   one workspace, members = ["crates/*"] (§15)
+├── rust-toolchain.toml       pinned toolchain channel
+├── deny.toml                 cargo-deny: no backtracking regex (§7/§15), web frameworks banned (§4.6)
+├── .cargo/config.toml        musl linker flags (§15)
+├── verify.sh                 P1 acceptance gate — 12 checks, run from the repo root
+├── crates/                   the §4.6 layering — the §19.2 seed, see the table in §3 below
+│   ├── lem/                  CLI + `lem mcp` stdio shim (§12.5, §15)
+│   ├── lem-bridge/           line reader, §6 ingest ordering, bundle cache, spawn (§4.2)
+│   ├── lem-registry/         one tool table → CLI help, tools.json, MCP tools/list (§12.5)
+│   ├── lem-store/            git store + content-addressed artifacts (§5)
+│   └── lem-proto/            shared wire types, zero logic (§19)
+├── definitions/              engine definition seeds (§4.3): one directory per engine
+│                            (definition.toml + extract.toml) — the only legal home of
+│                            engine-specific definition fixtures (§11)
+├── tests/fixtures/           captured LOG fixtures for tests: strata-mixed.log,
+│                            cr-progress.log, no-timestamps.log, spec-samples.log, …
+├── README.md                 entry point for humans
+├── AGENTS.md                 working rules for agents/contributors (+ .progress/ protocol)
+├── LICENSE                   MIT
+├── docs/                     this folder (user docs grow here from M13, §19.1)
 │   └── REPO-STRUCTURE.md
-├── .progress/         local-only agent coordination — gitignored except .gitkeep (see AGENTS.md)
+├── .progress/                local-only agent coordination — gitignored except .gitkeep (see AGENTS.md)
 └── PLAN/
-    ├── PLAN.md        the spec: requirements, design, milestones, §19 layout
-    ├── PLAN-01…13.md  one phase file each, linked to and from PLAN.md
+    ├── PLAN.md               the spec: requirements, design, milestones, §19 layout
+    ├── PLAN-01…13.md         one phase file each, linked to and from PLAN.md
     └── PLAN-REVIEW-*.md
 ```
 
@@ -75,9 +95,9 @@ Libraries: `lem-core` (domain), `lem-store` (git + artifacts), `lem-registry` (t
    directly — “works over HTTP, broken from the CLI” is unrepresentable.
 3. **`lem-bridge` depends on no server crate** — only `lem-proto`. That is what keeps the
    static-musl, tens-of-MB bridge promise (§4.2) enforceable instead of aspirational.
-4. **Names are final.** `m0-spike/crates/*` (from [§18](../PLAN/PLAN.md#18-appendix--m0-spike-layout))
-   already use the workspace names, so the M1 lift in [Phase 1](../PLAN/PLAN-01-spike-and-config-store.md)
-   is `git mv` + delete-the-spike-tree (§19.3), not a rewrite.
+4. **Names are final.** `crates/*` carries the workspace names the §18 spike used
+   ([§18](../PLAN/PLAN.md#18-appendix--m0-spike-layout)); the M1 lift in [Phase 1](../PLAN/PLAN-01-spike-and-config-store.md)
+   was `git mv` + delete-the-spike-tree (§19.3), not a rewrite.
 
 ## 5. What never enters this repo (§19.4)
 

@@ -1,6 +1,6 @@
 # PLAN — LLM Engine Manager
 
-Status: **pre-implementation; M0+M1 spike verified 2026-12-29** (`m0-spike/`) · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
+Status: **P1 (M0+M1) closed 2026-12-29** — workspace live per §19 (`crates/`; spike lifted in `ba5cffe`, review fixes `0b95990`); `verify.sh` 12/12 · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
 
 Implementation is cut into 13 phases ([§13.1](#131-phase-plan)), one file per phase
 (`PLAN-01-…` … `PLAN-13-…`). The phase files are working scopes with explicit dependencies and
@@ -1124,10 +1124,11 @@ graph LR
 
 How to read the order:
 
-- **Status (2026-12-29):** [P1](PLAN-01-spike-and-config-store.md) is implemented — `m0-spike/` +
-  `verify.sh` run all 12 §13-M0/M1 checks green, including the two-door registry identity and a
-  demo over a real 3961-line Strata log (29 native timestamps detected purely from the spec,
-  488 metrics, zero false-positive errors).
+- **Status (2026-12-29):** [P1](PLAN-01-spike-and-config-store.md) is **closed** — the spike was
+  lifted into the workspace (`ba5cffe`, review fixes `0b95990`) and `verify.sh` runs all 12
+  §13-M0/M1 checks green, including the two-door registry identity and a demo over a real
+  3961-line Strata log (29 native timestamps detected purely from the spec, 488 metrics, zero
+  false-positive errors).
 - **The table and the phase files are the contract; the diagram shows the load-bearing edges only**
   (e.g. P3→P9 and the P1→P8 registry-seed edge are in the table but not drawn).
 - **Release trains (decided 2026-12-29):** v0 =
@@ -1243,6 +1244,9 @@ If step 6's output is pleasant to read afterwards, the rest of the plan is worth
 
 ## 18. Appendix — M0 spike layout
 
+*Status: historical — the spike lived at `m0-spike/` until Phase 1 lifted it into the workspace
+(`ba5cffe`); the tree below records what M0 was, not what the repo looks like today (§19.1).*
+
 The smallest tree that still exercises the two claims the rest of the plan depends on: *a run is attributable to
 a committed config* and *one registry serves both doors*. Nothing here is scaffolding to keep.
 
@@ -1301,8 +1305,8 @@ Four notes the tree itself cannot say:
 - **No `lem-http` and no `lem-arbiter` here yet, and that is the point.** M0 has no transport and one host, so the
   registry and store must already be reachable without HTTP — requirement 18 verified by the shape of the spike,
   not by a review comment. Both crates join the workspace at M4 and M10 (§13).
-- **These crate names are final.** `m0-spike/crates/` already uses the §19 workspace names, so the M1 lift
-  is a `git mv`, not a rewrite — the spike tree dies, its code becomes the seed of the real crates.
+- **These crate names are final.** `m0-spike/crates/` used the §19 workspace names, so the M1 lift
+  was a `git mv`, not a rewrite — the spike tree is gone (`ba5cffe`); its code became the seed of the real crates.
 
 ## 19. Appendix — Repo & binary layout
 
@@ -1352,10 +1356,10 @@ Libraries: `lem-core`, `lem-store`, `lem-registry`, `lem-proto` (wire types, zer
 
 ### 19.3 Spike → workspace transition
 
-M0 spikes in this repo at `m0-spike/` (§18). The crate names there are already the workspace names,
-so the M1 half of [Phase 1](PLAN-01-spike-and-config-store.md) lifts them with
-`git mv m0-spike/crates/* crates/`, moves the fixtures to `tests/fixtures/`, and the last P1 commit
-deletes `m0-spike/`. §18's “not scaffolding” refers to the tree, not the code.
+Done (`ba5cffe`): the M0 spike lived in this repo at `m0-spike/` (§18). Its crate names were
+already the workspace names, so the M1 half of [Phase 1](PLAN-01-spike-and-config-store.md) lifted
+them with `git mv m0-spike/crates/* crates/`, moved the fixtures to `tests/fixtures/`, and the last
+P1 commit deleted `m0-spike/`. §18’s “not scaffolding” refers to the tree, not the code.
 
 ### 19.4 What never enters the repo
 
