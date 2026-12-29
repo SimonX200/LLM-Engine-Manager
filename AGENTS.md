@@ -48,7 +48,7 @@ reason commit messages stay self-contained (phase + task named).
 ```
 .progress/
 ├── current.md   # one live claim: who is working on what, right now
-├── log.md       # append-only journal, one line per meaningful step — the index
+├── log.md       # append-only journal, one Markdown table — the index
 ├── progress-<YYYY-MM-DD>-<topic>.md   # one file per work topic — the story (see below)
 └── notes/       # optional per-task scratch (ignored, free-form)
 ```
@@ -62,16 +62,27 @@ reason commit messages stay self-contained (phase + task named).
 - **End of work:** set the file to `idle` (one line). Leave no stale claim behind — stale claims
   mislead the next agent worse than no claim.
 
-### `log.md` — the journal
+### `log.md` — the journal (one Markdown table)
 
-- Append **one line at meaningful boundaries** — exit-checklist item done, tests green, commit
-  landed, blocker hit — never per tool call:
-  `2026-12-29T15:04Z | P1/M0#4 | pi-main | done: bundle persisted, kill-server drill passed | commit 1a2b3c4`
+The journal is a **single Markdown table**: one fixed header block, one row per meaningful boundary,
+append at the bottom. Create the header once, on first use:
+
+```markdown
+| time (UTC) | phase | agent | step | commit | topic |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-29T15:04Z | P1/M0#4 | pi-main | done: bundle persisted, kill-server drill passed | 1a2b3c4 | progress-2026-12-29-plan-phases.md |
+```
+
+- Append **one row at meaningful boundaries** — exit-checklist item done, tests green, commit
+  landed, blocker hit — never per tool call.
 - Refer by: phase file + exit-checklist number (or §17 step number), commit hash, file path.
-  ≤ ~160 chars per line; detail belongs in the commit message, not here.
+  `commit` and `topic` are `-` when not applicable; keep the `step` cell short — detail belongs in
+  the commit message or the topic file, not here.
+- **No pipes inside cells** (escape would break the table) — use commas; keep the row parseable.
 - **Never** log secrets, tokens, engine output, or diffs — this file is a shared room, not a dump.
-- Append-only: correct mistakes with a new line; never rewrite history.
-- If a topic file (below) covers the work, boundary lines name it: `topic:progress-<date>-<slug>.md`.
+- Append-only: append at the bottom; never rewrite, never re-sort, never delete rows — corrections
+  are new rows.
+- If a topic file (below) covers the work, name it in the `topic` column.
 
 ### `progress-<YYYY-MM-DD>-<topic>.md` — topic files
 
@@ -91,8 +102,8 @@ one file.
   Never rewrite an entry; corrections get their own timestamp.
 - **End with an Outcome block:** what landed (commits/range), what did not, follow-ups (as
   exit-checklist refs or §16 Q numbers); then set `status:` and `ended:`.
-- **Relation to `log.md`:** the journal stays the cross-topic index — its boundary lines carry the
-  `topic:` reference. Grep `log.md` for the overview, open the topic file for the story.
+- **Relation to `log.md`:** the journal stays the cross-topic index — its rows carry the topic file
+  in the `topic` column. Grep `log.md` for the overview, open the topic file for the story.
 - Topic files obey every `.progress` rule: local-only, no secrets or diffs, disposable — anything
   worth keeping forever belongs in commits, phase files, or PRs, never only here.
 
