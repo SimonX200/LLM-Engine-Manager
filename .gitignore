@@ -1,4 +1,10 @@
 tmp
+
+# m0-spike runtime state — never committed (§18 note: nested git repo = trap)
+m0-spike/store/
+m0-spike/artifacts/
+m0-spike/bridge-state/
+m0-spike/target/
 target/
 ui/dist/
 

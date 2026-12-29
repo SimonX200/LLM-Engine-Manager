@@ -1,0 +1,20 @@
+[package]
+name = "lem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lem"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+lem-proto.workspace = true
+lem-store.workspace = true
+lem-registry.workspace = true
+lem-bridge.workspace = true
+
+[dev-dependencies]

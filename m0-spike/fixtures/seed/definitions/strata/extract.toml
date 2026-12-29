@@ -1,0 +1,32 @@
+# extraction spec for strata (§7) — authored to the REAL log's shapes (anonymized fixtures).
+# NOTE: [error.oom] is deliberately ABSENT here — verify.sh appends it as the M1
+# "1 extraction rule edited ⇒ one commit" step and proves it takes effect without code.
+
+[timestamp.native]
+regex = '\[strata\] (?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2})'
+at = "anywhere"
+
+[timestamp.hhmmss]
+regex = '^(?P<stamp>\d{2}:\d{2}:\d{2}\.\d{3})'
+date_from = "run_start"
+
+[level.default]
+regex = '\b(?P<level>DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\b'
+value_map = { WARNING = "warn", FATAL = "error" }
+default_level = "info"
+
+[event.model_loaded]
+regex = 'loaded in (?P<seconds>\d+\.\d+) s'
+fields = { seconds = "float" }
+
+[metric.decode_tps]
+regex = 'generated in \d+ ms \((?P<v>[\d.]+) tok/s\)'
+name = "decode_toks_per_s"
+unit = "tok/s"
+role = "gauge"
+
+[metric.vram_free]
+regex = '(?P<v>\d+\.\d+) GiB free'
+name = "vram_free_gib"
+unit = "GiB"
+role = "gauge"

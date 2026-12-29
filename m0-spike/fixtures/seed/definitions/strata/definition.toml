@@ -1,0 +1,21 @@
+# strata engine definition (§4.3) — the only per-engine thing, and it is data.
+# spike scope (M0): [id] + shape; argv templates and probes land with P2/P4.
+
+[id]
+name = "strata"
+version = 1   # bumped by the server on every accepted edit (§4.3)
+
+[[schema.args]]
+name = "--max-context"
+type = "int"
+unit = "tokens"
+min = 2048
+max = 1048576
+default = 131072
+hot = false
+tunable = true   # shape only — tune jobs are P9
+
+[[schema.env]]
+name = "STRATA_SSD_KEEPALIVE"
+type = "bool"
+default = true

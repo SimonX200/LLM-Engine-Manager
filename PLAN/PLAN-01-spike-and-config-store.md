@@ -5,6 +5,7 @@
 | | |
 | --- | --- |
 | Phase | **P1** of [P1…P13](PLAN.md#131-phase-plan) |
+| Status | **M0 + M1 implemented and verified 2026-12-29** — `m0-spike/` + `verify.sh` (12/12 checks incl. the §17.7 two-door identity and a real 3961-line Strata log run). §17 gate (“pleasant to read”) = human sign-off pending. Lift into the workspace per §19.3 at P1 close. |
 | Milestones | M0 (spike) + M1 (config store) — [§13](PLAN.md#13-milestones) |
 | Spec | [PLAN.md](PLAN.md) §4.3–§4.5, §5, §6, §17, §18 (authoritative — wins over this file) |
 | Order | first phase · next → [PLAN-02 · Bridge v1](PLAN-02-bridge-v1.md) |

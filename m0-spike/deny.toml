@@ -1,0 +1,25 @@
+# PLAN §7/§14/§15: no backtracking regex engine anywhere in the tree.
+[graph]
+targets = []
+
+[bans]
+multiple-versions = "warn"
+deny = [
+  # backtracking engines — forbidden by §15 (finite-automata only)
+  { crate = "fancy-regex" },
+  { crate = "onig" },
+  { crate = "onig_sys" },
+  { crate = "pcre2" },
+  { crate = "pcre2-sys" },
+  { crate = "regex-cache" },
+  # web frameworks banned outside lem-http, which does not exist in M0 at all (§4.6)
+  { crate = "axum" },
+  { crate = "hyper" },
+  { crate = "tower" },
+  { crate = "warp" },
+  { crate = "actix-web" },
+]
+skip = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/lem", "crates/lem-bridge", "crates/lem-registry", "crates/lem-store", "crates/lem-proto"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+regex = "1"
+sha2 = "0.10"
+lem-proto = { path = "crates/lem-proto" }
+lem-store = { path = "crates/lem-store" }
+lem-registry = { path = "crates/lem-registry" }
+lem-bridge = { path = "crates/lem-bridge" }
+
+# Spike note (§18/§19): no lem-http, no lem-arbiter here. regex (not regex-lite) in the
+# bridge is deliberate for M0 — the regex-lite split is gated by the P3 day-one spike (A2).

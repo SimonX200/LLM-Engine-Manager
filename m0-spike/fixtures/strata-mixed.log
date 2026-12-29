@@ -1,0 +1,20 @@
+load_hparams: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks
+load_hparams: if you encounter problems with accuracy, try adding --image-min-tokens 1024
+
+strata-vision: model files loaded in 1.8 s
+[strata] 2026-10-07 21:43:08 engine started: /srv/eng/strata --serve --pack /srv/packs/demo --max-context 262144 --kv int8 --layer-split 23
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split 23)
+strata generate: 144 native projection matrices, 1445.33 MiB of weights, in 1.5 s
+strata generate: layer split: CUDA1 holds its weights; 20.68 GiB free (its session follows the split search)
+strata generate: KV streaming: 32768 of 262144 cells per QSA layer in VRAM, the K/V in 1.29 GiB of pinned RAM
+strata generate: layer split: CUDA1 holds its weights, session [23, 48) and the head; 19.61 GiB free
+strata mtp: draft layer loaded, 836 MiB of VRAM (experts 675, dense 111), files read in 1.21 s (651 MiB/s)
+strata serve: prompt chunk auto: 8192 tokens, a 384-slot ring
+strata serve: prompt 32343 tokens = 0 reused + 32343 read in 11783 ms (2745.0 tok/s), 9 generated in 180 ms (50.0 tok/s), drafts accepted 8 of 8, 2 checkpoints
+strata serve: prompt 32344 tokens = 16384 reused + 15960 read in 6916 ms (2307.5 tok/s), 10 generated in 123 ms (81.4 tok/s), drafts accepted 8 of 8, 2 checkpoints
+strata verify: captured the 6-token window (upload no error, sync no error)
+WARNING expert cache over quota, trimming
+[strata] 2026-10-07 21:58:26 engine restarted: pack swap
+strata serve: CUDA error: out of memory allocating 2048 MiB on CUDA0
+13:10:51.123 reload tick
+strata serve: prompt 128 tokens = 128 reused + 0 read in 2 ms (64000.0 tok/s), 32 generated in 610 ms (52.5 tok/s)

@@ -1,0 +1,4 @@
+strata serve: engine warm, no native timestamps anywhere in this file
+strata generate: the SSD is kept awake while rows are read
+strata verify: captured the 1-token window (upload no error, sync no error)
+strata serve: prompt 4096 tokens = 0 reused + 4096 read in 1500 ms (2730.7 tok/s), 8 generated in 160 ms (50.0 tok/s)

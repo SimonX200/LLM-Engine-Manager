@@ -1,6 +1,6 @@
 # PLAN — LLM Engine Manager
 
-Status: **design, pre-implementation** · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
+Status: **pre-implementation; M0+M1 spike verified 2026-12-29** (`m0-spike/`) · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
 
 Implementation is cut into 13 phases ([§13.1](#131-phase-plan)), one file per phase
 (`PLAN-01-…` … `PLAN-13-…`). The phase files are working scopes with explicit dependencies and
@@ -1124,6 +1124,10 @@ graph LR
 
 How to read the order:
 
+- **Status (2026-12-29):** [P1](PLAN-01-spike-and-config-store.md) is implemented — `m0-spike/` +
+  `verify.sh` run all 12 §13-M0/M1 checks green, including the two-door registry identity and a
+  demo over a real 3961-line Strata log (29 native timestamps detected purely from the spec,
+  488 metrics, zero false-positive errors).
 - **The table and the phase files are the contract; the diagram shows the load-bearing edges only**
   (e.g. P3→P9 and the P1→P8 registry-seed edge are in the table but not drawn).
 - **Release trains (decided 2026-12-29):** v0 =
