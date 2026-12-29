@@ -238,14 +238,18 @@ Transport is a leaf, not the place where logic accumulates:
 
 ```
 lem-http       routing, auth, serialisation, WebSocket framing, static UI  ← the only web-facing crate
-   │ depends on ↓   (nothing depends on lem-http)
+   │ depends on ↓   (no *domain* crate depends on lem-http; the one exception is the
+   │                `lem-server` composition root’s main(), which only wires, never holds logic)
 lem-core       engines, bridges, revisions, run records, tune jobs, placement requests
 lem-registry   the tool registry (§12.5): one table, rendered by every door
 lem-store      git + artifact access
 lem-allocator  fit math, ledgers, placement policy — used by the arbiter, testable alone
-lem-arbiter    one per host (§4.7): sole writer of that host's ledger
+lem-arbiter    library only (§4.7): sole writer of that host's ledger — no bin of its own (§19)
 lem-bridge     per engine (§4.2): depends on none of the server crates
-lem            CLI + `lem mcp`, reaching lem-core through the same trait the HTTP handlers use
+lem            CLI + `lem mcp` + `lem up`, reaching lem-core through the same trait the HTTP handlers use
+lem-proto      wire types shared by all of them (bundle, status frames, hello/assign, grants,
+               tool records) — pure serde structs, zero logic; the only thing bridge and
+               server hold in common, which is what makes §4.2's independence true (§19)
 ```
 
 The rules that make the diagram true instead of aspirational:
@@ -1137,8 +1141,9 @@ acceptance asks real questions about real engines' real history.
   [P12](PLAN-12-deployment-targets.md) supervisors must not fight the
   [P7](PLAN-07-allocator-gpu-cpu.md) applied masks, but P12 can begin while that is only known.
 - Every phase ends with its §13 demo (real engine, real load) before a dependent phase starts on top of it.
-- Crate joins follow §18/§4.6: `lem-http` enters at [P4](PLAN-04-http-api-and-gui.md),
-  `lem-arbiter` at [P10](PLAN-10-multi-host-arbiter.md).
+- Crate and binary joins follow §18/§4.6/[§19](#19-appendix--repo--binary-layout): `lem-http` + the
+  `lem-server` bin at [P4](PLAN-04-http-api-and-gui.md), `lem-arbiter` (lib) + `lem-node` (bin) at
+  [P10](PLAN-10-multi-host-arbiter.md), `lem-operator` (bin) at [P12](PLAN-12-deployment-targets.md).
 
 ## 14. Working agreements
 
@@ -1219,8 +1224,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 ## 17. First concrete step
 
 [M0](PLAN-01-spike-and-config-store.md) — scoped as Phase 1 together with M1 — one afternoon, no
-scaffolding. The directory the spike lives in is sketched in §18 — it is deliberately not
-scaffolding, just the few paths the checks below touch.
+scaffolding. The directory the spike lives in is sketched in §18 and placed in this repo by §19 — it
+deliberately is not scaffolding, just the few paths the checks below touch.
 
 1. Take one existing deployment config (`strata-<model>.json`) and its `.log`.
 2. Write the bridge line reader against the live stdout of that engine; emit JSONL with `seq` + `ingest_ts` + `ts_native` + `ts_source`.
@@ -1246,7 +1251,8 @@ m0-spike/
 │   ├── lem/                 # CLI: engines.list, config.get, logs.search  +  `lem mcp` (stdio shim)
 │   ├── lem-bridge/          # line reader, timestamping, bundle cache, supervise + restart
 │   ├── lem-registry/        # the tool registry: one table → CLI help, tools.json, MCP tools/list
-│   └── lem-store/           # git + artifact access, shared by CLI and `lem mcp` so M0 cannot drift by design
+│   ├── lem-store/           # git + artifact access, shared by CLI and `lem mcp` so M0 cannot drift by design
+│   └── lem-proto/           # shared wire types (bundle, status frames, tool records) — zero logic (§19)
 ├── store/                   # `git init` here; ignored by the source repo (note below)
 │   ├── interface/
 │   │   └── tools.json       # committed rendering of the registry (§5, §12.5)
@@ -1291,3 +1297,62 @@ Four notes the tree itself cannot say:
 - **No `lem-http` and no `lem-arbiter` here yet, and that is the point.** M0 has no transport and one host, so the
   registry and store must already be reachable without HTTP — requirement 18 verified by the shape of the spike,
   not by a review comment. Both crates join the workspace at M4 and M10 (§13).
+- **These crate names are final.** `m0-spike/crates/` already uses the §19 workspace names, so the M1 lift
+  is a `git mv`, not a rewrite — the spike tree dies, its code becomes the seed of the real crates.
+
+## 19. Appendix — Repo & binary layout
+
+Decided 2026-12-29 (owner), closing the gap the review found between §4.6 (crate layering) and the
+repo. §4.6 stays the law (dependency direction, bans); this is the map. One repo, one Cargo
+workspace (§15), five binaries, runtime data never in the repo.
+
+### 19.1 Repository tree
+
+```
+LLM-Engine-Manager/
+├── Cargo.toml               # workspace: members = ["crates/*"]; musl is the release target (§15)
+├── deny.toml                # single root file with per-crate scoping (§4.6 bans, §7 no-backtracking)
+├── .cargo/config.toml       # musl linker flags
+├── rust-toolchain.toml
+├── crates/                  # the §4.6 layering; lib/binary roles in 19.2
+├── ui/                      # SPA sources (§8); build output embedded into lem-server —
+│                            #   no separate web server exists, anywhere, ever (§4.1)
+├── definitions/             # the production definitions of §4.3 (strata, llama.cpp, vLLM, exec — M5);
+│                            #   doubles as the only legal source of engine-specific test fixtures (§11)
+├── bench/                   # declarative benchmark suites (§12.4)
+├── tests/                   # cross-crate integration tests, run against real binaries
+│   ├── harness/             #   the dev-only loopback server of §15 *M2–M3 test transport* —
+│   │                        #   deleted when lem-http lands at M4 (review A1)
+│   └── fixtures/            #   §18's log fixtures (strata-mixed.log, cr-progress.log, …)
+├── docs/                    # user docs (M13), UNSUPPORTED.md (§11)
+├── .github/workflows/       # the §14 checklist as CI gates (greps, deny, size, byte-identity, timers)
+├── PLAN/                    # the spec: PLAN.md, 13 phase files, reviews
+├── LICENSE
+└── README.md
+```
+
+### 19.2 Crates → binaries
+
+| `[[bin]]` | Crate | What it is | Joins |
+| --- | --- | --- | --- |
+| `lem` | `crates/lem` | CLI, `lem mcp` stdio (§15: in-process core entry), `lem up` (§4.9 — Q18's in-process-vs-socket choice does not change the layout) | M0 |
+| `lem-bridge` | `crates/lem-bridge` | the per-engine bridge; shares only `lem-proto` with the server (§4.2) | M0 |
+| `lem-server` | `crates/lem-server` | composition root: `main()` wiring `lem-http` + `lem-core` + stores. **Logic in here is forbidden**; it is the one allowed importer of `lem-http` | M4 |
+| `lem-node` | `crates/lem-node` | node agent binary: hosts the `lem-arbiter` *library* (§4.7), supervises bridge children, speaks the §4.8 registration; one binary, different roles per §4.9 | M10 |
+| `lem-operator` | `crates/lem-operator` | renders cluster objects from the git store (§4.8); the **only** component that ever reads or writes a kube API — §4.9's "nothing in §5–§12 reads kube" stays provable by crate boundary | M12 |
+
+Libraries: `lem-core`, `lem-store`, `lem-registry`, `lem-proto` (wire types, zero logic),
+`lem-allocator` (M7), `lem-arbiter` (M10, lib-only), `lem-http` (M4, web-facing leaf).
+
+### 19.3 Spike → workspace transition
+
+M0 spikes in this repo at `m0-spike/` (§18). The crate names there are already the workspace names,
+so the M1 half of [Phase 1](PLAN-01-spike-and-config-store.md) lifts them with
+`git mv m0-spike/crates/* crates/`, moves the fixtures to `tests/fixtures/`, and the last P1 commit
+deletes `m0-spike/`. §18's “not scaffolding” refers to the tree, not the code.
+
+### 19.4 What never enters the repo
+
+Runtime paths stay runtime: the git store (§5), `artifacts/` (§5.3), `bridge-state/` (§4.4), redb
+files (§4.1), `ui/dist`, `target/`. The §18 git-ignore note generalises to the whole workspace — a
+nested store repo inside the tree stays a trap, now explicitly ignored.

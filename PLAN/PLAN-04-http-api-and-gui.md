@@ -22,7 +22,8 @@ call. Introduce `lem-http` as the leaf transport crate and make the §4.6 layeri
 - **`lem-http` crate joins the workspace (§4.6, §18):** routing, auth plumbing, serialisation, WebSocket
   framing, static UI — a handler decodes, calls exactly **one** `lem-core` entry point, encodes. No git,
   no fit math, no store calls in handlers. `axum`/`hyper`/`tower` banned outside it via scoped
-  `deny.toml`; CI enforces (§14). It **replaces the [P2](PLAN-02-bridge-v1.md) dev-only harness**
+  `deny.toml`; CI enforces (§14) — the only importer allowed is the new `lem-server` composition-root
+  binary (§19.2). It **replaces the [P2](PLAN-02-bridge-v1.md) dev-only harness**
   (§15 *M2–M3 test transport*, review A1) endpoint-for-endpoint; the harness is deleted here, not kept
   as a fallback.
 - **Server roles (§4.1):** registry (hosts/engines/models/run records), run/log store index (`redb`,

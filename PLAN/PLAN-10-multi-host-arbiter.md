@@ -21,7 +21,9 @@ instead of aspirational. `lem-arbiter` joins the workspace here (§18).
 ## Scope
 
 - **`lem-arbiter` crate (§4.6, §18):** wraps `lem-allocator`'s ledger + fit math as a per-host
-  service; registers the host inventory (GPUs, topology, cores, PSI) with the server.
+  service; registers the host inventory (GPUs, topology, cores, PSI) with the server. Lib-only
+  (§19.2) — the `lem-node` binary that hosts it is completed by [P12](PLAN-12-deployment-targets.md);
+  here it runs as a plain supervised process.
 - **Reserve → commit → release (§4.7):** server asks each candidate host's arbiter
   (`reserve(bridge, need, policy)` → grant `{cards + UUIDs, cpulist, ledger row, estimate basis, epoch}`
   or refusal with numbers); commit when the bridge reports running under that grant; uncommitted

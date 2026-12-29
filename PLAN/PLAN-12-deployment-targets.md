@@ -22,8 +22,9 @@ runs on systemd-only hosts and in a single-process `lem up` with no container ru
 **k3s (§4.8):**
 
 - Three cluster objects, touched once: `lem-server` Deployment, `lem-operator` (renders cluster
-  objects from the git store; **no CRDs** — git is the API), `lem-node` DaemonSet (arbiter + one
-  supervised bridge child per placed engine).
+  objects from the git store; **no CRDs** — git is the API; `crates/lem-operator` joins here, §19.2),
+  `lem-node` DaemonSet (arbiter + one supervised bridge child per placed engine; the `lem-node`
+  binary exists since [P10](PLAN-10-multi-host-arbiter.md) and is completed for real deployment here, §19.2).
 - Registration flow completed (§4.8): first-time host lands `pending` until labelled; idempotent
   `hello`/`assign`; `unassigned` / `missing_bridge` states live in the UI.
 - **Enrolment & identity:** `lem host enroll --name l40-1` prints the one command/values block; agent

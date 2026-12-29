@@ -171,6 +171,8 @@ PLAN.md status line); item 5 → two release trains, **v0 = P1–P9 / v1 = P10�
 P9 close-out item, P13 header); item 6 (B3) → **option C** — reservations reconstructed from live
 bridge reports, locked as §15 *Ledger continuity (v0)* + §9.1 rule + P4/P7 drills + P10 promotion
 note. The review is now fully dispositioned.
+*Addendum:* the “source layout is not defined” gap raised after the review was closed the same day —
+**§19 Repo & binary layout** (tree, crate↔binary table, spike→workspace transition, never-in-repo list).
 
 1. **Now (docs-only, one commit):** resolve A1 (dev-harness row), B6 (§13-M3 wording), C1/C3/C4 nits;
    apply B5 edits to [PLAN-11](PLAN-11-resource-telemetry.md)/[PLAN-13](PLAN-13-hardening-and-docs.md).

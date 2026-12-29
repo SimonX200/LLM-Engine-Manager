@@ -21,8 +21,11 @@ store (M1): *a run is attributable to a committed config*, and *one registry ser
 
 **M0 — spike ([§17](PLAN.md#17-first-concrete-step)):**
 
-- Cargo workspace per §18: `lem` (CLI + `lem mcp` stdio shim), `lem-bridge`, `lem-registry`, `lem-store`;
-  musl targets; `deny.toml` banning backtracking regex engines (§7, §15). No `lem-http`, no `lem-arbiter` yet.
+- Cargo workspace per §18: `lem` (CLI + `lem mcp` stdio shim), `lem-bridge`, `lem-registry`, `lem-store`,
+  `lem-proto` (shared wire types, zero logic — §19); musl targets; `deny.toml` banning backtracking
+  regex engines (§7, §15). No `lem-http`, no `lem-arbiter` yet. Lives in this repo at `m0-spike/`;
+  the M1 half lifts the crates into the workspace (`git mv`, §19.3), fixtures go to `tests/fixtures/`,
+  and the last commit of P1 deletes the spike tree.
 - Bridge-shaped line reader over a **real** Strata log: `seq` + `ingest_ts` + `ts_native` + `ts_source`
   per §6; `\r` rewrites collapse into `update` events with one `seq`; a 60 s silence emits a gap marker;
   line-length cap with `[truncated N bytes]`.

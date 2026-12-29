@@ -390,6 +390,10 @@ LLM-Engine-Manager/
     └── PLAN-01…PLAN-13.md     one file per implementation phase, linked to and from PLAN.md
 ```
 
+The source tree and the crate→binary layout for the code itself are fixed by
+[PLAN/PLAN.md §19](PLAN/PLAN.md#19-appendix--repo--binary-layout): one Cargo workspace under `crates/`,
+binaries `lem`, `lem-bridge`, `lem-server` (M4), `lem-node` (M10), `lem-operator` (M12).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
