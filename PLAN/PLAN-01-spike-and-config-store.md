@@ -5,7 +5,7 @@
 | | |
 | --- | --- |
 | Phase | **P1** of [P1…P13](PLAN.md#131-phase-plan) |
-| Status | **P1 CLOSED 2026-12-29** — M0 + M1 implemented and verified; the spike was lifted into the workspace per §19.3 (`ba5cffe`) and the review fixes landed on top (`0b95990`). `verify.sh` 12/12 checks incl. the §17.7 two-door identity and a real 3961-line Strata log run. §17 gate (“pleasant to read”) = human sign-off pending. |
+| Status | **P1 CLOSED 2026-12-30** — M0 + M1 implemented and verified; spike lifted per §19.3 (`ba5cffe`), three review rounds landed fixes (`0b95990`, `1caf4b8`, `6cbf99c`, `3c99cdc`, `aecebad`; final confirmations 2026-12-30). `verify.sh` now runs **22 checks incl. `cargo deny check` green**, two-door identity (normalized-key contract, §12.5), error-door E2E exit codes, secret-leak guards w/ active git-history control, rollback drill. §17 gate (“pleasant to read”) = human sign-off pending. |
 | Milestones | M0 (spike) + M1 (config store) — [§13](PLAN.md#13-milestones) |
 | Spec | [PLAN.md](PLAN.md) §4.3–§4.5, §5, §6, §17, §18 (authoritative — wins over this file) |
 | Order | first phase · next → [PLAN-02 · Bridge v1](PLAN-02-bridge-v1.md) |
@@ -71,11 +71,11 @@ store (M1): *a run is attributable to a committed config*, and *one registry ser
 
 ## Exit checklist
 
-1. §17 steps 1–7 all demonstrated on a real engine, not a mock (§13 note).
-2. `cargo deny check` green (no backtracking regex, §15).
-3. `lem tools list --json`, `tools.json` and MCP `tools/list` are byte-identical (§12.5 contract, from day one).
-4. Kill-server-restart-bridge drill leaves the engine running from `bundle.json`.
-5. `git log --stat` on the store reads as a change history a human would sign off on.
+1. ✅ §17 steps 1–7 all demonstrated on a real engine, not a mock (§13 note). *(real 3961-line Strata log, M0 progress record)*
+2. ✅ `cargo deny check` green (no backtracking regex, §15). *(cargo-deny 0.22.3 installed; verify runs it in-gate)*
+3. ✅ `lem tools list --json`, `tools.json` and MCP `tools/list` are byte-identical (§12.5 contract, from day one). *(MCP renders all 8 record fields; identity over key-normalization — the only dialect transform is `input_schema`→`inputSchema`)*
+4. ✅ Kill-server-restart-bridge drill leaves the engine running from `bundle.json`. *(verify offline check + WAL/hash cross-match)*
+5. ⏸ `git log --stat` on the store reads as a change history a human would sign off on. *(owner gate open; commits carry actor/reason/Lem-* trailers per §5.1)*
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 

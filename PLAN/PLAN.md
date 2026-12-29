@@ -1124,9 +1124,9 @@ graph LR
 
 How to read the order:
 
-- **Status (2026-12-29):** [P1](PLAN-01-spike-and-config-store.md) is **closed** — the spike was
-  lifted into the workspace (`ba5cffe`, review fixes `0b95990`) and `verify.sh` runs all 12
-  §13-M0/M1 checks green, including the two-door registry identity and a demo over a real
+- **Status (2026-12-30):** [P1](PLAN-01-spike-and-config-store.md) is **closed** — the spike was
+  lifted into the workspace (`ba5cffe`), three review rounds landed fixes (`0b95990…aecebad`), and
+  `verify.sh` runs all 22 §13-M0/M1 checks green incl. `cargo deny check`, including the two-door registry identity and a demo over a real
   3961-line Strata log (29 native timestamps detected purely from the spec, 488 metrics, zero
   false-positive errors).
 - **The table and the phase files are the contract; the diagram shows the load-bearing edges only**
