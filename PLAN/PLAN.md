@@ -5,6 +5,7 @@ Status: **design, pre-implementation** · 2026-12-23 · English · working title
 Implementation is cut into 13 phases ([§13.1](#131-phase-plan)), one file per phase
 (`PLAN-01-…` … `PLAN-13-…`). The phase files are working scopes with explicit dependencies and
 acceptance; **this document remains the single spec** — on any conflict, the sections it references win.
+Review of plan + phases: [PLAN-REVIEW-2026-12-29](PLAN-REVIEW-2026-12-29.md).
 
 ## 1. Goal
 
