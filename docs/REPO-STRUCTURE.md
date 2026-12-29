@@ -13,9 +13,11 @@ in [§18](../PLAN/PLAN.md#18-appendix--m0-spike-layout) and lifted into `crates/
 ```
 LLM-Engine-Manager/
 ├── README.md          entry point for humans
+├── AGENTS.md          working rules for agents/contributors (+ .progress/ protocol)
 ├── LICENSE            MIT
 ├── docs/              this folder (user docs grow here from M13, §19.1)
 │   └── REPO-STRUCTURE.md
+├── .progress/         local-only agent coordination — gitignored except .gitkeep (see AGENTS.md)
 └── PLAN/
     ├── PLAN.md        the spec: requirements, design, milestones, §19 layout
     ├── PLAN-01…13.md  one phase file each, linked to and from PLAN.md

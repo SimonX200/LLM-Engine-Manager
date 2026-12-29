@@ -1357,4 +1357,6 @@ deletes `m0-spike/`. §18's “not scaffolding” refers to the tree, not the co
 
 Runtime paths stay runtime: the git store (§5), `artifacts/` (§5.3), `bridge-state/` (§4.4), redb
 files (§4.1), `ui/dist`, `target/`. The §18 git-ignore note generalises to the whole workspace — a
-nested store repo inside the tree stays a trap, now explicitly ignored.
+nested store repo inside the tree stays a trap, now explicitly ignored. `.progress/` follows the
+same rule from day one: only `.gitkeep` is tracked; its contents and the coordination discipline
+around them are specified in `AGENTS.md`.

@@ -1,0 +1,80 @@
+# AGENTS.md — working rules for this repository
+
+For AI agents and humans contributing to LLM Engine Manager (`lem`). This file governs **how to
+work here**; [PLAN/PLAN.md](PLAN/PLAN.md) governs **what to build** — on any conflict, the PLAN wins.
+
+> Naming trap to avoid: this is the **dev repo's** AGENTS.md. The agent-facing `AGENTS.md` that
+> `lem` itself installs for its users' agents is *generated* from the tool registry
+> ([PLAN/PLAN.md §12.5](PLAN/PLAN.md#125-one-place-mcp-optional-requirement-14) →
+> `<install>/share/lem/AGENTS.md`). Never hand-edit or mix the two concepts.
+
+## Orient fast
+
+| Need | Go to |
+| --- | --- |
+| Requirements, architecture, decisions | [PLAN/PLAN.md](PLAN/PLAN.md) (spec) — §15 locked decisions, §16 open questions |
+| What is built when + acceptance per step | [§13.1 phase index](PLAN/PLAN.md#131-phase-plan) → `PLAN/PLAN-0N-*.md` |
+| Where files live | [PLAN/PLAN.md §19](PLAN/PLAN.md#19-appendix--repo--binary-layout) (norm) + [docs/REPO-STRUCTURE.md](docs/REPO-STRUCTURE.md) (guide) |
+| Latest review + dispositions | `PLAN/PLAN-REVIEW-*.md` |
+| **What is in flight right now** | `.progress/` — see protocol below |
+
+## Hard rules (CI enforces most; §14 of the PLAN is the full list)
+
+- **Engine names never appear in `crates/`** (§11). Engine-specific test fixtures live in
+  `definitions/` — nowhere else.
+- `lem-http` is a web leaf: handlers decode → one `lem-core` call → encode; `axum`/`hyper`/`tower`
+  are banned everywhere else (§4.6). `lem-server`/`lem-node` are composition roots — `main()` only.
+- `lem-bridge` depends on nothing shared with the server except `lem-proto` (wire types, zero logic).
+- Only the server writes git; bridges/arbiters never do (§4.7).
+- No backtracking regex engines, period; extraction rules carry compiled-size limits (§7, §15).
+- Docs in this repo are English. Commit style follows `git log` (`docs(plan):`, later
+  `feat(P<N>):` per phase). A change to PLAN prose that alters a decision cites §15 with a reason —
+  decision changes are plan changes, not drive-by edits.
+- Every phase PR links its acceptance: “closes PLAN-0N exit 2,3” / “§13-M<N> demo: …”.
+
+## `.progress/` — continuous, local, disposable
+
+`.progress/` is **gitignored except its `.gitkeep`** (see `.gitignore`). It exists so multiple
+agents/PRs sharing a checkout can see who is doing what *right now* — without mutable state files
+riding along in PRs and conflicting there.
+
+**Ground truth stays ground truth: git history + the phase files' exit checklists.** `.progress` is
+scratch. Any contradiction is resolved in favour of git. If it vanishes or lies, work must still be
+resumable from `git log` + the current phase file alone — that is *why* it is ignored, and the
+reason commit messages stay self-contained (phase + task named).
+
+### Layout
+
+```
+.progress/
+├── current.md   # one live claim: who is working on what, right now
+├── log.md       # append-only journal, one line per meaningful step
+└── notes/       # optional per-task scratch (ignored, free-form)
+```
+
+### `current.md` — the claim board
+
+- **Start of work:** write your claim, replacing the file:
+  `agent: <name or branch> | phase: P<N> (<M milestone>) | task: <PLAN-0N exit-checklist # / §-ref> | since: <UTC RFC 3339>`
+- One claim per file — that is the whole point. If a foreign claim is fresh (< 2 h), take another
+  task or coordinate first; never silently overwrite it.
+- **End of work:** set the file to `idle` (one line). Leave no stale claim behind — stale claims
+  mislead the next agent worse than no claim.
+
+### `log.md` — the journal
+
+- Append **one line at meaningful boundaries** — exit-checklist item done, tests green, commit
+  landed, blocker hit — never per tool call:
+  `2026-12-29T15:04Z | P1/M0#4 | pi-main | done: bundle persisted, kill-server drill passed | commit 1a2b3c4`
+- Refer by: phase file + exit-checklist number (or §17 step number), commit hash, file path.
+  ≤ ~160 chars per line; detail belongs in the commit message, not here.
+- **Never** log secrets, tokens, engine output, or diffs — this file is a shared room, not a dump.
+- Append-only: correct mistakes with a new line; never rewrite history.
+
+### PR etiquette
+
+- A PR never touches `.progress/` (it cannot — gitignored; if it ever appears in a diff, that is a
+  bug: fix `.gitignore`, not the PR).
+- Before opening a PR, append a `log.md` line referencing the branch and what it closes.
+- When a phase's exit checklist is fully green: tick the phase — status line in its file header and
+  the §13.1 row — and log one final line: `phase: P<N> closed`.

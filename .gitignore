@@ -1,3 +1,8 @@
 tmp
 target/
 ui/dist/
+
+# Agent coordination scratch — protocol: AGENTS.md; ground truth stays git + PLAN phase files.
+# The folder is kept via .gitkeep; everything inside it is local-only by design.
+.progress/*
+!.progress/.gitkeep

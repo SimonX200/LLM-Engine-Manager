@@ -385,9 +385,11 @@ whether a purely declarative extraction spec really is enough to parse a real en
 ```
 LLM-Engine-Manager/
 ├── README.md          you are here
+├── AGENTS.md          working rules for agents/contributors (+ `.progress/` protocol)
 ├── LICENSE
 ├── docs/
 │   └── REPO-STRUCTURE.md   guide to the current + planned tree (spec: PLAN §19)
+├── .progress/         local-only agent coordination (gitignored except `.gitkeep`)
 └── PLAN/
     ├── PLAN.md                design, data model, milestones, open questions (the spec)
     ├── PLAN-01…PLAN-13.md     one file per implementation phase, linked to and from PLAN.md
