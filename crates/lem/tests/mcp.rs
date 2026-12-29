@@ -125,9 +125,21 @@ fn tools_list_returns_the_three_registry_tools_with_schemas() {
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(names, vec!["engines.list", "config.get", "logs.search"]);
-    for t in tools {
+    let table = lem_registry::tools();
+    for (t, expected) in tools.iter().zip(&table) {
         assert!(!t["description"].as_str().unwrap_or("").is_empty());
         assert!(t["inputSchema"].is_object(), "inputSchema missing: {t}");
+        // §12.5: MCP tools/list carries the SAME full ToolRecord payload; inputSchema is the
+        // only dialect re-key (input_schema -> inputSchema), other serde field names stay.
+        assert_eq!(t["name"], serde_json::json!(expected.name));
+        assert_eq!(t["description"], serde_json::json!(expected.description));
+        assert_eq!(t["inputSchema"], expected.input_schema);
+        assert_eq!(t["output_schema"], expected.output_schema);
+        assert_eq!(t["mutating"], serde_json::json!(expected.mutating));
+        assert_eq!(t["cost_class"], serde_json::json!(expected.cost_class));
+        assert_eq!(t["requires_role"], serde_json::json!(expected.requires_role));
+        assert_eq!(t["example"], serde_json::json!(expected.example));
+        assert!(t.get("input_schema").is_none(), "MCP must re-key inputSchema: {t}");
     }
 }
 

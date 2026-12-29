@@ -8,6 +8,17 @@ use std::process::Command;
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// Typed invalid-metadata failure: commit metadata (`msg`, `actor`, `reason`, definition name)
+/// is rejected when it carries newline/CR/NUL — a usage error, never silently collapsed.
+#[derive(Debug)]
+pub struct UsageError(pub String);
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for UsageError {}
+
 pub struct Store {
     pub path: PathBuf,
 }
@@ -27,6 +38,36 @@ fn git(dir: &Path, args: &[&str]) -> R<String> {
         .into());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Raw stdout bytes from git (never lossy/trimmed): content hashes must see exactly the blob bytes.
+fn git_bytes(dir: &Path, args: &[&str]) -> R<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    Ok(out.stdout)
+}
+
+/// Reject commit-message injection: metadata fields are single-line records, never a channel
+/// for extra trailers (`Lem-Revision`, `Lem-Actor`, ...). Contract: reject with a usage error
+/// rather than silently collapsing newlines.
+fn reject_ctrl(field: &str, value: &str) -> R<()> {
+    if value.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        return Err(Box::new(UsageError(format!(
+            "usage error: commit {field} must not contain newline, CR or NUL"
+        ))));
+    }
+    Ok(())
 }
 
 impl Store {
@@ -52,9 +93,20 @@ impl Store {
     ///
     /// Message composition is central here (§5.1): the subject as passed, then the structured
     /// metadata — actor and reason — and the content-addressed trailers `Lem-Revision: <16 hex>`
-    /// (one per committed file, the same value `revision_of` reports, so a commit can never
-    /// misname its bytes) plus `Lem-Definition: <name>@<rev>` for definition commits.
+    /// (one per committed file) plus `Lem-Definition: <name>@<rev>` for definition commits.
+    ///
+    /// The trailer values hash the **staged blob** (`git cat-file blob :<rel>` after `git add`),
+    /// never the working tree: the bytes the commit records and the bytes the trailer names are
+    /// the same staged bytes (no TOCTOU). Metadata fields (`msg`, `actor`, `reason`, definition
+    /// name) are validated before composition so no field can inject an extra trailer line.
     pub fn commit_files(&self, rels: &[&str], msg: &str, actor: &str, reason: &str) -> R<String> {
+        reject_ctrl("message", msg)?;
+        reject_ctrl("actor", actor)?;
+        reject_ctrl("reason", reason)?;
+        let def_name = definition_name(rels);
+        if let Some(name) = &def_name {
+            reject_ctrl("definition name", name)?;
+        }
         for rel in rels {
             git(&self.path, &["add", "--", rel])?;
         }
@@ -63,12 +115,15 @@ impl Store {
             now_utc()
         );
         for rel in rels {
-            full.push_str(&format!("\nLem-Revision: {}", self.revision_of(rel)?));
+            full.push_str(&format!("\nLem-Revision: {}", self.staged_revision_of(rel)?));
         }
-        if let Some(name) = definition_name(rels) {
+        if let Some(name) = def_name {
             let drel = format!("definitions/{name}/definition.toml");
-            if self.exists(&drel) {
-                full.push_str(&format!("\nLem-Definition: {name}@{}", self.revision_of(&drel)?));
+            if staged_blob_exists(&self.path, &drel) {
+                full.push_str(&format!(
+                    "\nLem-Definition: {name}@{}",
+                    self.staged_revision_of(&drel)?
+                ));
             }
         }
         git(&self.path, &["commit", "--allow-empty", "-m", &full])?;
@@ -76,8 +131,19 @@ impl Store {
         Ok(sha)
     }
 
+    /// revision id of the staged blob, i.e. the exact bytes this commit will contain (§5:
+    /// `Lem-Revision: <16 hex>`). Call after `git add`; used by `commit_files` and by
+    /// post-commit callers (the index still holds the same blob after commit).
+    pub fn staged_revision_of(&self, rel: &str) -> R<String> {
+        let bytes = git_bytes(&self.path, &["cat-file", "blob", &format!(":{rel}")])?;
+        Ok(sha256_hex(&bytes)[..16].to_string())
+    }
+
     /// revision id of a file's content (§5: `Lem-Revision: <16 hex>`) — content-addressed so it
-    /// is stable, diffable and cannot lie about which bytes it names.
+    /// is stable, diffable and cannot lie about which bytes it names. NOTE: this reads the
+    /// **working tree**; read paths (config.get, engines.list, bundle rendering) use it so the
+    /// id names the bytes they just read, while commit trailers / post-commit results use
+    /// `staged_revision_of` to name the committed blob instead of a mutable worktree copy.
     pub fn revision_of(&self, rel: &str) -> R<String> {
         Ok(sha256_hex(&self.read(rel)?)[..16].to_string())
     }
@@ -176,6 +242,17 @@ fn definition_name(rels: &[&str]) -> Option<String> {
             _ => None,
         }
     })
+}
+
+/// Whether `rel` exists in the index as a staged blob (`git cat-file -e :<rel>`).
+fn staged_blob_exists(dir: &Path, rel: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "-e", &format!(":{rel}")])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// Content-addressed artifact store (§5.3, §15): file name IS the hash; an existing artifact is
@@ -320,6 +397,78 @@ mod tests {
         assert!(body.contains(&format!("Lem-Revision: {ext_rev}")), "{body}");
         assert!(body.contains(&format!("Lem-Definition: demo@{def_rev}")), "{body}");
         assert!(body.contains("actor: tester") && body.contains("reason: seed definition"));
+    }
+
+    #[test]
+    fn commit_metadata_injection_is_refused_with_usage_error() {
+        let tmp = TempDir::new("inject");
+        let s = Store::init(tmp.path()).unwrap();
+        let rel = "bridges/b1/desired.toml";
+        s.write_uncommitted(rel, b"a = 1\n").unwrap();
+        let base = s.commit_files(&[rel], "set a", "tester", "baseline").unwrap();
+
+        s.write_uncommitted(rel, b"a = 2\n").unwrap();
+        let attacks = [
+            ("ok", "tester", "fine\nLem-Revision: deadbeefdeadbeef"),
+            ("ok\nLem-Revision: deadbeefdeadbeef", "tester", "fine"),
+            ("ok", "tester\nLem-Actor: attacker", "fine"),
+            ("ok", "tester", "embedded\rCR"),
+            ("ok", "tester", "embedded\0NUL"),
+        ];
+        for (msg, actor, reason) in attacks {
+            let err = s
+                .commit_files(&[rel], msg, actor, reason)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("usage error"), "{err}");
+            assert!(err.contains("newline") || err.contains("CR") || err.contains("NUL"), "{err}");
+        }
+        let head = git(&s.path, &["rev-parse", "--short=16", "HEAD"]).unwrap();
+        assert_eq!(head, base, "a rejected metadata commit must not create a commit");
+        let cached = git(&s.path, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(cached.is_empty(), "rejection happens before staging: {cached}");
+
+        // definition name from `definitions/<name>/...` is validated too
+        let bad_def = "definitions/bad\nname/definition.toml";
+        let err = s
+            .commit_files(&[bad_def], "definition: bad", "tester", "fine")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("definition name"), "{err}");
+        assert_eq!(
+            git(&s.path, &["rev-parse", "--short=16", "HEAD"]).unwrap(),
+            base
+        );
+    }
+
+    #[test]
+    fn staged_trailers_hash_committed_blob_bytes_not_working_tree() {
+        let tmp = TempDir::new("staged");
+        let s = Store::init(tmp.path()).unwrap();
+        let rel = "bridges/b1/desired.toml";
+        s.write_uncommitted(rel, b"a = 1\n").unwrap();
+        s.commit_files(&[rel], "set a", "tester", "first value").unwrap();
+
+        // trailer hash equals sha256 of `git show HEAD:<rel>` bytes after commit
+        let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        let blob = git_bytes(&s.path, &["show", &format!("HEAD:{rel}")]).unwrap();
+        assert_eq!(blob, b"a = 1\n");
+        let rev = sha256_hex(&blob)[..16].to_string();
+        assert!(body.contains(&format!("Lem-Revision: {rev}")), "{body}");
+
+        // staged blob vs mutable working tree: staged_revision_of names the staged bytes,
+        // revision_of names the current worktree bytes.
+        s.write_uncommitted(rel, b"a = 2\n").unwrap();
+        git(&s.path, &["add", "--", rel]).unwrap();
+        s.write_uncommitted(rel, b"a = 3\n").unwrap();
+        assert_eq!(
+            s.staged_revision_of(rel).unwrap(),
+            sha256_hex(b"a = 2\n")[..16].to_string()
+        );
+        assert_eq!(
+            s.revision_of(rel).unwrap(),
+            sha256_hex(b"a = 3\n")[..16].to_string()
+        );
     }
 
     #[test]

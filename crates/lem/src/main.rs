@@ -2,12 +2,62 @@ mod mcp;
 
 use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::{now_utc, Bundle, RunClose, RunOpen};
-use lem_store::{put_artifact, Store};
+use lem_store::{put_artifact, Store, UsageError};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// §12.5 process exit codes — ONE mapping from an error code to an exit status. The table covers
+/// the registry's recorded error codes plus CLI usage/internal failures.
+fn exit_code_for(code: &str) -> i32 {
+    match code {
+        // §12.5: usage errors and tool argument errors → 2
+        "usage" | "bad_args" | "unknown_tool" => 2,
+        // §12.5: precondition failed (e.g. ghost bridge) → 3
+        "no_such_bridge" => 3,
+        // documented internal: search_failed has no §12.5 code that fits (not usage, not a
+        // precondition, not budget/lease, transport or engine-side failure)
+        "search_failed" | "internal" => 1,
+        _ => 1,
+    }
+}
+
+/// Typed CLI failure (§12.5): carries the error code (its exit status comes from the single
+/// `exit_code_for` table) and whether the human stderr line was already emitted.
+#[derive(Debug)]
+struct CliFail {
+    msg: String,
+    code: String,
+    reported: bool,
+}
+impl CliFail {
+    fn new(code: &str, msg: impl Into<String>) -> Self {
+        CliFail {
+            msg: msg.into(),
+            code: code.to_string(),
+            reported: false,
+        }
+    }
+    fn already_reported(code: &str) -> Self {
+        CliFail {
+            msg: String::new(),
+            code: code.to_string(),
+            reported: true,
+        }
+    }
+    fn exit_code(&self) -> i32 {
+        exit_code_for(&self.code)
+    }
+}
+impl fmt::Display for CliFail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for CliFail {}
 
 /// The ONE output path for the whole binary (§12.5): writes `s` to `w` via `io::Write` and
 /// flushes. A closed reader (`lem tools list | head -n 0`) is end-of-stream, not a failure —
@@ -25,15 +75,22 @@ fn main() {
     let code = match dispatch(&a) {
         Ok(()) => 0,
         Err(e) => {
-            let s = e.to_string();
-            // stderr is best-effort too: a closed pipe there must not mask the real error.
-            let _ = emit(&mut std::io::stderr().lock(), &format!("lem: {s}\n"));
-            // any usage-shaped error is a usage error (§12.5: exit 2), not just the bare word
-            if s.starts_with("usage") {
-                2
-            } else {
-                1
+            // ONE stderr line (or none if already reported, e.g. `lem help` printed usage text):
+            // the JSON error record itself is emitted only by c_emit onto stdout, exactly once.
+            let (exit, human_line) = match (e.downcast_ref::<CliFail>(), e.downcast_ref::<UsageError>()) {
+                (Some(f), _) => (
+                    f.exit_code(),
+                    (!f.reported).then(|| format!("lem: {}\n", f.msg)),
+                ),
+                // commit-metadata rejection from lem-store: a usage error (§12.5 exit 2)
+                (_, Some(u)) => (exit_code_for("usage"), Some(format!("lem: {u}\n"))),
+                (None, None) => (exit_code_for("internal"), Some(format!("lem: {e}\n"))),
+            };
+            if let Some(line) = human_line {
+                // stderr is best-effort too: a closed pipe there must not mask the real error.
+                let _ = emit(&mut std::io::stderr().lock(), &line);
             }
+            exit
         }
     };
     std::process::exit(code);
@@ -113,7 +170,7 @@ fn dispatch(a: &[String]) -> R<()> {
         ("tools", "render") => c_tools_render(a),
         ("engines", "list") => c_call(a, "engines.list", &serde_json::json!({})),
         ("config", "get") => {
-            let b = opt(a, "--bridge").ok_or("usage: --bridge")?;
+            let b = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
             c_call(a, "config.get", &serde_json::json!({"bridge": b}))
         }
         ("logs", "search") => {
@@ -137,9 +194,10 @@ fn dispatch(a: &[String]) -> R<()> {
                     lem_registry::render_cli_help()
                 ),
             );
-            Err("usage".into())
+            // usage text already printed: exit 2 without a trailing `lem: usage` duplicate
+            Err(CliFail::already_reported("usage").into())
         }
-        _ => Err("usage".into()),
+        _ => Err(CliFail::new("usage", format!("usage: unknown command {cmd}")).into()),
     }
 }
 
@@ -179,7 +237,9 @@ fn c_store_log(a: &[String]) -> R<()> {
 
 fn c_definition_commit(a: &[String]) -> R<()> {
     let store = open_store(a)?;
-    let from = PathBuf::from(opt(a, "--from").ok_or("usage: --from <dir>")?);
+    let from = PathBuf::from(
+        opt(a, "--from").ok_or_else(|| CliFail::new("usage", "usage: --from <dir>"))?,
+    );
     let def_src = std::fs::read_to_string(from.join("definition.toml"))?;
     let ext_src = std::fs::read_to_string(from.join("extract.toml"))?;
     let v: toml::Value = def_src.parse()?;
@@ -215,8 +275,10 @@ fn c_definition_commit(a: &[String]) -> R<()> {
 
 fn c_extract_append(a: &[String]) -> R<()> {
     let store = open_store(a)?;
-    let name = opt(a, "--name").ok_or("usage: --name")?;
-    let block = opt(a, "--block").ok_or("usage: --block '<toml>'")?;
+    let name = opt(a, "--name")
+        .ok_or_else(|| CliFail::new("usage", "usage: --name"))?;
+    let block = opt(a, "--block")
+        .ok_or_else(|| CliFail::new("usage", "usage: --block '<toml>'"))?;
     let rel = format!("definitions/{name}/extract.toml");
     if !store.exists(&rel) {
         return Err(format!("no extract.toml for {name} (commit the definition first)").into());
@@ -247,7 +309,7 @@ fn c_extract_append(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"definition": name, "commit": commit, "extract_sha256_16": store.revision_of(&rel)?}))?;
+    print_ok(&serde_json::json!({"definition": name, "commit": commit, "extract_sha256_16": store.staged_revision_of(&rel)?}))?;
     Ok(())
 }
 
@@ -255,9 +317,14 @@ fn c_extract_append(a: &[String]) -> R<()> {
 
 fn c_bridge_new(a: &[String]) -> R<()> {
     let store = open_store(a)?;
-    let bridge = opt(a, "--bridge").ok_or("usage: --bridge <name>")?;
+    let bridge = opt(a, "--bridge")
+        .ok_or_else(|| CliFail::new("usage", "usage: --bridge <name>"))?;
     if !is_bridge_name(&bridge) {
-        return Err(format!("bad bridge name {bridge} (§4.5 slug rules, reserved words)").into());
+        return Err(CliFail::new(
+            "bad_args",
+            format!("bad bridge name {bridge} (§4.5 slug rules, reserved words)"),
+        )
+        .into());
     }
     let rel = format!("bridges/{bridge}/desired.toml");
     if store.exists(&rel) {
@@ -267,7 +334,12 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     t.insert("bridge".into(), bridge.clone().into());
     let mut d = toml::map::Map::new();
     // the definition name is data, never a code default (§11): the flag is required
-    d.insert("name".into(), opt(a, "--definition").ok_or("usage: --definition <name>")?.into());
+    d.insert(
+        "name".into(),
+        opt(a, "--definition")
+            .ok_or_else(|| CliFail::new("usage", "usage: --definition <name>"))?
+            .into(),
+    );
     d.insert("revision".into(), toml::Value::Integer(0));
     t.insert("definition".into(), d.into());
     let mut m = toml::map::Map::new();
@@ -278,7 +350,12 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     );
     t.insert("model".into(), m.into());
     let mut l = toml::map::Map::new();
-    l.insert("exe".into(), opt(a, "--exe").ok_or("usage: --exe")?.into());
+    l.insert(
+        "exe".into(),
+        opt(a, "--exe")
+            .ok_or_else(|| CliFail::new("usage", "usage: --exe"))?
+            .into(),
+    );
     l.insert("cwd".into(), opt(a, "--cwd").unwrap_or_else(|| ".".into()).into());
     l.insert(
         "argv".into(),
@@ -313,27 +390,32 @@ fn c_bridge_new(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "revision": store.revision_of(&rel)?}))?;
+    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "revision": store.staged_revision_of(&rel)?}))?;
     Ok(())
 }
 
-/// §4.5: unique lowercase slug, reserved words refused.
+/// §4.5: unique lowercase slug `[a-z0-9][a-z0-9._-]{1,62}` ⇒ exactly 2..=63 chars. The spec
+/// reserves exactly `list`, `new`, `tune`.
+/// The additional CLI verbs are a deliberate superset of §4.5 — namespace protection for CLI
+/// verbs.
 fn is_bridge_name(s: &str) -> bool {
-    let bytes_ok = s.len() >= 3
+    let bytes_ok = s.len() >= 2
         && s.len() <= 63
         && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    // §4.5 reserves exactly list/new/tune; run/push/set/tools/mcp/help are a deliberate
+    // superset of §4.5 — namespace protection for CLI verbs.
     bytes_ok
-        && !["list", "new", "run", "push", "set", "tools", "mcp", "help"].contains(&s)
+        && !["list", "new", "tune", "run", "push", "set", "tools", "mcp", "help"].contains(&s)
 }
 
 fn c_bridge_set(a: &[String]) -> R<()> {
     let store = open_store(a)?;
-    let bridge = opt(a, "--bridge").ok_or("usage: --bridge")?;
+    let bridge = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
     let rel = format!("bridges/{bridge}/desired.toml");
     if !store.exists(&rel) {
-        return Err(format!("no bridge {bridge}").into());
+        return Err(CliFail::new("no_such_bridge", format!("no bridge {bridge}")).into());
     }
     let mut v: toml::Value = store.read_str(&rel)?.parse()?;
     let mut changed = vec![];
@@ -388,7 +470,7 @@ fn c_bridge_set(a: &[String]) -> R<()> {
         &actor(a),
         &reason(a),
     )?;
-    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "changed": changed, "revision": store.revision_of(&rel)?}))?;
+    print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "changed": changed, "revision": store.staged_revision_of(&rel)?}))?;
     Ok(())
 }
 
@@ -464,7 +546,7 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
 
 fn c_bridge_push(a: &[String]) -> R<()> {
     let store = open_store(a)?;
-    let bridge = opt(a, "--bridge").ok_or("usage: --bridge")?;
+    let bridge = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
     let b = build_bundle(&store, &bridge)?;
     let paths = BridgePaths {
         state_root: state_path(a),
@@ -481,7 +563,7 @@ fn c_bridge_push(a: &[String]) -> R<()> {
 }
 
 fn c_bridge_run(a: &[String]) -> R<()> {
-    let bridge = opt(a, "--bridge").ok_or("usage: --bridge")?;
+    let bridge = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
     let state = state_path(a);
     let paths = BridgePaths {
         state_root: state.clone(),
@@ -558,19 +640,25 @@ fn c_bridge_run(a: &[String]) -> R<()> {
 // ---------------------------------------------------------------- tools doors (§12.5)
 
 fn c_tools_describe(a: &[String]) -> R<()> {
-    let name = pos(a, 2).into_iter().next().ok_or("usage: tools describe <name>")?;
+    let name = pos(a, 2)
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliFail::new("usage", "usage: tools describe <name>"))?;
     match lem_registry::tools().into_iter().find(|t| t.name == name) {
         Some(t) => {
             print_ok(&serde_json::to_value(t)?)?;
             Ok(())
         }
-        None => Err(format!("unknown tool {name}").into()),
+        None => Err(CliFail::new("unknown_tool", format!("unknown tool {name}")).into()),
     }
 }
 
 fn c_tools_run(a: &[String]) -> R<()> {
     let ps = pos(a, 2);
-    let name = ps.first().cloned().ok_or("usage: tools run <name> [json]")?;
+    let name = ps
+        .first()
+        .cloned()
+        .ok_or_else(|| CliFail::new("usage", "usage: tools run <name> [json]"))?;
     let args: serde_json::Value = match ps.get(1) {
         Some(j) => serde_json::from_str(j)?,
         None => serde_json::json!({}),
@@ -580,6 +668,28 @@ fn c_tools_run(a: &[String]) -> R<()> {
 }
 
 fn c_tools_render(a: &[String]) -> R<()> {
+    // §12.5: `interface/tools.json` is a committed rendering in the store. `--commit` renders,
+    // stages and commits it THROUGH lem-store so the §5.1 actor/reason/Lem-Revision trailers
+    // apply; the plain `--out` path remains the uncommitted write used by tools.json checks.
+    if a.iter().any(|x| x == "--commit") {
+        let store = open_store(a)?;
+        let rel = "interface/tools.json";
+        store.write_uncommitted(rel, lem_registry::render_json().as_bytes())?;
+        let commit = store.commit_files(
+            &[rel],
+            "interface: tools.json rendering (§5)",
+            &actor(a),
+            &reason(a),
+        )?;
+        let revision = store.staged_revision_of(rel)?;
+        print_ok(&serde_json::json!({
+            "interface": rel,
+            "path": store.path.join(rel).display().to_string(),
+            "commit": commit,
+            "revision": revision,
+        }))?;
+        return Ok(());
+    }
     let out = opt(a, "--out").unwrap_or_else(|| "interface/tools.json".into());
     let p = PathBuf::from(out);
     if let Some(d) = p.parent() {
@@ -600,16 +710,53 @@ fn c_emit(out: serde_json::Value) -> R<()> {
         print_ok(&out["result"])?;
         Ok(())
     } else {
-        // §12.5: errors are records, not prose — print the top-level error record so a
-        // script calling with --json can parse it; exit status still non-zero below.
+        // §12.5: errors are records, not prose — the top-level error record goes to stdout
+        // ONLY, exactly once. main derives the exit status from the one code→exit table and
+        // prints at most one human stderr line (never a duplicate `lem: x` + `lem: usage`).
         print_ok(&out)?;
-        let code = out["error"]["code"].as_str().unwrap_or("internal").to_string();
-        let msg = out["error"]["message"].as_str().unwrap_or("").to_string();
-        if code == "bad_args" || code == "unknown_tool" || code == "no_such_bridge" {
-            let _ = emit(&mut std::io::stderr().lock(), &format!("lem: {code}: {msg}\n"));
-            Err("usage".into())
-        } else {
-            Err(msg.into())
+        let code = out["error"]["code"].as_str().unwrap_or("internal");
+        let msg = out["error"]["message"].as_str().unwrap_or("");
+        Err(CliFail::new(code, format!("{code}: {msg}")).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exit_code_for, is_bridge_name};
+
+    #[test]
+    fn bridge_name_accepts_spec_slug_shapes() {
+        assert!(is_bridge_name("ab"), "min length 2 must be accepted (§4.5)");
+        assert!(is_bridge_name("a.b_c-d"), "dot underscore dash allowed after first char");
+        let len63 = format!("a{}", "b".repeat(62));
+        assert_eq!(len63.len(), 63);
+        assert!(is_bridge_name(&len63), "len 63 max must be accepted");
+    }
+
+    #[test]
+    fn bridge_name_rejects_bad_lengths_reserved_and_shape_violations() {
+        assert!(!is_bridge_name("a"), "len 1 must be rejected (min 2)");
+        let len64 = format!("a{}", "b".repeat(63));
+        assert_eq!(len64.len(), 64);
+        assert!(!is_bridge_name(&len64), "len 64 must be rejected (max 63)");
+        assert!(!is_bridge_name("-ab"), "leading - must be rejected");
+        assert!(!is_bridge_name("Ab"), "uppercase must be rejected");
+        assert!(!is_bridge_name("AB"), "uppercase must be rejected");
+        for reserved in ["tune", "list", "new"] {
+            assert!(
+                !is_bridge_name(reserved),
+                "reserved word {reserved} (§4.5) must be rejected"
+            );
         }
+    }
+
+    #[test]
+    fn exit_code_table_matches_12_5_codes() {
+        assert_eq!(exit_code_for("usage"), 2);
+        assert_eq!(exit_code_for("bad_args"), 2);
+        assert_eq!(exit_code_for("unknown_tool"), 2);
+        assert_eq!(exit_code_for("no_such_bridge"), 3);
+        assert_eq!(exit_code_for("search_failed"), 1);
+        assert_eq!(exit_code_for("internal"), 1);
     }
 }

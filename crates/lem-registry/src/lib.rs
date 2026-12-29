@@ -74,8 +74,11 @@ pub fn render_json() -> String {
     s
 }
 
-/// The MCP `tools/list` result — the SAME record array, re-keyed only where MCP demands
-/// (`inputSchema`). Identity of payload content is asserted in tests.
+/// The MCP `tools/list` result — the SAME full ToolRecord per tool with ONLY the MCP-mandated
+/// `input_schema` → `inputSchema` key rename; every other field (`output_schema`, `mutating`,
+/// `cost_class`, `requires_role`, `example`) keeps its serde field name and rides along.
+/// `render_json()` (tools.json / CLI) is the other rendering of the same table; tests assert
+/// payload parity so no door can drop part of the record.
 pub fn render_mcp_tools_list() -> String {
     let arr: Vec<serde_json::Value> = tools()
         .iter()
@@ -84,6 +87,11 @@ pub fn render_mcp_tools_list() -> String {
                 "name": t.name,
                 "description": t.description,
                 "inputSchema": t.input_schema,
+                "output_schema": t.output_schema,
+                "mutating": t.mutating,
+                "cost_class": t.cost_class,
+                "requires_role": t.requires_role,
+                "example": t.example,
             })
         })
         .collect();
@@ -103,25 +111,27 @@ pub fn render_cli_help() -> String {
     s
 }
 
-/// The single call path. Errors are records, not prose (§12.5).
-pub fn call(
-    name: &str,
-    args: &serde_json::Value,
-    store: &Store,
-    artifacts: &Path,
-) -> serde_json::Value {
-    let err = |code: &str, msg: String, hint: &str| {
-        serde_json::json!({"ok": false, "error": {"code": code, "message": msg, "hint": hint}})
-    };
+/// A tool arm's typed outcome (§12.5): `Data` is wrapped centrally into `{ok:true,result}`,
+/// `Error` is a complete error record that passes through as-is. No shape-sniffing of values.
+pub enum ToolOutcome {
+    Data(serde_json::Value),
+    Error(serde_json::Value),
+}
+
+fn err_record(code: &str, msg: String, hint: &str) -> serde_json::Value {
+    serde_json::json!({"ok": false, "error": {"code": code, "message": msg, "hint": hint}})
+}
+
+fn invoke(name: &str, args: &serde_json::Value, store: &Store, artifacts: &Path) -> ToolOutcome {
     if !tools().iter().any(|t| t.name == name) {
-        return err(
+        return ToolOutcome::Error(err_record(
             "unknown_tool",
             format!("no tool named {name}"),
             "see `lem tools list --json`",
-        );
+        ));
     }
     let req = |k: &str| args.get(k).and_then(|v| v.as_str()).map(String::from);
-    let out: R<serde_json::Value> = match name {
+    match name {
         "engines.list" => {
             let mut v = Vec::new();
             for b in store.bridges() {
@@ -131,44 +141,70 @@ pub fn call(
                 let last_run = idx.last().cloned().unwrap_or(serde_json::Value::Null);
                 v.push(serde_json::json!({"bridge": b, "config_rev": rev, "last_index_entry": last_run}));
             }
-            Ok(serde_json::Value::Array(v))
+            ToolOutcome::Data(serde_json::Value::Array(v))
         }
         "config.get" => {
             let Some(b) = req("bridge") else {
-                return err("bad_args", "bridge is required".into(), "config.get {\"bridge\":\"<name>\"}");
+                return ToolOutcome::Error(err_record(
+                    "bad_args",
+                    "bridge is required".into(),
+                    "config.get {\"bridge\":\"<name>\"}",
+                ));
             };
             let rel = format!("bridges/{b}/desired.toml");
             match (store.read_str(&rel), store.revision_of(&rel)) {
-                (Ok(toml), Ok(rev)) => Ok(serde_json::json!({"bridge": b, "revision": rev, "desired_toml": toml})),
-                _ => Ok(err("no_such_bridge", format!("no config for bridge {b}"), "create it or check the name (engines.list)")),
+                (Ok(toml), Ok(rev)) => ToolOutcome::Data(
+                    serde_json::json!({"bridge": b, "revision": rev, "desired_toml": toml}),
+                ),
+                _ => ToolOutcome::Error(err_record(
+                    "no_such_bridge",
+                    format!("no config for bridge {b}"),
+                    "create it or check the name (engines.list)",
+                )),
             }
         }
         "logs.search" => {
             let (Some(b), Some(q)) = (req("bridge"), req("query")) else {
-                return err("bad_args", "bridge and query are required".into(), "logs.search {\"bridge\":\"..\",\"query\":\"..\"}");
+                return ToolOutcome::Error(err_record(
+                    "bad_args",
+                    "bridge and query are required".into(),
+                    "logs.search {\"bridge\":\"..\",\"query\":\"..\"}",
+                ));
             };
+            let rel = format!("bridges/{b}/desired.toml");
+            if !store.exists(&rel) {
+                return ToolOutcome::Error(err_record(
+                    "no_such_bridge",
+                    format!("no config for bridge {b}"),
+                    "create it or check the name (engines.list)",
+                ));
+            }
             let run_filter = req("run");
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
             match search(store, artifacts, &b, &q, run_filter.as_deref(), limit) {
-                Ok(hits) => Ok(serde_json::Value::Array(hits)),
-                Err(e) => Ok(err("search_failed", e.to_string(), "is the bridge name right? was a run recorded?")),
+                Ok(hits) => ToolOutcome::Data(serde_json::Value::Array(hits)),
+                Err(e) => ToolOutcome::Error(err_record(
+                    "search_failed",
+                    e.to_string(),
+                    "is the bridge name right? was a run recorded?",
+                )),
             }
         }
         other => unreachable!("{other}"),
-    };
-    match out {
-        // §12.5: an arm may already have produced a complete error record (`no_such_bridge`,
-        // `search_failed`). That record IS the answer — never nest it under ok:true/result,
-        // which would make the CLI exit 0 and MCP report isError:false.
-        Ok(v)
-            if v.get("ok").and_then(|x| x.as_bool()) == Some(false)
-                && v.get("error").map(|e| e.is_object()).unwrap_or(false)
-                && v.get("result").is_none() =>
-        {
-            v
-        }
-        Ok(v) => serde_json::json!({"ok": true, "result": v}),
-        Err(e) => err("internal", e.to_string(), "check store/artifacts paths"),
+    }
+}
+
+/// The single call path. Errors are records, not prose (§12.5); the arm's typed outcome is
+/// wrapped centrally: `Data` → `{ok:true,result}`, `Error` → the record as-is.
+pub fn call(
+    name: &str,
+    args: &serde_json::Value,
+    store: &Store,
+    artifacts: &Path,
+) -> serde_json::Value {
+    match invoke(name, args, store, artifacts) {
+        ToolOutcome::Data(v) => serde_json::json!({"ok": true, "result": v}),
+        ToolOutcome::Error(record) => record,
     }
 }
 
@@ -277,7 +313,7 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(render_mcp_tools_list().as_bytes()),
-            "9875d588a36f167549f590193effd3d2cf0ff79a016d3dc6f5c405c2164917a8"
+            "aa93789226aa59f7aab931a0b29d4577556cc390f4653dabf230a796dadc9b70"
         );
         assert_eq!(
             sha256_hex(render_cli_help().as_bytes()),
@@ -377,8 +413,15 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["engines.list", "config.get", "logs.search"]);
         for (m, r) in mcp["tools"].as_array().unwrap().iter().zip(&records) {
+            // EVERY ToolRecord field rides along; input_schema -> inputSchema is the ONLY rename.
             assert_eq!(m["description"], r.description);
             assert_eq!(m["inputSchema"], r.input_schema);
+            assert_eq!(m["output_schema"], r.output_schema, "output_schema dropped from MCP record");
+            assert_eq!(m["mutating"], r.mutating, "mutating dropped from MCP record");
+            assert_eq!(m["cost_class"], r.cost_class, "cost_class dropped from MCP record");
+            assert_eq!(m["requires_role"], r.requires_role, "requires_role dropped from MCP record");
+            assert_eq!(m["example"], r.example, "example dropped from MCP record");
+            assert!(m.get("input_schema").is_none(), "MCP must re-key inputSchema: {m}");
         }
     }
 
@@ -424,6 +467,36 @@ mod tests {
         assert_eq!(no_bridge["error"]["code"], json!("no_such_bridge"));
         assert!(no_bridge["error"]["message"].as_str().unwrap().contains("ghost"));
         assert!(!no_bridge["error"]["hint"].as_str().unwrap().is_empty());
+    }
+
+    /// §12.5 + PLAN-01 exit #3: searching a nonexistent bridge is a top-level
+    /// `no_such_bridge` error record (not ok:true []); an existing bridge with no runs is
+    /// legitimately `ok:true` with an empty result list.
+    #[test]
+    fn logs_search_ghost_bridge_is_error_record_and_existing_bridge_empty_is_ok() {
+        let (_tmp, store, artifacts) = setup("search-ghost");
+
+        let ghost = call(
+            "logs.search",
+            &json!({"bridge": "ghost", "query": "needle"}),
+            &store,
+            &artifacts,
+        );
+        assert_eq!(ghost["ok"], json!(false));
+        assert_eq!(ghost["error"]["code"], json!("no_such_bridge"));
+        assert!(ghost["error"]["message"].as_str().unwrap().contains("ghost"));
+        assert!(!ghost["error"]["hint"].as_str().unwrap().is_empty());
+        assert!(ghost.get("result").is_none());
+
+        write_bridge(&store, "demo-b", "bridge = \"demo-b\"\n");
+        let empty = call(
+            "logs.search",
+            &json!({"bridge": "demo-b", "query": "needle"}),
+            &store,
+            &artifacts,
+        );
+        assert_eq!(empty["ok"], json!(true));
+        assert_eq!(empty["result"], json!([]));
     }
 
     #[test]

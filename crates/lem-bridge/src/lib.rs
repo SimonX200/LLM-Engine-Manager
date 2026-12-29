@@ -488,25 +488,43 @@ pub fn run_bridge(
     let hb = Duration::from_secs_f64(b.heartbeat_s.max(0.2));
 
     let mut emit = |bytes: &[u8], kind: RecordKind, seq_v: u64, idle_s: Option<f64>| {
-        // §4.4: scrub resolved secret values BEFORE the line becomes a record — the single
-        // point covering WAL, artifact and any future forwarding. Scrubbing before cap_line
-        // also prevents a hidden secret from leaking as a truncated prefix.
-        let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), &secret_values);
-        let (truncated, raw) = cap_line(&raw_full, b.max_line_bytes);
-        let raw = raw.strip_suffix('\n').unwrap_or(&raw).to_string();
-        let (ts_native, ts_source, mut level, event, mut fields) = spec.ingest(&raw, &run_date);
-        let ts_native = ts_native.map(|s| scrub_secrets(&s, &secret_values));
-        let event = event.map(|s| scrub_secrets(&s, &secret_values));
-        for v in fields.values_mut() {
-            scrub_json_text(v, &secret_values);
-        }
-        if kind == RecordKind::Gap {
-            // §6: a gap marker is `{"level":"gap","idle_s":N}` — never a log level.
-            level = "gap".into();
-        }
-        if truncated {
-            fields.insert("truncated".into(), serde_json::json!(true));
-        }
+        let (raw, ts_native, ts_source, level, event, fields): (
+            String,
+            Option<String>,
+            TsSource,
+            String,
+            Option<String>,
+            serde_json::Map<String, serde_json::Value>,
+        ) = if kind == RecordKind::Gap {
+            // §6: a gap marker is `{"level":"gap","idle_s":N}` — never a log level, and
+            // extraction does not run on it: raw is empty by construction yet skipping the spec
+            // keeps even a rule matching "" from attaching ts/event/fields to the marker.
+            (
+                String::new(),
+                None,
+                TsSource::Ingest,
+                "gap".to_string(),
+                None,
+                serde_json::Map::new(),
+            )
+        } else {
+            // §4.4: scrub resolved secret values BEFORE the line becomes a record — the single
+            // point covering WAL, artifact and any future forwarding. Scrubbing before cap_line
+            // also prevents a hidden secret from leaking as a truncated prefix.
+            let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), &secret_values);
+            let (truncated, capped) = cap_line(&raw_full, b.max_line_bytes);
+            let raw = capped.strip_suffix('\n').unwrap_or(&capped).to_string();
+            let (ts_native, ts_source, level, event, mut fields) = spec.ingest(&raw, &run_date);
+            let ts_native = ts_native.map(|s| scrub_secrets(&s, &secret_values));
+            let event = event.map(|s| scrub_secrets(&s, &secret_values));
+            for v in fields.values_mut() {
+                scrub_json_text(v, &secret_values);
+            }
+            if truncated {
+                fields.insert("truncated".into(), serde_json::json!(true));
+            }
+            (raw, ts_native, ts_source, level, event, fields)
+        };
         let rec = LogRecord {
             run_id: run_id.clone(),
             engine_id: b.bridge.clone(),
@@ -862,6 +880,55 @@ mod tests {
         all_seqs.dedup();
         assert_eq!(all_seqs.len(), recs.len(), "gap seqs must be distinct");
         assert_eq!(gap_seqs.len(), gaps.len());
+    }
+
+    /// §6 gap purity: a gap marker is `{"level":"gap","idle_s":N}` with raw "", and
+    /// extraction must not run on it — even a spec whose rules match the empty string may
+    /// not attach a native timestamp, level, event or fields to the marker.
+    #[test]
+    fn gap_marker_is_eventless_even_when_spec_rules_match_empty_string() {
+        let (mut b, paths, _tmp) = test_bundle(
+            "/bin/sh",
+            vec!["-c".into(), "echo a; sleep 0.7; echo b".into()],
+            "gap-spec",
+        );
+        b.bridge = "gap-spec-test".into();
+        b.extraction_spec = r#"
+[timestamp.empty]
+regex = '(?P<stamp>)'
+date_from = "run_start"
+
+[level.empty]
+regex = '^$'
+default_level = "error"
+
+[error.empty]
+any_of = ['^$']
+event = "ghost_event"
+
+[event.empty]
+regex = '(?P<field>)'
+fields = { field = "string" }
+
+[metric.empty]
+regex = '(?P<v>)'
+name = "ghost_metric"
+"#
+            .into();
+        let o = run_bridge(&b, &paths, None).unwrap();
+        let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let gaps: Vec<&LogRecord> = recs.iter().filter(|r| r.kind == RecordKind::Gap).collect();
+        assert!(!gaps.is_empty(), "expected at least one gap marker: {recs:#?}");
+        for gap in gaps {
+            assert_eq!(gap.level, "gap", "gap level must stay gap");
+            assert_eq!(gap.raw, "", "gap raw must stay empty");
+            assert!(gap.ts_native.is_none(), "extraction attached ts_native to gap: {gap:?}");
+            assert_eq!(gap.ts_source, TsSource::Ingest, "gap ts_source");
+            assert!(gap.event.is_none(), "extraction attached event to gap: {gap:?}");
+            assert!(gap.fields.is_empty(), "extraction attached fields to gap: {gap:?}");
+            assert!(gap.idle_s.is_some(), "gap marker keeps idle_s");
+        }
     }
 
     #[test]
