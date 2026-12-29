@@ -384,10 +384,14 @@ whether a purely declarative extraction spec really is enough to parse a real en
 
 ```
 LLM-Engine-Manager/
-├── README.md      you are here
+├── README.md          you are here
+├── LICENSE
+├── docs/
+│   └── REPO-STRUCTURE.md   guide to the current + planned tree (spec: PLAN §19)
 └── PLAN/
     ├── PLAN.md                design, data model, milestones, open questions (the spec)
-    └── PLAN-01…PLAN-13.md     one file per implementation phase, linked to and from PLAN.md
+    ├── PLAN-01…PLAN-13.md     one file per implementation phase, linked to and from PLAN.md
+    └── PLAN-REVIEW-*.md       dated reviews of plan + phases
 ```
 
 The source tree and the crate→binary layout for the code itself are fixed by

@@ -1303,7 +1303,8 @@ Four notes the tree itself cannot say:
 ## 19. Appendix — Repo & binary layout
 
 Decided 2026-12-29 (owner), closing the gap the review found between §4.6 (crate layering) and the
-repo. §4.6 stays the law (dependency direction, bans); this is the map. One repo, one Cargo
+repo. §4.6 stays the law (dependency direction, bans); this is the map — its human-readable guide is
+[docs/REPO-STRUCTURE.md](../docs/REPO-STRUCTURE.md). One repo, one Cargo
 workspace (§15), five binaries, runtime data never in the repo.
 
 ### 19.1 Repository tree
@@ -1324,7 +1325,8 @@ LLM-Engine-Manager/
 │   ├── harness/             #   the dev-only loopback server of §15 *M2–M3 test transport* —
 │   │                        #   deleted when lem-http lands at M4 (review A1)
 │   └── fixtures/            #   §18's log fixtures (strata-mixed.log, cr-progress.log, …)
-├── docs/                    # user docs (M13), UNSUPPORTED.md (§11)
+├── docs/                    # this folder; REPO-STRUCTURE.md (guide to this map), user docs
+│                            #   grow from M13, UNSUPPORTED.md (§11) lands there too
 ├── .github/workflows/       # the §14 checklist as CI gates (greps, deny, size, byte-identity, timers)
 ├── PLAN/                    # the spec: PLAN.md, 13 phase files, reviews
 ├── LICENSE
