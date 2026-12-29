@@ -29,9 +29,12 @@ persist, spawn, supervise, log, buffer, replay, report drift (§4.2, §4.4).
 - **Spawn & supervise (§4.2):** argv template render (one grammar, §11), env map, cwd, user, ulimits;
   start/stop/restart, graceful drain, kill-after-timeout, restart-with-backoff, crash classification
   by exit signal; `pid_match` re-adoption of an engine it did not start.
-- **Transport:** outbound-only HTTPS + WebSocket (§15) with reconnect + local buffering. Server-side
-  counterpart reaches `lem-core` through the trait of §4.6 — **still no `lem-http` crate** (that lands
-  in [P4](PLAN-04-http-api-and-gui.md)); the bridge must never depend on web framework code.
+- **Transport:** outbound-only HTTPS + WebSocket (§15) with reconnect + local buffering — the bridge's
+  client is the real one already. Server side: per §15's *M2–M3 test transport* row (review A1),
+  reconnect and replay are exercised against a **dev-only loopback harness** (authenticated socket,
+  JSONL frames, never shipped); **no `lem-http` crate yet** — it lands in
+  [P4](PLAN-04-http-api-and-gui.md) and replaces the harness endpoint-for-endpoint. The bridge must
+  never depend on web framework code.
 - **WAL + replay:** JSONL logs, WAL per run; on reconnect replay by `run_id`, idempotent, deduped by
   `(run_id, seq)`; reconcile reports `bridge_behind` / `bridge_ahead` / `in_sync`.
 - **Bridge-side telemetry (§4.2):** own CPU time, RSS, VRAM held; `/metrics`/health poll per

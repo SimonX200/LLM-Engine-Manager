@@ -22,13 +22,17 @@ call. Introduce `lem-http` as the leaf transport crate and make the §4.6 layeri
 - **`lem-http` crate joins the workspace (§4.6, §18):** routing, auth plumbing, serialisation, WebSocket
   framing, static UI — a handler decodes, calls exactly **one** `lem-core` entry point, encodes. No git,
   no fit math, no store calls in handlers. `axum`/`hyper`/`tower` banned outside it via scoped
-  `deny.toml`; CI enforces (§14).
+  `deny.toml`; CI enforces (§14). It **replaces the [P2](PLAN-02-bridge-v1.md) dev-only harness**
+  (§15 *M2–M3 test transport*, review A1) endpoint-for-endpoint; the harness is deleted here, not kept
+  as a fallback.
 - **Server roles (§4.1):** registry (hosts/engines/models/run records), run/log store index (`redb`,
   §15), scheduler-lite stub (single host, explicit placement only until
   [P7](PLAN-07-allocator-gpu-cpu.md)), push-on-commit + pull-on-connect bundle delivery wired to the P2 transport.
 - **API surface:** the §8 routes as JSON; `if_config_rev` / `if_definition_rev` optimistic concurrency
   on writes (§12.2 preview of the contract); plan/execute split for every mutating action already at
-  core level (working agreements, §14) even before MCP exists.
+  core level (working agreements, §14) even before MCP exists. The API binds **loopback by default**
+  with a configurable CIDR allowlist — tokens/roles arrive in [P8](PLAN-08-tool-registry-mcp.md); the
+  interim posture (single trust domain, §2) is a documented choice, not an implication (review B4).
 - **SPA (§8), core views:** `/` overview, `/engines`, `/engines/{id}` (header shows
   `name · definition · model`, §4.5), `/engines/{id}/live` (log tail + telemetry, follows a run, pause),
   `/engines/{id}/config` (form generated from the definition schema, env table, **pre-commit diff**),
@@ -61,6 +65,10 @@ real load (§13 note).
 3. Handler audit: no domain crate imports a web framework; `cargo tree`-level check in CI (§4.6).
 4. A deliberately diverged bridge cache shows up as `bridge_behind`/`bridge_ahead`, not silence (§4.4).
 5. Restart-apply plan shows drain time + the exact `git revert` command before anything moves (§10, §14).
+6. End-to-end ingest gate in CI: N bridges at the §4.2 5 MB/s budget reach the `redb` index path
+   without loss — the bridge-side budget alone is not the system's (review C5).
+7. The [P2](PLAN-02-bridge-v1.md) kill-server-5-min drill re-run against `lem-http` reproduces its
+   result exactly — harness gone, contract kept (§15, review A1).
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 

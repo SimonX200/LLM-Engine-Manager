@@ -48,6 +48,17 @@ runs on systemd-only hosts and in a single-process `lem up` with no container ru
 - **Mixed fleet is the normal case:** a k3s node and a systemd-only host in one fleet, one allocator,
   one GUI — nothing in §5–§12 reading a kube API (§4.9).
 
+**Manager self-update (review B2):**
+
+- Upgrading `lem-node` / `lem-bridge` / arbiter binaries is a managed rollout, not an SSH habit: the
+  server serves versioned manager artifacts (the `hello{agent_version, build sha256}` of §4.8 is
+  already the reporting channel), a per-host update is a **plan step** with rollback = re-pin the
+  previous hash (§14: no mutating action without a printed rollback).
+- Declared version-skew rule (e.g. agent within N minor versions of the server); an agent outside it
+  registers as `agent_outdated` — refused work, visible state, not silent misbehavior.
+- k3s: the DaemonSet's image tag is the artifact reference; systemd hosts: the agent swaps its binary
+  at a quiesced point, honoring the §4.8 drain rules.
+
 ## Not in this phase
 
 - Secret-handling audit, retention, final install-script hardening → [P13](PLAN-13-hardening-and-docs.md)
@@ -69,6 +80,8 @@ registration. Demo against a **real** fleet (§13 note).
 4. Timer run: fresh VM, no container runtime → working manager (`lem up`) ≤ 30 min.
 5. Re-enrol a reimaged node under the old DNS name: treated as a new identity; old host's reservations expire visibly.
 6. An attempt to run the same engine supervised twice is refused at registration with the mode named.
+7. Manager-self-update drill on one host per shape: bridges land on the new binary, engines
+   undisturbed, and rollback re-pins the previous hash (review B2).
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 

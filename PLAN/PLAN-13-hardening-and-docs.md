@@ -26,9 +26,9 @@ phases wired but did not yet attack — and the promise that a stranger can stan
   under real load; WAL bounded.
 - **Retention & artifact durability (§5.3):** `keep = true` = pinned (never GC'd), others collected
   after `retention_days`; mirroring to `artifact_mirrors` with hash verify on write and read;
-  `artifact_missing` stays visible, never an empty log; **answer Q11** (how many mirror roots, on what
-  media, who is paged when a keep=true hash check fails) and answer **Q15** (raw-series retention
-  window vs 1-min aggregates forever).
+  `artifact_missing` stays visible, never an empty log; **verify the Q11/Q15 decisions made in
+  [P11](PLAN-11-resource-telemetry.md)** are implemented end-to-end (mirror roots, media, alert path,
+  raw-series window) — this phase checks them, it does not make them (review B5).
 - **Drift detection end-to-end (§4.4, §10, §9.2):** diverged bundle cache, inherited-cpuset drift,
   rendered-vs-sent argv — each a named visible state in GUI + API + `lem`, and each with the documented operator action.
 - **Auth hardening (§12.1, §4.8):** human tokens + agent tokens (roles, budgets, expiry, revocation) +
@@ -58,7 +58,8 @@ secrets found nowhere, retention drill proven, revoked token rejected. Demo agai
 
 ## Exit checklist
 
-1. Timed fresh-install run of the one script on each deploy shape (k3s host, systemd host, `lem up`).
+1. Timed fresh-install run of the one script on each deploy shape (k3s host, systemd host, `lem up`) —
+   the same CI drill M12's ≤30-min timer cites, run once (§13, review C3).
 2. Chaos pass over the §4.7 failure matrix with the full stack live (server, arbiter, host, reconnect).
 3. Retention drill: GC runs; a `keep = true` run survives, its mirror verified by hash; a deleted
    primary resolves from mirror; an unrecoverable one shows `artifact_missing`.

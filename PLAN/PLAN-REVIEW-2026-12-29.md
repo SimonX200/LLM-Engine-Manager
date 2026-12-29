@@ -159,6 +159,14 @@ thing.** [PLAN-03](PLAN-03-log-extraction.md) correctly ships a CLI preview; add
 
 ## 6. Recommended action sequence
 
+*Status 2026-12-29 (implemented in the commit following this review):* items **1, 2, 3 (docs part),
+6 (B4 part), 7 done** — §15 gained the *M2–M3 test transport* and *MCP stdio path* rows, §13 M3/M13
+rows clarified, §6 clock discipline, §18 tools.json moved into the store, PLAN-02/04 harness wording,
+PLAN-03 opens with the A2 split spike, PLAN-04 got B4/C5 items, PLAN-11 now *decides* Q11/Q15,
+PLAN-12 owns manager self-update, PLAN-13 verifies instead of deferring.
+**Open, owner needed:** item 4 (Q5 name), item 5 (B1 train cut), item 6 (B3 variant — persist in P7
+vs declare P7–P9 best-effort).
+
 1. **Now (docs-only, one commit):** resolve A1 (dev-harness row), B6 (§13-M3 wording), C1/C3/C4 nits;
    apply B5 edits to [PLAN-11](PLAN-11-resource-telemetry.md)/[PLAN-13](PLAN-13-hardening-and-docs.md).
 2. **Before P2 starts:** A1 folded into [PLAN-02](PLAN-02-bridge-v1.md)/[PLAN-04](PLAN-04-http-api-and-gui.md) scope.

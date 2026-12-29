@@ -590,7 +590,9 @@ Also at ingest: a line-length cap with an explicit `[truncated N bytes]`, a hard
 with rotation, and a **gap marker** — if the reader produced nothing for `heartbeat_s`, emit
 `{"level":"gap","idle_s":N}`, so a silent 40 s during a 55 GiB model load is visible rather than looking like a
 dead log. Every record carries `run_id`, `engine_id` (= the bridge name), `config_rev`, `definition_rev`, `seq`,
-`ingest_ts`, so an exported or committed log still self-describes its provenance.
+`ingest_ts`, so an exported or committed log still self-describes its provenance. **Clock discipline:**
+`ingest_ts` assumes NTP-disciplined hosts (cross-host views from M10 on depend on it); `seq` remains the
+ordering authority when a host's clock lies.
 
 ## 7. Declarative log & metric extraction (requirements 10 + 11)
 
@@ -1052,7 +1054,7 @@ Each milestone maps to a phase file with its own scope and dependencies — see
 | **M0** | Spike: bridge-shaped line reader over a real Strata log, git record for one run (§18) | Every line has `seq` + `ingest_ts`; native timestamps detected purely from a spec file; run record commit links log ↔ config_rev ↔ definition_rev; 400 `\r` updates on one line produce one `seq` with `update` events; `qwen4-eval-a` and `qwen4-eval-b` run side by side on one definition and model with no path, index or status collision |
 | **M1** | Config store: `definition.toml` + `desired.toml`, commit-on-change, revision ids, revert | Edit 3 args + 2 env vars + 1 extraction rule; `git log` explains each change |
 | **M2** | Bridge v1: bundle receive + persist + validate, spawn/supervise/stop, JSONL logs, WAL replay, telemetry | Server offline 5 min: engine unaffected, bridge boots from its persisted bundle, no log loss, replays on reconnect |
-| **M3** | Extraction engine (§7) + preview + re-parse-and-diff | A new `error.oom` regex is authored, previewed, committed and re-run over a past run without touching bridge code; a per-request `mode=` field is extracted as an event and lands in the run record's observed runtime params (§4.10) |
+| **M3** | Extraction engine (§7) + preview + re-parse-and-diff | A new `error.oom` regex is authored, previewed, committed and re-run over a past run without touching bridge code; a per-request `mode=` field is extracted as an event and lands in the run record's observed runtime params (§4.10); *previewed* here means the CLI `extract preview` — the GUI preview pane ships with M4 |
 | **M4** | API + web UI: overview, engine page, live view, config form from schema, deep links | Every view openable by URL and reproducible in a fresh browser |
 | **M5** | Definitions for Strata, llama.cpp, vLLM, generic `exec` | One GUI, four engines, **zero commits touching `src/`**; `exec` needs only a command line plus a schema |
 | **M6** | History: revision graph, diff, run timeline, log search, compare | Answer "which revision first showed the OOM, and what changed since the last one that did not?" |
@@ -1062,7 +1064,7 @@ Each milestone maps to a phase file with its own scope and dependencies — see
 | **M10** | Multi-host (§4.7): per-host arbiter with reserve/commit/release, TTL leases, epoch fencing, host labels, model-path filtering | Two nodes place bridges concurrently with no double-booking; killing the server leaves every engine running and refuses only new placements; a bridge refuses a grant from an arbiter with a stale epoch instead of starting on busy cards |
 | **M11** | Resource telemetry (§9.3): one device sampler per host, process/device/link/socket scopes, multi-axis headroom in the ledger | A bridge page shows its own VRAM and CPU time next to device power, clocks and throttle reasons, PCIe/NVLink throughput and host package power, each labelled with scope and source; a co-located pair is refused or moved because of measured `dram_util`, not because of VRAM alone |
 | **M12** | Deployment targets (§4.8, §4.9): k3s (server, operator, node-agent DaemonSet) **and** systemd hosts **and** single-box `lem up`, with host enrolment | The same bundle starts the same engine on a k3s node and on a systemd-only host; adding a 5th engine is one commit and zero new k8s objects; a machine with no container runtime reaches a working manager in ≤ 30 min; `supervision` is declared, and a doubly-supervised or unsupervised engine is refused at registration |
-| **M13** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
+| **M13** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min (the same timed CI drill as M12's — run once, cited in both) |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
 
@@ -1172,6 +1174,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 | Parameter scopes | Three, declared per entry: `arg`, `env`, `request` — with a per-engine `delivery` for the last one, including the honest "recorded, never set" modes (`caller_supplied`, `delegate`) | The qwen4 `mode` moves decode from 109 to 585 tok/s and exists only on the request path, owned by a wrapper that is the child's direct parent. Pretending parameters live in argv and env only would make such a run unattributable (§4.10) |
 | No inference proxy | The manager stays out of the request path (v1). Per-request values are set only through a control channel, or on requests the manager itself issues as a client (§4.10); everything else is observed | Becoming a proxy buys control nobody asked for, adds a latency hop and a failure mode to production inference, and would fork the truth about a request away from the engine's own log (§4.10) |
 | Request vocabulary | One canonical name per concept (`max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `stop`, `grammar`, `reasoning_effort`), mapped per engine to its own spelling and shape | No OpenAI field exists for engine-internal decoding, and every engine spells its extensions differently; a GUI and a tuner need one vocabulary, with the native name visible beside it (§4.10) |
+| M2–M3 test transport | A **dev-only loopback harness** — authenticated socket, JSONL frames — stands in for the server until `lem-http` lands at M4; never shipped, deleted endpoint-for-endpoint by M4 | M2's acceptance needs a server that can *go offline* before the HTTP crate exists, and §4.6 keeps WS framing inside `lem-http` — the harness keeps that ordering true instead of quietly moving M4 earlier (review A1) |
+| MCP stdio path | `lem mcp` (stdio) reaches the core entry point **in-process** on the same machine (M0: `lem-store`); the HTTP facade is the remote door — §12's “facade over the API” governs remote access | One rule resolves the §12-vs-§18 ambiguity: M0's direct-to-store shim is not a deviation, it is the local case of the rule (review C2) |
 
 ## 16. Open questions
 
@@ -1227,9 +1231,9 @@ m0-spike/
 │   ├── lem-bridge/          # line reader, timestamping, bundle cache, supervise + restart
 │   ├── lem-registry/        # the tool registry: one table → CLI help, tools.json, MCP tools/list
 │   └── lem-store/           # git + artifact access, shared by CLI and `lem mcp` so M0 cannot drift by design
-├── interface/
-│   └── tools.json           # committed rendering of the registry (§12.5)
 ├── store/                   # `git init` here; ignored by the source repo (note below)
+│   ├── interface/
+│   │   └── tools.json       # committed rendering of the registry (§5, §12.5)
 │   ├── definitions/strata/
 │   │   ├── definition.toml
 │   │   └── extract.toml

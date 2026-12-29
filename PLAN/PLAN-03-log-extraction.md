@@ -20,6 +20,13 @@ tolerable in practice.
 
 ## Scope
 
+- **Day one — the split spike (review A2):** verify `regex-lite`'s capture-group support against the
+  pinned version and pin the **bridge/server rule-block split** — candidate: bridge = `[timestamp]`
+  detection, `[level]`, `[error]`, `[noise]`, `[redact]`; server = `[field]`, `[metric]`, `[event]`,
+  `observed_as` capture. The outcome goes into §7 (the split table) and §15 (regex-engine row)
+  **before** the engine work: today §7's “cheap subset” in the bridge and §13-M7's bridge-side
+  `model_loaded` capture are only compatible by accident. If regex-lite cannot capture, either move
+  the block server-side or ship full `regex` in the bridge and re-measure the §4.2 `< 15 MB` budget.
 - **Rule engine (§7):** `[timestamp]`, `[level]` (+ `value_map`), `[field]` (regex groups, `key_value`,
   `json_path`), `[error]` (`any_of`/`unless`/`require_level`/`sticky_s` traceback folding), `[event]`,
   `[metric]` (regex capture + `metrics_format = "prometheus"` with `select`), `[noise]`
@@ -63,6 +70,8 @@ observed runtime params (§4.10). Demo against a **real** engine (§13 note).
 3. `cargo deny` still green in both bridge and server trees (§14 no-backtracking rule).
 4. A run whose engine prints nothing parseable still yields a full timestamped searchable log (coverage floor).
 5. Redaction verified end-to-end: a planted secret appears in no artifact, no status frame, no preview (§4.4).
+6. The A2 split table + the §15 row are committed **before** the rest of the phase lands, and
+   `model_loaded` capture works wherever the split assigns it to the bridge (§13-M7 dependency).
 
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 

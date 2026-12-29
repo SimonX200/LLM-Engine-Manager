@@ -45,8 +45,10 @@ scope and source, and multi-axis headroom so the packer stops pretending VRAM is
 
 ## Not in this phase
 
-- Retention policy for raw series and mirror roots (Q11/Q15 land at [P13](PLAN-13-hardening-and-docs.md));
-  this phase stores per §9.3 defaults and keeps the knobs declarable.
+- **Retention is decided *here*, not deferred (review B5):** Q15 (raw-series window vs. 1-minute
+  aggregates forever) and Q11 (mirror-root count/media, paging on a failed `keep = true` hash check,
+  logs **and** series) shape the storage this phase builds — record both into §15;
+  [P13](PLAN-13-hardening-and-docs.md) only verifies them.
 - Detecting foreign exclusive readers (`dcgm-exporter`, device plugin, Q14) beyond graceful degrade —
   decide here what v1 does, implement at most detection + degrade.
 
@@ -68,8 +70,10 @@ host (§13 note).
 ## Open questions this phase should settle ([§16](PLAN.md#16-open-questions))
 
 - **Q14** counter contention with `dcgm-exporter`/device plugin — detect & degrade vs refuse to sample.
-- **Q15** series retention (1-min aggregates forever + raw for `keep = true`? shorter raw window?).
-- **Q11** artifact durability now applies to series artifacts too → decision finalizes at [P13](PLAN-13-hardening-and-docs.md).
+- **Q15** series retention — **decide here** (it is this phase's storage layout): 1-min aggregates
+  forever + raw for `keep = true`, or a shorter raw window (§9.3 "Volume").
+- **Q11** artifact durability — **decide here** for series *and* logs (P13 verifies): mirror roots,
+  media, who is paged when a `keep = true` hash check fails (§5.3).
 
 ## What later phases take from here
 
