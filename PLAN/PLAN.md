@@ -2,6 +2,10 @@
 
 Status: **design, pre-implementation** · 2026-12-23 · English · working title `lem` (rename welcome)
 
+Implementation is cut into 13 phases ([§13.1](#131-phase-plan)), one file per phase
+(`PLAN-01-…` … `PLAN-13-…`). The phase files are working scopes with explicit dependencies and
+acceptance; **this document remains the single spec** — on any conflict, the sections it references win.
+
 ## 1. Goal
 
 Turn the Strata-specific server/runtime layer into a **generic manager for arbitrary LLM engines**.
@@ -1039,6 +1043,9 @@ Two properties worth stating on their own:
 
 ## 13. Milestones
 
+Each milestone maps to a phase file with its own scope and dependencies — see
+[§13.1](#131-phase-plan); M0 and M1 are executed together as Phase 1, every other milestone is one phase.
+
 | # | Deliverable | Acceptance |
 | --- | --- | --- |
 | **M0** | Spike: bridge-shaped line reader over a real Strata log, git record for one run (§18) | Every line has `seq` + `ingest_ts`; native timestamps detected purely from a spec file; run record commit links log ↔ config_rev ↔ definition_rev; 400 `\r` updates on one line produce one `seq` with `update` events; `qwen4-eval-a` and `qwen4-eval-b` run side by side on one definition and model with no path, index or status collision |
@@ -1057,6 +1064,64 @@ Two properties worth stating on their own:
 | **M13** | Hardening: secret handling, log caps + rotation, retention, drift detection, auth tokens (human + agent), docs | Fresh machine → working manager in one script, ≤ 30 min |
 
 Each milestone ends with a demo against a **real** engine under real load, not a mock.
+
+### 13.1 Phase plan
+
+The milestones are executed as 13 phases, one file each. A phase file states its scope, what it takes
+from earlier phases, what later phases take from it, its acceptance, and an exit checklist — the edges
+below are written **on both ends**: here once in full, and in every phase file as its own
+`Depends on` / `Required by` links back to this index and across to the other phase files.
+
+| # | Phase file | Milestone | Depends on (hard) | Needed by (direct) |
+| --- | --- | --- | --- | --- |
+| P1 | [PLAN-01 · Spike & config store](PLAN-01-spike-and-config-store.md) | M0 + M1 | — | [P2](PLAN-02-bridge-v1.md), [P3](PLAN-03-log-extraction.md), [P8](PLAN-08-tool-registry-mcp.md) |
+| P2 | [PLAN-02 · Bridge v1](PLAN-02-bridge-v1.md) | M2 | [P1](PLAN-01-spike-and-config-store.md) | [P3](PLAN-03-log-extraction.md), [P4](PLAN-04-http-api-and-gui.md), [P7](PLAN-07-allocator-gpu-cpu.md), [P10](PLAN-10-multi-host-arbiter.md), [P12](PLAN-12-deployment-targets.md) |
+| P3 | [PLAN-03 · Log & metric extraction](PLAN-03-log-extraction.md) | M3 | [P1](PLAN-01-spike-and-config-store.md), [P2](PLAN-02-bridge-v1.md) | [P4](PLAN-04-http-api-and-gui.md), [P6](PLAN-06-history-and-search.md), [P8](PLAN-08-tool-registry-mcp.md), [P9](PLAN-09-auto-tune.md), [P11](PLAN-11-resource-telemetry.md) |
+| P4 | [PLAN-04 · HTTP API & GUI](PLAN-04-http-api-and-gui.md) | M4 | [P1](PLAN-01-spike-and-config-store.md), [P2](PLAN-02-bridge-v1.md), [P3](PLAN-03-log-extraction.md) | [P5](PLAN-05-engine-definitions.md), [P6](PLAN-06-history-and-search.md), [P7](PLAN-07-allocator-gpu-cpu.md), [P8](PLAN-08-tool-registry-mcp.md), [P9](PLAN-09-auto-tune.md), [P10](PLAN-10-multi-host-arbiter.md), [P12](PLAN-12-deployment-targets.md) |
+| P5 | [PLAN-05 · Engine definitions](PLAN-05-engine-definitions.md) | M5 | [P4](PLAN-04-http-api-and-gui.md) | [P8](PLAN-08-tool-registry-mcp.md), [P9](PLAN-09-auto-tune.md), [P13](PLAN-13-hardening-and-docs.md) |
+| P6 | [PLAN-06 · History, diff & search](PLAN-06-history-and-search.md) | M6 | [P4](PLAN-04-http-api-and-gui.md), [P3](PLAN-03-log-extraction.md) | [P8](PLAN-08-tool-registry-mcp.md), [P9](PLAN-09-auto-tune.md), [P13](PLAN-13-hardening-and-docs.md) |
+| P7 | [PLAN-07 · Allocator: GPU, CPU, SMT](PLAN-07-allocator-gpu-cpu.md) | M7 | [P4](PLAN-04-http-api-and-gui.md), [P2](PLAN-02-bridge-v1.md) | [P9](PLAN-09-auto-tune.md), [P10](PLAN-10-multi-host-arbiter.md), [P11](PLAN-11-resource-telemetry.md), [P12](PLAN-12-deployment-targets.md) (soft) |
+| P8 | [PLAN-08 · Tool registry & MCP](PLAN-08-tool-registry-mcp.md) | M8 | [P1](PLAN-01-spike-and-config-store.md) (registry seed), [P4](PLAN-04-http-api-and-gui.md), [P5](PLAN-05-engine-definitions.md), [P6](PLAN-06-history-and-search.md) | [P9](PLAN-09-auto-tune.md) |
+| P9 | [PLAN-09 · Auto-tune jobs](PLAN-09-auto-tune.md) | M9 | [P7](PLAN-07-allocator-gpu-cpu.md), [P8](PLAN-08-tool-registry-mcp.md), [P3](PLAN-03-log-extraction.md), [P5](PLAN-05-engine-definitions.md), [P6](PLAN-06-history-and-search.md) | [P13](PLAN-13-hardening-and-docs.md) |
+| P10 | [PLAN-10 · Multi-host arbiter](PLAN-10-multi-host-arbiter.md) | M10 | [P7](PLAN-07-allocator-gpu-cpu.md), [P2](PLAN-02-bridge-v1.md), [P4](PLAN-04-http-api-and-gui.md) | [P11](PLAN-11-resource-telemetry.md), [P12](PLAN-12-deployment-targets.md), [P13](PLAN-13-hardening-and-docs.md) |
+| P11 | [PLAN-11 · Resource telemetry](PLAN-11-resource-telemetry.md) | M11 | [P10](PLAN-10-multi-host-arbiter.md), [P7](PLAN-07-allocator-gpu-cpu.md), [P3](PLAN-03-log-extraction.md), [P4](PLAN-04-http-api-and-gui.md) | [P12](PLAN-12-deployment-targets.md), [P13](PLAN-13-hardening-and-docs.md) |
+| P12 | [PLAN-12 · Deployment targets](PLAN-12-deployment-targets.md) | M12 | [P10](PLAN-10-multi-host-arbiter.md), [P11](PLAN-11-resource-telemetry.md), [P2](PLAN-02-bridge-v1.md), [P4](PLAN-04-http-api-and-gui.md) | [P13](PLAN-13-hardening-and-docs.md) |
+| P13 | [PLAN-13 · Hardening & docs](PLAN-13-hardening-and-docs.md) | M13 | all of P1–P12 | — |
+
+```mermaid
+graph LR
+  P1[P1 spike+store] --> P2[P2 bridge v1] --> P3[P3 extraction] --> P4[P4 API+GUI]
+  P4 --> P5[P5 definitions]
+  P4 --> P6[P6 history+search]
+  P4 --> P7[P7 allocator]
+  P5 --> P8[P8 registry+MCP]
+  P6 --> P8
+  P7 --> P9[P9 auto-tune]
+  P8 --> P9
+  P7 --> P10[P10 arbiter]
+  P10 --> P11[P11 telemetry]
+  P11 --> P12[P12 deployment]
+  P9 --> P13[P13 hardening]
+  P12 --> P13
+```
+
+How to read the order:
+
+- **The table and the phase files are the contract; the diagram shows the load-bearing edges only**
+  (e.g. P3→P9 and the P1→P8 registry-seed edge are in the table but not drawn).
+- **Canonical order is P1 → P13 in number order; the DAG is what binds.** Where they disagree, the edges win.
+- **Parallel windows:** after [P4](PLAN-04-http-api-and-gui.md), phases P5, P6 and P7 touch different
+crates and can run in parallel. [P8](PLAN-08-tool-registry-mcp.md) waits for P5 **and** P6 because its
+acceptance asks real questions about real engines' real history.
+  [P11](PLAN-11-resource-telemetry.md) cannot start before [P10](PLAN-10-multi-host-arbiter.md)
+  (the arbiter is the one device sampler), and
+  [P12](PLAN-12-deployment-targets.md) only after both.
+- **Soft edges** (marked in the table) are review-time constraints, not start blockers — e.g. the
+  [P12](PLAN-12-deployment-targets.md) supervisors must not fight the
+  [P7](PLAN-07-allocator-gpu-cpu.md) applied masks, but P12 can begin while that is only known.
+- Every phase ends with its §13 demo (real engine, real load) before a dependent phase starts on top of it.
+- Crate joins follow §18/§4.6: `lem-http` enters at [P4](PLAN-04-http-api-and-gui.md),
+  `lem-arbiter` at [P10](PLAN-10-multi-host-arbiter.md).
 
 ## 14. Working agreements
 
@@ -1132,7 +1197,8 @@ Settled so M0 can start on Monday. Reversing one of these is a plan change with 
 
 ## 17. First concrete step
 
-M0, one afternoon, no scaffolding. The directory the spike lives in is sketched in §18 — it is deliberately not
+[M0](PLAN-01-spike-and-config-store.md) — scoped as Phase 1 together with M1 — one afternoon, no
+scaffolding. The directory the spike lives in is sketched in §18 — it is deliberately not
 scaffolding, just the few paths the checks below touch.
 
 1. Take one existing deployment config (`strata-<model>.json`) and its `.log`.

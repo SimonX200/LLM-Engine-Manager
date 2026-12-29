@@ -1,7 +1,8 @@
 # LLM Engine Manager
 
 > **Preliminary / work in progress.** This repository currently contains the plan, not the code.
-> See [PLAN.md](PLAN.md) for the design, data model and milestones.
+> See [PLAN/PLAN.md](PLAN/PLAN.md) for the design, data model and milestones, and the phase files
+> `PLAN-01…PLAN-13` next to it for the implementation breakdown.
 
 Run, configure, watch and **remember** any local LLM engine — llama.cpp, Strata, vLLM, SGLang,
 Ollama, TensorRT-LLM, or a shell script you wrote yourself. **Without writing a line of code for it.**
@@ -359,7 +360,8 @@ takes as `bridge`. Engine type and model appear in the page header beside it, ne
 
 ## Status
 
-Pre-implementation. Scope, data model and milestones are in [PLAN.md](PLAN.md).
+Pre-implementation. Scope, data model and milestones are in [PLAN/PLAN.md](PLAN/PLAN.md), cut into
+13 phases ([PLAN/§13.1](PLAN/PLAN.md#131-phase-plan)).
 M0 is the spike that validates three things at once: the log-timestamping model, the git-bound run record, and
 whether a purely declarative extraction spec really is enough to parse a real engine's output.
 
@@ -383,7 +385,9 @@ whether a purely declarative extraction spec really is enough to parse a real en
 ```
 LLM-Engine-Manager/
 ├── README.md      you are here
-└── PLAN.md        design, data model, milestones, open questions
+└── PLAN/
+    ├── PLAN.md                design, data model, milestones, open questions (the spec)
+    └── PLAN-01…PLAN-13.md     one file per implementation phase, linked to and from PLAN.md
 ```
 
 ## License
