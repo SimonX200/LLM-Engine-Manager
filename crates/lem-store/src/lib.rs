@@ -704,14 +704,18 @@ mod tests {
         let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if let Ok(rd) = std::fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.to_string_lossy().ends_with(suffix) {
-                        out.push(p);
-                    }
+            let rd = std::fs::read_dir(&d).unwrap_or_else(|err| {
+                panic!("files_with_suffix fail-closed: read_dir {d:?} failed: {err}")
+            });
+            for e in rd {
+                let e = e.unwrap_or_else(|err| {
+                    panic!("files_with_suffix fail-closed: read_dir entry in {d:?} failed: {err}")
+                });
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.to_string_lossy().ends_with(suffix) {
+                    out.push(p);
                 }
             }
         }
@@ -723,12 +727,23 @@ mod tests {
         let tmp = TempDir::new("artifact");
         let dir = tmp.path().join("artifacts");
         let content = b"hello world\n";
+        // Independently precomputed sha256 digests (not a self-comparison against sha256_hex).
+        const CONTENT_SHA: &str =
+            "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447";
+        const OTHER_SHA: &str =
+            "94b306c8e7bf7f836da506b6c80297ecfead0481e6fe11086d8433d304a129eb";
+        const THIRD_SHA: &str =
+            "871165e79bcfc40e364891aa6d990751841aa3cd111ed65f730fd07a15a06287";
         let sha = sha256_hex(content);
-        assert_eq!(sha, sha256_hex(content));
+        assert_eq!(
+            sha, CONTENT_SHA,
+            "sha256_hex must match the independently precomputed digest"
+        );
         let p = artifact_path(&dir, &sha);
 
-        // An artifact path is content-addressed, so pre-existing bytes at that path are never
-        // rewritten: put_artifact sees the path exists and returns the hash untouched.
+        // current-behavior pin; byte-verification self-heal = P13 hardening candidate
+        // put_artifact does not rewrite existing bytes: the content-addressed path exists, so
+        // it returns the hash untouched even if the on-disk bytes are garbage.
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         let garbage = b"pre-existing-bytes-not-the-hash";
         std::fs::write(&p, garbage).unwrap();
@@ -746,7 +761,10 @@ mod tests {
         // Different content derives a DIFFERENT path; it can never be written under sha's path.
         let other = b"different content\n";
         let sha2 = put_artifact(&dir, other).unwrap();
-        assert_eq!(sha2, sha256_hex(other));
+        assert_eq!(
+            sha2, OTHER_SHA,
+            "different content must land at its independently precomputed sha"
+        );
         assert_ne!(sha2, sha, "different content ⇒ different content-addressed name");
         assert_eq!(std::fs::read(artifact_path(&dir, &sha2)).unwrap(), other);
         assert_eq!(
@@ -758,7 +776,10 @@ mod tests {
         // Fresh publish is atomic and leaves no .tmp residue; bytes match hash.
         let third = b"fresh publish\n";
         let sha3 = put_artifact(&dir, third).unwrap();
-        assert_eq!(sha3, sha256_hex(third));
+        assert_eq!(
+            sha3, THIRD_SHA,
+            "fresh publish must match its independently precomputed sha"
+        );
         assert_eq!(std::fs::read(artifact_path(&dir, &sha3)).unwrap(), third);
         let tmp_files = files_with_suffix(&dir, ".tmp");
         assert!(tmp_files.is_empty(), "artifact store left .tmp residue: {tmp_files:?}");

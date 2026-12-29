@@ -61,20 +61,51 @@ for line in txt.splitlines():
 assert rows, "cargo test produced no 'test result:' lines"
 bad = [r for r in rows if r[1] != "ok" or r[3] != 0]
 assert not bad, f"failing test harnesses: {bad}"
+# Per-harness exact expected pins covering all 11 cargo-test harness rows (7 test binaries +
+# 4 Doc-tests rows). Update when adding tests deliberately; drift fails loudly naming the harness.
+EXPECTED = {
+    "lem": 3,           # bin unit tests crates/lem/src/main.rs
+    "cli": 10,          # crates/lem/tests/cli.rs
+    "mcp": 6,           # crates/lem/tests/mcp.rs
+    "lem_bridge": 14,   # crates/lem-bridge/src/lib.rs
+    "lem_proto": 5,     # crates/lem-proto/src/lib.rs
+    "lem_registry": 9,  # crates/lem-registry/src/lib.rs
+    "lem_store": 10,    # crates/lem-store/src/lib.rs
+    "Doc-tests lem_bridge": 0,
+    "Doc-tests lem_proto": 0,
+    "Doc-tests lem_registry": 0,
+    "Doc-tests lem_store": 0,
+}
+seen = {}
 for name, status, passed_h, failed_h, ignored_h in rows:
-    print(f"  harness {name}: {passed_h} passed, {failed_h} failed, {ignored_h} ignored")
+    assert name in EXPECTED, (
+        f"unexpected cargo-test harness row {name!r} (update EXPECTED when adding tests deliberately)"
+    )
+    seen.setdefault(name, []).append((status, passed_h, failed_h, ignored_h))
+for name in sorted(EXPECTED):
+    assert name in seen, f"expected harness row {name!r} missing from cargo test output"
+    entries = seen[name]
+    assert len(entries) == 1, f"harness {name!r} produced multiple test-result rows: {entries}"
+    status, passed_h, failed_h, ignored_h = entries[0]
+    assert status == "ok" and failed_h == 0 and ignored_h == 0, (
+        f"harness {name!r} not clean: status={status} failed={failed_h} ignored={ignored_h}"
+    )
+    want = EXPECTED[name]
+    assert passed_h == want, (
+        f"harness {name!r}: expected exactly {want} passed tests, got {passed_h} "
+        "(update EXPECTED when adding tests deliberately)"
+    )
+    print(f"  harness {name}: {passed_h} passed == expected {want}, {failed_h} failed, {ignored_h} ignored")
 passed = sum(r[2] for r in rows)
 ignored = sum(r[4] for r in rows)
 assert ignored == 0, f"ignored tests must stay 0, got {ignored} ignored across harnesses"
-# Floor = 48: the P1 test baseline (3 lem + 5 cli + 6 mcp + 13 bridge + 5 proto + 9 registry
-# + 7 store). The floor pins existing coverage; new tests must raise the actual count, and
-# deleting tests must never silently pass.
-assert passed >= 48, f"test-count floor 48 (P1 baseline of 48 tests), got {passed}"
-assert any(r[2] > 0 for r in rows), "no tests actually ran"
-print(f"cargo test: {passed} passed across {len(rows)} harnesses ({ignored} ignored, floor 48)")
+assert passed == sum(EXPECTED.values()), (
+    f"total passed {passed} != per-harness expected total {sum(EXPECTED.values())}"
+)
+print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored)")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: >=48 passed floor, 0 failed, 0 ignored (per-harness counts printed)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 57 passed), 0 failed, 0 ignored"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
@@ -85,12 +116,27 @@ fi
 if ! python3 - store <<'EOF'
 import hashlib, re, subprocess, sys
 store = sys.argv[1]
+def check_lem_date(msg, label):
+    ts_lines = re.findall(r"^Lem-Date: (.*)$", msg, re.M)
+    assert len(ts_lines) == 1, f"{label}: expected exactly one Lem-Date trailer, got {len(ts_lines)}\n{msg}"
+    ts = ts_lines[0]
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z", ts)
+    assert m, f"{label}: Lem-Date not RFC3339-ms YYYY-MM-DDTHH:MM:SS.mmmZ: {ts!r}\n{msg}"
+    y, mo, day, hh, mi, ss, ms = (int(g) for g in m.groups())
+    assert 2025 <= y <= 2100, f"{label}: Lem-Date year outside 2025..2100: {ts!r}"
+    assert 1 <= mo <= 12, f"{label}: Lem-Date month outside 01..12: {ts!r}"
+    assert 1 <= day <= 31, f"{label}: Lem-Date day outside 01..31: {ts!r}"
+    assert 0 <= hh <= 23, f"{label}: Lem-Date hour outside 00..23: {ts!r}"
+    assert 0 <= mi <= 59, f"{label}: Lem-Date minute outside 00..59: {ts!r}"
+    assert 0 <= ss <= 59, f"{label}: Lem-Date second outside 00..59: {ts!r}"
+    assert 0 <= ms <= 999, f"{label}: Lem-Date millis outside 000..999: {ts!r}"
+    return ts
 msg = subprocess.check_output(["git", "-C", store, "log", "-1", "--format=%s%n%n%b"]).decode()
 assert msg.splitlines()[0] == "definition: strata updated", msg.splitlines()[0]
 assert "actor: cli:operator" in msg, msg
 assert "reason: M0 seed" in msg, msg
 assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), msg
-assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), msg
+check_lem_date(msg, "definition commit")
 for rel in ("definitions/strata/definition.toml", "definitions/strata/extract.toml"):
     blob = subprocess.check_output(["git", "-C", store, "show", "HEAD:" + rel])
     rev = hashlib.sha256(blob).hexdigest()[:16]
@@ -111,6 +157,21 @@ fi
 if ! python3 - "$WORK/render-commit.json" store <<'EOF'
 import hashlib, json, re, subprocess, sys
 render_json, store = sys.argv[1:3]
+def check_lem_date(msg, label):
+    ts_lines = re.findall(r"^Lem-Date: (.*)$", msg, re.M)
+    assert len(ts_lines) == 1, f"{label}: expected exactly one Lem-Date trailer, got {len(ts_lines)}\n{msg}"
+    ts = ts_lines[0]
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z", ts)
+    assert m, f"{label}: Lem-Date not RFC3339-ms YYYY-MM-DDTHH:MM:SS.mmmZ: {ts!r}\n{msg}"
+    y, mo, day, hh, mi, ss, ms = (int(g) for g in m.groups())
+    assert 2025 <= y <= 2100, f"{label}: Lem-Date year outside 2025..2100: {ts!r}"
+    assert 1 <= mo <= 12, f"{label}: Lem-Date month outside 01..12: {ts!r}"
+    assert 1 <= day <= 31, f"{label}: Lem-Date day outside 01..31: {ts!r}"
+    assert 0 <= hh <= 23, f"{label}: Lem-Date hour outside 00..23: {ts!r}"
+    assert 0 <= mi <= 59, f"{label}: Lem-Date minute outside 00..59: {ts!r}"
+    assert 0 <= ss <= 59, f"{label}: Lem-Date second outside 00..59: {ts!r}"
+    assert 0 <= ms <= 999, f"{label}: Lem-Date millis outside 000..999: {ts!r}"
+    return ts
 out = json.load(open(render_json, encoding="utf-8"))
 assert set(out.keys()) == {"interface", "path", "commit", "revision"}, sorted(out.keys())
 assert out["interface"] == "interface/tools.json", out
@@ -124,7 +185,7 @@ assert msg.splitlines()[0] == "interface: tools.json rendering (§5)", msg.split
 assert "actor: cli:operator" in msg, msg
 assert "reason: M0 interface rendering" in msg, msg
 assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), msg
-assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), msg
+check_lem_date(msg, "interface commit")
 blob = subprocess.check_output(["git", "-C", store, "show", "HEAD:interface/tools.json"])
 rev = hashlib.sha256(blob).hexdigest()[:16]
 assert out["revision"] == rev, f"printed revision {out['revision']} != sha256(blob)[:16] {rev}"
@@ -189,7 +250,7 @@ c64=$(printf 'c%.0s' {1..64}) || die "64-char probe name construction"
 [ "${#c64}" -eq 64 ] || die "64-char probe name construction"
 len63=$(printf 'a'; printf 'b%.0s' {1..62}) || die "63-char probe name construction"
 [ "${#len63}" -eq 63 ] || die "63-char probe name construction"
-for bad in list new tune run push set tools mcp help AB -ab a "$c64"; do
+for bad in list new tune run push set tools mcp help AB -ab .ab _ab a "$c64"; do
   reject_bad_name "$bad"
 done
 
@@ -211,9 +272,10 @@ accept_slug() {
 }
 accept_slug smoke-ok-1
 accept_slug ab
+accept_slug 9z
 accept_slug "$len63"
 accept_slug a.b_c-d
-ok "§4.5 slug loop: reserved list/new/tune + CLI verbs run/push/set/tools/mcp/help, len1/len64/leading-dash/uppercase refused rc=2 with reason & no config; accepted boundaries ab(len2), len63, a.b_c-d (+smoke-ok-1) persisted & committed"
+ok "§4.5 slug loop: reserved list/new/tune + CLI verbs run/push/set/tools/mcp/help, len1/len64/leading-dash/leading-dot/leading-underscore/uppercase refused rc=2 with reason & no config; accepted boundaries ab(len2), 9z(digit-first), len63, a.b_c-d (+smoke-ok-1) persisted & committed"
 
 echo "== 3. M1: 3 arg edits + 2 env edits + 1 extraction rule — six mutations, one commit each =="
 if ! base_before=$(git -C store rev-parse HEAD); then die "rev-parse HEAD before M1"; fi
@@ -250,6 +312,21 @@ if ! EXTRACT_COMMIT=$(git -C store rev-parse HEAD); then die "rev-parse extract 
 if ! python3 - store "$base_before" <<'EOF'
 import hashlib, re, subprocess, sys
 store, base_before = sys.argv[1], sys.argv[2]
+def check_lem_date(msg, label):
+    ts_lines = re.findall(r"^Lem-Date: (.*)$", msg, re.M)
+    assert len(ts_lines) == 1, f"{label}: expected exactly one Lem-Date trailer, got {len(ts_lines)}\n{msg}"
+    ts = ts_lines[0]
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z", ts)
+    assert m, f"{label}: Lem-Date not RFC3339-ms YYYY-MM-DDTHH:MM:SS.mmmZ: {ts!r}\n{msg}"
+    y, mo, day, hh, mi, ss, ms = (int(g) for g in m.groups())
+    assert 2025 <= y <= 2100, f"{label}: Lem-Date year outside 2025..2100: {ts!r}"
+    assert 1 <= mo <= 12, f"{label}: Lem-Date month outside 01..12: {ts!r}"
+    assert 1 <= day <= 31, f"{label}: Lem-Date day outside 01..31: {ts!r}"
+    assert 0 <= hh <= 23, f"{label}: Lem-Date hour outside 00..23: {ts!r}"
+    assert 0 <= mi <= 59, f"{label}: Lem-Date minute outside 00..59: {ts!r}"
+    assert 0 <= ss <= 59, f"{label}: Lem-Date second outside 00..59: {ts!r}"
+    assert 0 <= ms <= 999, f"{label}: Lem-Date millis outside 000..999: {ts!r}"
+    return ts
 commits = subprocess.check_output(
     ["git", "-C", store, "rev-list", "--reverse", f"{base_before}..HEAD"]
 ).decode().split()
@@ -269,7 +346,7 @@ for sha, (subj, reason) in zip(commits, expected):
     assert "actor: cli:operator" in msg, f"{sha}: missing actor line\n{msg}"
     assert f"reason: {reason}" in msg, f"{sha}: missing reason {reason!r}\n{msg}"
     assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), f"{sha}: missing Lem-Actor\n{msg}"
-    assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), f"{sha}: missing Lem-Date\n{msg}"
+    check_lem_date(msg, f"{sha} ({subj})")
     revs = re.findall(r"^Lem-Revision: ([0-9a-f]{16})$", msg, re.M)
     files = subprocess.check_output(
         ["git", "-C", store, "diff-tree", "--no-commit-id", "--name-only", "-r", sha]
@@ -590,6 +667,21 @@ if ! python3 - "$F_A" store/bridges/qwen4-eval-a/history/index.jsonl \
     store/bridges/qwen4-eval-a/desired.toml store/definitions/strata/definition.toml store <<'EOF'
 import hashlib, json, re, subprocess, sys
 F_A, idx_path, desired_path, def_path, store = sys.argv[1:6]
+def check_lem_date(msg, label):
+    ts_lines = re.findall(r"^Lem-Date: (.*)$", msg, re.M)
+    assert len(ts_lines) == 1, f"{label}: expected exactly one Lem-Date trailer, got {len(ts_lines)}\n{msg}"
+    ts = ts_lines[0]
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z", ts)
+    assert m, f"{label}: Lem-Date not RFC3339-ms YYYY-MM-DDTHH:MM:SS.mmmZ: {ts!r}\n{msg}"
+    y, mo, day, hh, mi, ss, ms = (int(g) for g in m.groups())
+    assert 2025 <= y <= 2100, f"{label}: Lem-Date year outside 2025..2100: {ts!r}"
+    assert 1 <= mo <= 12, f"{label}: Lem-Date month outside 01..12: {ts!r}"
+    assert 1 <= day <= 31, f"{label}: Lem-Date day outside 01..31: {ts!r}"
+    assert 0 <= hh <= 23, f"{label}: Lem-Date hour outside 00..23: {ts!r}"
+    assert 0 <= mi <= 59, f"{label}: Lem-Date minute outside 00..59: {ts!r}"
+    assert 0 <= ss <= 59, f"{label}: Lem-Date second outside 00..59: {ts!r}"
+    assert 0 <= ms <= 999, f"{label}: Lem-Date millis outside 000..999: {ts!r}"
+    return ts
 lines = [json.loads(l) for l in open(idx_path, encoding="utf-8") if l.strip()]
 opens = [l for l in lines if l["kind"] == "open"]
 closes = [l for l in lines if l["kind"] == "close"]
@@ -645,7 +737,7 @@ assert msg.splitlines()[0].startswith(f"run {run_id}:"), msg
 assert "actor: cli:operator" in msg, msg
 assert "reason: M0 run a" in msg, msg
 assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), msg
-assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), msg
+check_lem_date(msg, f"run {run_id}")
 idx_rev = hashlib.sha256(open(idx_path, "rb").read()).hexdigest()[:16]
 meta_rev = hashlib.sha256(open(meta_path, "rb").read()).hexdigest()[:16]
 assert f"Lem-Revision: {idx_rev}" in msg, "index revision trailer missing"
@@ -664,6 +756,22 @@ ok "M0: run record exact cross-links — open config_rev/definition_rev, close a
 if ! python3 - "$F_A" "$F_B" store "$WORK/push-qwen4-eval-a.json" "$WORK/push-qwen4-eval-b.json" <<'EOF'
 import hashlib, json, os, re, subprocess, sys
 F_A, F_B, store, push_a_json, push_b_json = sys.argv[1:6]
+
+def check_lem_date(msg, label):
+    ts_lines = re.findall(r"^Lem-Date: (.*)$", msg, re.M)
+    assert len(ts_lines) == 1, f"{label}: expected exactly one Lem-Date trailer, got {len(ts_lines)}\n{msg}"
+    ts = ts_lines[0]
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z", ts)
+    assert m, f"{label}: Lem-Date not RFC3339-ms YYYY-MM-DDTHH:MM:SS.mmmZ: {ts!r}\n{msg}"
+    y, mo, day, hh, mi, ss, ms = (int(g) for g in m.groups())
+    assert 2025 <= y <= 2100, f"{label}: Lem-Date year outside 2025..2100: {ts!r}"
+    assert 1 <= mo <= 12, f"{label}: Lem-Date month outside 01..12: {ts!r}"
+    assert 1 <= day <= 31, f"{label}: Lem-Date day outside 01..31: {ts!r}"
+    assert 0 <= hh <= 23, f"{label}: Lem-Date hour outside 00..23: {ts!r}"
+    assert 0 <= mi <= 59, f"{label}: Lem-Date minute outside 00..59: {ts!r}"
+    assert 0 <= ss <= 59, f"{label}: Lem-Date second outside 00..59: {ts!r}"
+    assert 0 <= ms <= 999, f"{label}: Lem-Date millis outside 000..999: {ts!r}"
+    return ts
 
 def index(bridge):
     p = f"{store}/bridges/{bridge}/history/index.jsonl"
@@ -715,7 +823,7 @@ def check_run(bridge, f_artifact, opens, closes, reason_text):
     assert "actor: cli:operator" in msg, msg
     assert f"reason: {reason_text}" in msg, f"{bridge}: reason {reason_text!r} missing\n{msg}"
     assert re.search(r"^Lem-Actor: cli:operator$", msg, re.M), msg
-    assert re.search(r"^Lem-Date: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", msg, re.M), msg
+    check_lem_date(msg, bridge)
     idx_rev = hashlib.sha256(open(f"{store}/bridges/{bridge}/history/index.jsonl", "rb").read()).hexdigest()[:16]
     meta_rev = hashlib.sha256(open(meta_path, "rb").read()).hexdigest()[:16]
     assert f"Lem-Revision: {idx_rev}" in msg and f"Lem-Revision: {meta_rev}" in msg, f"{bridge}: revision trailers missing\n{msg}"
@@ -804,13 +912,14 @@ ok "M0 §4.5 multiplicity + §5.3: qwen4-eval-b own open/close/engine_id/meta/tr
 
 echo "== 5b. §4.4 secret values printed by the engine (stdout+stderr) are scrubbed by the bridge itself =="
 PLANTED_SECRET='lem-planted-secret-probe-7f3a'
-# Snapshot repo-root files (outside runtime roots) BEFORE the secret checks: anything created or
-# modified under the engine's cwd (repo root) during the check is scanned for the planted secret
-# afterwards; unchanged source files (which legitimately contain this literal in verify.sh) are
-# not treated as leaks. Runtime roots are scanned in full except bridge-state/secrets.
-ROOT_BEFORE="$WORK/root-before.tsv"
-if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -printf '%p\t%T@\t%s\n' | sort > "$ROOT_BEFORE"; then
-  die "snapshot repo root files before secret check"
+# Snapshot repo-root file CONTENT (sha256 digest, not mtime/size) outside runtime roots BEFORE
+# the secret checks: anything created or content-modified under the engine's cwd (repo root)
+# during the check is scanned for the planted secret afterwards; unchanged source files (which
+# legitimately contain this literal in verify.sh) are not treated as leaks. Runtime roots are
+# scanned in full except bridge-state/secrets.
+ROOT_BEFORE="$WORK/root-before.sha256"
+if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -exec sha256sum {} + | sort > "$ROOT_BEFORE"; then
+  die "sha256 manifest of repo root file contents before secret check"
 fi
 if ! mkdir -p bridge-state/secrets; then die "mkdir bridge-state/secrets"; fi
 if ! printf '%s' "$PLANTED_SECRET" > bridge-state/secrets/print_probe_key; then die "write secrets/print_probe_key"; fi
@@ -857,13 +966,13 @@ F_SPC="artifacts/${ART_SPC:0:2}/$ART_SPC.jsonl"
 test -f "$F_SPC" || die "secret-cap artifact missing"
 [ "$(sha256sum "$F_SPC" | awk '{print $1}')" = "$ART_SPC" ] || die "secret-cap artifact sha mismatch"
 
-ROOT_AFTER="$WORK/root-after.tsv"
-if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -printf '%p\t%T@\t%s\n' | sort > "$ROOT_AFTER"; then
-  die "snapshot repo root files after secret check"
+ROOT_AFTER="$WORK/root-after.sha256"
+if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -exec sha256sum {} + | sort > "$ROOT_AFTER"; then
+  die "sha256 manifest of repo root file contents after secret check"
 fi
 if ! python3 - "$PLANTED_SECRET" "$WORK/run-secret.json" "$F_SP" \
     "$WORK/run-secret-cap.json" "$F_SPC" "$WORK" "$ROOT_BEFORE" "$ROOT_AFTER" <<'EOF'
-import json, os, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 needle, run_json, artifact, cap_json, cap_artifact, work, root_before, root_after = sys.argv[1:9]
 needle_bytes = needle.encode()
 prefix_bytes = needle[:12].encode()  # catches truncated/partial secret leaks too
@@ -907,14 +1016,18 @@ def parse_manifest(path):
         line = line.rstrip("\n")
         if not line:
             continue
-        parts = line.rsplit("\t", 2)
-        assert len(parts) == 3, f"bad root manifest line: {line!r}"
-        out[parts[0]] = (parts[1], parts[2])
+        parts = line.split("  ", 1)
+        assert len(parts) == 2, f"bad root sha256 manifest line: {line!r}"
+        digest, rel = parts
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), f"bad sha256 digest in root manifest: {line!r}"
+        out[rel] = digest
     return out
 
 before = parse_manifest(root_before)
 after = parse_manifest(root_after)
-changed_root = sorted(p for p, meta in after.items() if before.get(p) != meta)
+assert before, "root-before content manifest is empty"
+assert after, "root-after content manifest is empty"
+changed_root = sorted(p for p, digest in after.items() if before.get(p) != digest)
 
 # Fail-closed scan: collect every read/walk error instead of skipping files.
 errors = []
@@ -935,6 +1048,8 @@ def on_walk_error(e):
     errors.append(f"walk error: {e}")
 
 for root in roots:
+    if os.path.islink(root):
+        errors.append(f"scan root is a symlink (fail-closed): {root}")
     if not os.path.exists(root):
         errors.append(f"missing scan root: {root}")
         continue
@@ -943,8 +1058,16 @@ for root in roots:
         if da == secrets_dir or da.startswith(secrets_dir + os.sep):
             dirnames[:] = []
             continue
+        # Fail-closed: scanned roots must contain no symlinks (nothing is followed or skipped).
+        for name in list(dirnames) + list(filenames):
+            entry = os.path.join(dirpath, name)
+            if os.path.islink(entry):
+                errors.append(f"symlink under scanned root (fail-closed): {entry}")
         for fn in filenames:
-            scan_bytes(os.path.join(dirpath, fn))
+            p = os.path.join(dirpath, fn)
+            if os.path.islink(p):
+                continue
+            scan_bytes(p)
 
 # Repo-root/cwd files created or modified during the check (engine cwd == repo root).
 for p in changed_root:
@@ -953,21 +1076,69 @@ for p in changed_root:
 assert not errors, f"leak scan failed closed on read/walk errors: {errors[:5]} (total {len(errors)})"
 assert not hits, f"planted secret (or its 12-char prefix) leaked into state/root/work files: {hits}"
 
-# Scan git history text: `git log -p --all` renders every commit's textual diff, so compressed
-# objects cannot hide the literal.
-g = subprocess.run(["git", "-C", "store", "log", "-p", "--all"], capture_output=True)
-assert g.returncode == 0, f"git log -p --all scan failed rc={g.returncode}: {g.stderr[:300]!r}"
-assert needle_bytes not in g.stdout and prefix_bytes not in g.stdout, (
+def scan_git_history(repo):
+    g = subprocess.run(["git", "-C", repo, "log", "-p", "--all"], capture_output=True)
+    assert g.returncode == 0, f"git log -p --all scan failed rc={g.returncode} in {repo}: {g.stderr[:300]!r}"
+    return g.stdout
+
+# Scan git history text of the REAL acceptance store: `git log -p --all` renders every commit's
+# textual diff, so compressed objects cannot hide the literal.
+real_head_before = subprocess.check_output(["git", "-C", "store", "rev-parse", "HEAD"]).decode().strip()
+real_hist = scan_git_history("store")
+assert needle_bytes not in real_hist and prefix_bytes not in real_hist, (
     "planted secret literal/prefix appears in git history (git log -p --all)"
+)
+
+# Active negative control: prove the history guard actually bites when the secret DID enter git
+# history. Non-destructive by construction: operate only on a COPY of ./store under $WORK,
+# commit the planted file via raw git, then git revert it (history retains the original commit),
+# assert `git log -p --all` DETECTS the secret, then delete the copy; the real acceptance store is
+# never mutated (HEAD/status/history asserted unchanged afterwards).
+ctrl = os.path.join(work, "leak-history-control")
+assert not os.path.exists(ctrl), f"control copy path already exists: {ctrl}"
+shutil.copytree("store", ctrl)
+probe_rel = "leak-probe-negative-control.txt"
+with open(os.path.join(ctrl, probe_rel), "wb") as fh:
+    fh.write(needle_bytes + b"\n")
+
+def ctrl_git(args):
+    r = subprocess.run(["git", "-C", ctrl] + args, capture_output=True)
+    assert r.returncode == 0, f"control-store git {args} failed rc={r.returncode}: {r.stderr[:300]!r}"
+    return r.stdout
+
+ctrl_git(["add", "--", probe_rel])
+ctrl_git(["commit", "-m", "negative control: planted secret enters history"])
+ctrl_git(["revert", "--no-edit", "HEAD"])
+assert not os.path.exists(os.path.join(ctrl, probe_rel)), "control revert did not remove planted file"
+assert ctrl_git(["status", "--porcelain"]).decode().strip() == "", "control store dirty after revert"
+ctrl_hist = scan_git_history(ctrl)
+assert needle_bytes in ctrl_hist and prefix_bytes in ctrl_hist, (
+    "negative control FAILED: git log -p --all did NOT detect the planted secret after "
+    "commit+revert; the history guard would be vacuous"
+)
+shutil.rmtree(ctrl)
+real_head_after = subprocess.check_output(["git", "-C", "store", "rev-parse", "HEAD"]).decode().strip()
+assert real_head_after == real_head_before, (
+    f"real acceptance store HEAD changed by negative control: {real_head_before} -> {real_head_after}"
+)
+assert subprocess.check_output(["git", "-C", "store", "status", "--porcelain"]).decode().strip() == "", (
+    "real acceptance store dirty after negative control"
+)
+real_hist_after = scan_git_history("store")
+assert needle_bytes not in real_hist_after and prefix_bytes not in real_hist_after, (
+    "real acceptance store history polluted by negative control"
 )
 print(
     f"secret scrub: stdout+stderr bridge {len(recs)} records == {expected}; cap bridge 1 record raw {raw!r} "
-    f"(no secret prefix, markers intact); 0 leaks in store/ artifacts/ bridge-state/ + {len(changed_root)} changed root files "
-    f"+ work; git log -p --all clean; read/walk errors 0"
+    f"(no secret prefix, markers intact); 0 leaks in store/ artifacts/ bridge-state/ + {len(changed_root)} content-changed root files "
+    f"(sha256 manifest compare) + work; 0 symlinks under scanned roots; "
+    f"git log -p --all clean on real store (HEAD {real_head_before[:16]} unchanged); "
+    f"negative control on WORK store copy DETECTED planted secret after commit+revert (copy deleted); "
+    f"read/walk errors 0"
 )
 EOF
 then die "secret-scrub leak guard"; fi
-ok "M0 §4.4: engine-printed secret scrubbed from BOTH stdout+stderr to [redacted] — exact 3 records, raws preserved in order; max_line_bytes cut-through-secret leaks no prefix and keeps markers; fail-closed scan (reads, git log -p --all, root/work) finds 0 leaks in artifact/WAL/rendered/bundle/status files"
+ok "M0 §4.4: engine-printed secret scrubbed from BOTH stdout+stderr to [redacted] — exact 3 records, raws preserved in order; max_line_bytes cut-through-secret leaks no prefix and keeps markers; content-hash (sha256) root manifest, symlink fail-closed scan, active git log -p --all negative control on WORK store copy (real store pristine/HEAD unchanged) find 0 leaks in store/ artifacts/ bridge-state/ root/work"
 
 echo "== 6. kill the server: bridge boots from the persisted bundle alone (§17.4) =="
 wal_dir="bridge-state/bridges/qwen4-eval-a/wal"

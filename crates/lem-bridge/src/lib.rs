@@ -1013,15 +1013,24 @@ name = "ghost_metric"
         let mut hits = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if let Ok(rd) = std::fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if let Ok(bytes) = std::fs::read(&p) {
-                        if String::from_utf8_lossy(&bytes).contains(needle) {
-                            hits.push(p);
-                        }
+            let rd = std::fs::read_dir(&d).unwrap_or_else(|err| {
+                panic!("state_files_containing fail-closed: read_dir {d:?} failed: {err}")
+            });
+            for e in rd {
+                let e = e.unwrap_or_else(|err| {
+                    panic!(
+                        "state_files_containing fail-closed: read_dir entry in {d:?} failed: {err}"
+                    )
+                });
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let bytes = std::fs::read(&p).unwrap_or_else(|err| {
+                        panic!("state_files_containing fail-closed: read {p:?} failed: {err}")
+                    });
+                    if String::from_utf8_lossy(&bytes).contains(needle) {
+                        hits.push(p);
                     }
                 }
             }
@@ -1185,14 +1194,20 @@ name = "ghost_metric"
         let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            if let Ok(rd) = std::fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.to_string_lossy().ends_with(suffix) {
-                        out.push(p);
-                    }
+            let rd = std::fs::read_dir(&d).unwrap_or_else(|err| {
+                panic!("state_files_with_suffix fail-closed: read_dir {d:?} failed: {err}")
+            });
+            for e in rd {
+                let e = e.unwrap_or_else(|err| {
+                    panic!(
+                        "state_files_with_suffix fail-closed: read_dir entry in {d:?} failed: {err}"
+                    )
+                });
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.to_string_lossy().ends_with(suffix) {
+                    out.push(p);
                 }
             }
         }
