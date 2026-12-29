@@ -1,6 +1,6 @@
 # PLAN — LLM Engine Manager
 
-Status: **P1 (M0+M1) closed 2026-12-29** — workspace live per §19 (`crates/`; spike lifted in `ba5cffe`, review fixes `0b95990`); `verify.sh` 12/12 · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
+Status: **P1 (M0+M1) closed 2026-12-30** — workspace live per §19 (`crates/`; spike lifted in `ba5cffe`, review fixes `0b95990…aecebad`); `verify.sh` 22/22 incl. `cargo deny check` · 2026-12-23 · English · name `lem` locked 2026-12-29 (was §16 Q5)
 
 Implementation is cut into 13 phases ([§13.1](#131-phase-plan)), one file per phase
 (`PLAN-01-…` … `PLAN-13-…`). The phase files are working scopes with explicit dependencies and
