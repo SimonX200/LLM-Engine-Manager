@@ -224,6 +224,77 @@ fn cap_line(raw_full: &str, max_line_bytes: usize) -> (bool, String) {
     (true, format!("{cut} [truncated {n} bytes]"))
 }
 
+// ---------------------------------------------------------------- secret scrubbing (§4.4)
+
+/// §4.4: replace every occurrence of a resolved secret value with `[redacted]` — the same
+/// marker as the §7 redact contract. Single left-to-right pass, longest secret first, so a
+/// shorter secret can neither partially rewrite a longer one nor re-scan an inserted marker.
+/// Empty/whitespace-only secrets never enter the set (see `resolved_secret_values`).
+fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(s) = secrets.iter().find(|s| rest.starts_with(s.as_str())) {
+            out.push_str("[redacted]");
+            i += s.len();
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Scrub derived text values (`fields` strings, nested containers if any) in place.
+fn scrub_json_text(v: &mut serde_json::Value, secrets: &[String]) {
+    match v {
+        serde_json::Value::String(s) => *s = scrub_secrets(s, secrets),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| scrub_json_text(x, secrets)),
+        serde_json::Value::Object(m) => m.values_mut().for_each(|x| scrub_json_text(x, secrets)),
+        _ => {}
+    }
+}
+
+/// §4.4: the set of resolved SECRET values — only env entries whose bundle value was a
+/// `secret:<name>` reference (or an `env_file:` reference that was actually resolved into a
+/// value), never the whole env map. Empty/whitespace-only values are ignored: scrubbing on an
+/// empty needle would corrupt every line. Sorted longest-first and deduplicated for a
+/// deterministic, single-pass scrub.
+fn resolved_secret_values(
+    bundle_env: &BTreeMap<String, String>,
+    resolved_env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (key, original) in bundle_env {
+        let is_secret_ref = original.strip_prefix("secret:").is_some();
+        let is_env_file_ref = original.strip_prefix("env_file:").is_some();
+        if !is_secret_ref && !is_env_file_ref {
+            continue;
+        }
+        let Some(value) = resolved_env.get(key) else {
+            continue;
+        };
+        // The spike's resolve_env resolves `secret:` only (env_file is P2); an unresolved
+        // env_file reference passes through literally and is not a secret value.
+        if is_env_file_ref && !is_secret_ref && value == original {
+            continue;
+        }
+        if value.trim().is_empty() {
+            continue;
+        }
+        if !out.contains(value) {
+            out.push(value.clone());
+        }
+    }
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out
+}
+
 // ---------------------------------------------------------------- bundle persistence (§4.4)
 
 pub struct BridgePaths {
@@ -355,6 +426,10 @@ pub fn run_bridge(
             return Err(format!("missing_secret: {}", missing.join(",")).into());
         }
     };
+    // §4.4: resolved secret VALUES are scrubbed from every log record by the bridge itself,
+    // independent of the definition's [redact.*] rules. Only reference-derived env entries
+    // count (never the whole env map).
+    let secret_values = resolved_secret_values(&b.env, &env);
 
     if b.start_delay_s > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(b.start_delay_s));
@@ -413,10 +488,18 @@ pub fn run_bridge(
     let hb = Duration::from_secs_f64(b.heartbeat_s.max(0.2));
 
     let mut emit = |bytes: &[u8], kind: RecordKind, seq_v: u64, idle_s: Option<f64>| {
-        let raw_full = String::from_utf8_lossy(bytes).to_string();
+        // §4.4: scrub resolved secret values BEFORE the line becomes a record — the single
+        // point covering WAL, artifact and any future forwarding. Scrubbing before cap_line
+        // also prevents a hidden secret from leaking as a truncated prefix.
+        let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), &secret_values);
         let (truncated, raw) = cap_line(&raw_full, b.max_line_bytes);
         let raw = raw.strip_suffix('\n').unwrap_or(&raw).to_string();
         let (ts_native, ts_source, mut level, event, mut fields) = spec.ingest(&raw, &run_date);
+        let ts_native = ts_native.map(|s| scrub_secrets(&s, &secret_values));
+        let event = event.map(|s| scrub_secrets(&s, &secret_values));
+        for v in fields.values_mut() {
+            scrub_json_text(v, &secret_values);
+        }
         if kind == RecordKind::Gap {
             // §6: a gap marker is `{"level":"gap","idle_s":N}` — never a log level.
             level = "gap".into();
@@ -926,11 +1009,10 @@ mod tests {
 
     /// §4.4: "Values are additionally scrubbed from log records by the bridge itself,
     /// independent of whether the definition's [redact.*] rules happen to catch them."
-    /// Current production code does NOT scrub secret values from log records; this test
-    /// documents the spec violation and is ignored so the suite stays honest and green.
-    /// Reported to the orchestrator instead of fixing production code (task rule).
+    /// The engine still receives the resolved value in its env (proven by
+    /// `resolved_secret_reaches_engine_and_state_keeps_only_reference`); its printed log
+    /// records carry `[redacted]` instead, in both artifact and WAL.
     #[test]
-    #[ignore = "§4.4 spec violation: secret values printed by the engine reach WAL/log records unscrubbed; reported, not fixed"]
     fn resolved_secret_printed_to_stdout_must_be_scrubbed_from_log_records() {
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-leak");
         b.bridge = "secret-leak-test".into();
@@ -963,6 +1045,13 @@ mod tests {
         let wal_txt = std::fs::read_to_string(&wal_file).unwrap();
         assert!(!txt.contains(secret_value), "artifact raw leaked secret: {txt}");
         assert!(!wal_txt.contains(secret_value), "WAL raw leaked secret: {wal_txt}");
+        // the record is preserved (never dropped) and carries the §7 [redacted] marker
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(recs.len(), 1, "secret-bearing line was dropped: {txt}");
+        assert_eq!(recs[0].raw, "API_KEY=[redacted]");
+        let wal_recs: Vec<LogRecord> = wal_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wal_recs.len(), 1);
+        assert_eq!(wal_recs[0].raw, "API_KEY=[redacted]");
     }
 
     #[test]

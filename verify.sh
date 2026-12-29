@@ -505,6 +505,68 @@ EOF
 then die "run record binding"; fi
 ok "M0: run record exact cross-links — open config_rev/definition_rev, close artifact_sha256/records/run_id/engine_id, meta + commit trailers"
 
+echo "== 5b. §4.4 secret values printed by the engine are scrubbed by the bridge itself =="
+PLANTED_SECRET='lem-planted-secret-probe-7f3a'
+mkdir -p bridge-state/secrets
+printf '%s' "$PLANTED_SECRET" > bridge-state/secrets/print_probe_key
+chmod 400 bridge-state/secrets/print_probe_key
+if ! $LEM bridge new --store store --bridge secret-print-f --definition strata --model none \
+      --exe /bin/sh --cwd "$PWD" --argv -c --argv 'echo "API_KEY=$API_KEY"; echo ok' \
+      --env API_KEY=secret:print_probe_key --heartbeat 0.5 >/dev/null; then
+  die "secret-print bridge new"
+fi
+if ! $LEM bridge push --store store --state bridge-state --bridge secret-print-f >/dev/null; then
+  die "secret-print bridge push"
+fi
+if ! $LEM bridge run --store store --state bridge-state --artifacts artifacts \
+      --bridge secret-print-f --online --reason "secret scrub probe" > "$WORK/run-secret.json"; then
+  die "secret-print run"
+fi
+ART_SP=$(run_artifact_sha "$WORK/run-secret.json")
+F_SP="artifacts/${ART_SP:0:2}/$ART_SP.jsonl"
+test -f "$F_SP" || die "secret-print artifact missing"
+[ "$(sha256sum "$F_SP" | awk '{print $1}')" = "$ART_SP" ] || die "secret-print artifact sha mismatch"
+if ! python3 - "$PLANTED_SECRET" "$WORK/run-secret.json" "$F_SP" <<'EOF'
+import json, os, sys
+needle, run_json, artifact = sys.argv[1:4]
+run = json.load(open(run_json, encoding="utf-8"))
+assert run["records"] > 0, "secret-print run produced no records"
+recs = [json.loads(l) for l in open(artifact, encoding="utf-8") if l.strip()]
+assert recs, "secret-print artifact empty"
+assert len(recs) == run["records"], f"artifact records {len(recs)} != run records {run['records']}"
+blob = json.dumps(recs, ensure_ascii=False)
+assert needle not in blob, f"artifact record leaked planted secret: {blob}"
+assert any(r.get("raw") == "API_KEY=[redacted]" for r in recs), (
+    f"printed secret line not scrubbed to [redacted]: {recs}"
+)
+wal = os.path.join(run["wal"], run["run_id"] + ".jsonl")
+assert os.path.isfile(wal), f"secret-print WAL missing: {wal}"
+wal_txt = open(wal, encoding="utf-8", errors="replace").read()
+assert needle not in wal_txt, f"WAL leaked planted secret: {wal_txt}"
+# No artifact jsonl, WAL file, or status/rendered/bundle file anywhere under the three
+# runtime roots may contain the literal secret. The read-only secrets dir itself is its
+# one legitimate home and is excluded.
+secrets_dir = os.path.abspath(os.path.join("bridge-state", "secrets"))
+hits = []
+for root in ("store", "artifacts", "bridge-state"):
+    for dirpath, dirnames, filenames in os.walk(root):
+        if os.path.abspath(dirpath) == secrets_dir or os.path.abspath(dirpath).startswith(secrets_dir + os.sep):
+            dirnames[:] = []
+            continue
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            try:
+                data = open(p, "rb").read()
+            except OSError:
+                continue
+            if needle.encode() in data:
+                hits.append(p)
+assert not hits, f"planted secret leaked into runtime state files: {hits}"
+print(f"secret scrub: {len(recs)} records non-empty, API_KEY=[redacted], 0 leaks in store/ artifacts/ bridge-state/")
+EOF
+then die "secret-scrub leak guard"; fi
+ok "M0 §4.4: engine-printed resolved secret scrubbed to [redacted] — no leak in any artifact jsonl, WAL, or status/rendered state file under store/ artifacts/ bridge-state/; run produced records"
+
 echo "== 6. kill the server: bridge boots from the persisted bundle alone (§17.4) =="
 wal_dir="bridge-state/bridges/qwen4-eval-a/wal"
 wal_before=$(find "$wal_dir" -maxdepth 1 -type f -name '*.jsonl' | wc -l)

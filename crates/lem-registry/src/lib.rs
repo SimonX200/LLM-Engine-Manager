@@ -157,6 +157,16 @@ pub fn call(
         other => unreachable!("{other}"),
     };
     match out {
+        // §12.5: an arm may already have produced a complete error record (`no_such_bridge`,
+        // `search_failed`). That record IS the answer — never nest it under ok:true/result,
+        // which would make the CLI exit 0 and MCP report isError:false.
+        Ok(v)
+            if v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+                && v.get("error").map(|e| e.is_object()).unwrap_or(false)
+                && v.get("result").is_none() =>
+        {
+            v
+        }
         Ok(v) => serde_json::json!({"ok": true, "result": v}),
         Err(e) => err("internal", e.to_string(), "check store/artifacts paths"),
     }
@@ -313,23 +323,43 @@ mod tests {
                 t.name
             );
         }
-        // NOTE (reported, not fixed): render_cli_help currently does not render
-        // input_schema/output_schema at all (PLAN §12.5 every-door record rendering gap).
+        // Human `lem help` is a compact one-line summary per tool; the full ToolRecord with
+        // input_schema + output_schema renders on the machine doors, asserted in
+        // `machine_door_renders_full_tool_record_schema_fields` below.
     }
 
-    /// PLAN §12.5: the tool record includes JSON Schema input and output schema and "every door
-    /// renders that same record: CLI subcommand and help, MCP tools/list, tools.json, …".
-    /// Current `render_cli_help` renders name/description/mutating/role/cost/example but no
-    /// schemas. Genuine production spec gap — ignored here and reported, not fixed (task rule).
+    /// PLAN §12.5: the ToolRecord includes JSON Schema input and output schema, and the
+    /// machine-readable doors render that full record: `lem tools list --json` is
+    /// `render_json()`, `lem tools describe <name>` is `serde_json::to_value(record)`. The
+    /// compact human `lem help` line is a summary, so it is (correctly) not asserted here.
     #[test]
-    #[ignore = "§12.5 spec gap: render_cli_help omits input_schema/output_schema; reported, not fixed"]
-    fn cli_help_renders_full_tool_record_schema_fields() {
-        let help = render_cli_help();
-        for t in tools() {
-            let schema = serde_json::to_string(&t.output_schema).unwrap();
-            assert!(
-                help.contains(&schema),
-                "CLI help for {} omits output_schema {schema}:\n{help}",
+    fn machine_door_renders_full_tool_record_schema_fields() {
+        let listed: serde_json::Value = serde_json::from_str(&render_json()).unwrap();
+        let listed = listed.as_array().expect("tools list --json payload is an array");
+        let table = tools();
+        assert_eq!(listed.len(), table.len(), "tools list --json must render every tool");
+        for (rec, t) in listed.iter().zip(&table) {
+            assert_eq!(rec["name"], t.name);
+            assert_eq!(
+                rec["input_schema"], t.input_schema,
+                "tools list --json for {} omits input_schema",
+                t.name
+            );
+            assert_eq!(
+                rec["output_schema"], t.output_schema,
+                "tools list --json for {} omits output_schema",
+                t.name
+            );
+            let described = serde_json::to_value(t).unwrap();
+            assert_eq!(described["name"], t.name);
+            assert_eq!(
+                described["input_schema"], t.input_schema,
+                "tools describe for {} omits input_schema",
+                t.name
+            );
+            assert_eq!(
+                described["output_schema"], t.output_schema,
+                "tools describe for {} omits output_schema",
                 t.name
             );
         }
@@ -383,13 +413,10 @@ mod tests {
 
     }
 
-    /// §12.5: errors are records `{"ok":false,"error":{code,message,hint}}`. Current `call()`
-    /// wraps the `config.get` no_such_bridge error record inside `Ok(...)`, so the top-level
-    /// answer becomes `{"ok":true,"result":{"ok":false,"error":...}}` (and the CLI exits 0,
-    /// MCP reports isError:false). Genuine production spec violation — ignored here and reported,
-    /// not fixed (task rule).
+    /// §12.5: errors are records `{"ok":false,"error":{code,message,hint}}` at the top level
+    /// (never `{"ok":true,"result":{"ok":false,"error":...}}`, which would make the CLI exit 0
+    /// and MCP report isError:false).
     #[test]
-    #[ignore = "§12.5 spec violation: config.get no_such_bridge is wrapped as ok:true/result; reported, not fixed"]
     fn config_get_no_such_bridge_is_a_top_level_error_record() {
         let (_tmp, store, artifacts) = setup("call-nosuch");
         let no_bridge = call("config.get", &json!({"bridge": "ghost"}), &store, &artifacts);

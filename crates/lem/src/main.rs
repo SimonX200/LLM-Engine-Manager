@@ -600,6 +600,9 @@ fn c_emit(out: serde_json::Value) -> R<()> {
         print_ok(&out["result"])?;
         Ok(())
     } else {
+        // §12.5: errors are records, not prose — print the top-level error record so a
+        // script calling with --json can parse it; exit status still non-zero below.
+        print_ok(&out)?;
         let code = out["error"]["code"].as_str().unwrap_or("internal").to_string();
         let msg = out["error"]["message"].as_str().unwrap_or("").to_string();
         if code == "bad_args" || code == "unknown_tool" || code == "no_such_bridge" {
