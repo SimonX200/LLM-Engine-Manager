@@ -8,10 +8,13 @@
 //!
 //! S1 double-supervisor · S2 backoff + crash-loop · S3 drain TERM · S4 waiting→satisfied ·
 //! S5 adopt happy · S6 adopt mismatch (exit 3, proc stays alive) · S7 invalid persisted
-//! bundle refused at the boot gate.
+//! bundle refused at the boot gate · S8 clean-instant exit storm parks · S9 WAL-open
+//! failure is fatal and orphans no engine · S10 SIGKILL releases the lock + stale
+//! engine.pid removal · crash-classification boundary pins (T4 hardening wave).
 
 use lem_proto::{ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -257,6 +260,43 @@ fn pid_alive(pid: u32) -> bool {
     rustix::process::Pid::from_raw(pid as i32)
         .map(|p| rustix::process::test_kill_process(p).is_ok())
         .unwrap_or(false)
+}
+
+/// /proc state letter for a pid: `None` = gone (reaped), `Some('Z')` = zombie
+/// (logically dead, awaiting a reaper), `Some(c)` = alive in state `c`. Mirrors the
+/// supervisor's own Z-aware `pid_alive` parsing (state = first token after the last `)`).
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_pid_comm, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().next().and_then(|s| s.chars().next())
+}
+
+/// True when the pid is logically gone: /proc entry absent OR zombie (a zombie
+/// answers kill -0 but is dead — the Z-check the supervisor's adoption uses).
+fn proc_gone(pid: u32) -> bool {
+    !matches!(proc_state(pid), Some(c) if c != 'Z')
+}
+
+/// Any /proc entry whose cmdline carries the marker (an orphaned engine would for
+/// its whole bounded lifetime; a killed+reaped one never shows).
+fn proc_cmdline_contains(marker: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for e in rd.filter_map(|e| e.ok()) {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if raw
+                .split(|b| *b == 0)
+                .any(|a| String::from_utf8_lossy(a).contains(marker))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `persist_bundle` pre-provisions the per-bridge `wal/` dir (bundle_store), so "no session
@@ -792,6 +832,251 @@ fn s7_invalid_persisted_bundle_is_refused_at_the_boot_gate() {
     assert!(
         !state.join("bridges").join(bridge).join("status.json").exists(),
         "the boot gate must refuse before any state write"
+    );
+}
+
+// ---------------------------------------------------------------- S9 WAL-open failure
+
+/// T4 hardening (WAL-orphan, supervised door): a WAL that cannot be opened AFTER the
+/// engine is up must end the supervisor FATAL (1) with the engine killed+reaped — the
+/// spliced `?` used to ORPHAN the engine on IO failure. Sabotage: the WAL path is a
+/// REGULAR FILE (deterministic, uid-independent; the per-run WAL FILE carries the
+/// time-derived run_id and cannot be pre-created, so this directory-level equivalent
+/// fails `create_dir_all` in the SAME match arm a `File::open` failure rides). The
+/// Spawned event records the engine pid BEFORE the WAL open (engine.pid + status.json),
+/// so the pid stays recoverable post-mortem via status.json even though the supervisor
+/// dies within milliseconds of the spawn.
+#[test]
+fn s9_wal_open_failure_exits_fatal_and_orphans_no_engine() {
+    let tmp = TempDir::new("s9");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s9";
+    let marker = format!("lem-s9-orphan-probe-{}", std::process::id());
+    let script = engine_script("exit 0", &format!("echo s9-up {marker}"), 40);
+    let b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+    // sabotage: replace the pre-provisioned wal/ dir with a regular file
+    let wal = state.join("bridges").join(bridge).join("wal");
+    std::fs::remove_dir_all(&wal).unwrap();
+    std::fs::write(&wal, b"not a directory").unwrap();
+
+    let log = tmp.path().join("s9-sup.stderr");
+    let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
+    let exit = sup
+        .wait(Duration::from_secs(10))
+        .expect("supervisor did not exit after the WAL failure");
+    assert_eq!(
+        exit.code(),
+        Some(1),
+        "WAL failure is a fatal stop (1); stderr: {}",
+        stderr_text(&log)
+    );
+    let err = stderr_text(&log);
+    assert!(err.contains("open WAL"), "stderr must name the WAL failure: {err}");
+    assert!(err.contains("session failed"), "{err}");
+
+    // the Spawned event fired BEFORE the failure: status.json carries the engine pid
+    // (the Ready status is never rewritten after the fatal session error)
+    let st = read_status(&state, bridge).expect("status.json after the fatal session");
+    let engine_pid = st["pid"]
+        .as_u64()
+        .expect("the Spawned event must have recorded the engine pid")
+        as u32;
+    // engine.pid bookkeeping was cleaned up by the supervisor ...
+    assert!(
+        !state.join("bridges").join(bridge).join("engine.pid").exists(),
+        "engine.pid must be reaped after the fatal session"
+    );
+    // ... and the engine is GONE: killed+reaped by the session machinery. Fail-closed:
+    // alive at any sample = orphaned; still present (even Z) after 2 s = not reaped.
+    // (The engine script self-caps at 8 s, so an orphan is unmistakably alive here.)
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match proc_state(engine_pid) {
+            None => break, // fully reaped — the repair's kill+wait completed
+            Some('Z') => {
+                assert!(
+                    Instant::now() < deadline,
+                    "engine {engine_pid} not reaped (zombie for 2 s)"
+                );
+            }
+            Some(_) => panic!("engine {engine_pid} was ORPHANED by the WAL failure — still alive"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // belt-and-suspenders: no live process carries the engine marker
+    assert!(
+        !proc_cmdline_contains(&marker),
+        "engine marker still alive in /proc"
+    );
+}
+
+// ---------------------------------------------------------------- S10 lock-on-kill
+
+/// T4 hardening (lock-on-kill): a SIGKILLed supervisor must NOT keep holding
+/// `supervisor.lock` — flock dies with the process (fd close at exit), so the next
+/// supervisor acquires immediately and proceeds (never "already running"). Also pins
+/// the stale-engine.pid path: a dead recorded pid is REMOVED (adoption Fresh → fresh
+/// spawn), never adopted, never a precondition refusal. The stale supervisor.pid left
+/// by the SIGKILL is overwritten by the successor.
+#[test]
+fn s10_sigkill_releases_the_lock_and_a_stale_engine_pid_is_removed() {
+    let tmp = TempDir::new("s10");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s10";
+    let script = engine_script("exit 0", "echo s10-up", 40);
+    let b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+
+    let dir = state.join("bridges").join(bridge);
+    let log_a = tmp.path().join("s10-a.stderr");
+    let mut sup_a = ChildGuard::new(spawn_supervisor(&state, bridge, &log_a));
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor A never became ready; stderr: {}", stderr_text(&log_a)));
+    assert_eq!(read_pid(&state, bridge), Some(engine_pid));
+
+    // SIGKILL (not TERM): no userspace cleanup runs — supervisor.pid AND engine.pid
+    // are left behind as stale residue on disk.
+    if let Some(p) = rustix::process::Pid::from_raw(sup_a.pid() as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+    }
+    let a_exit = sup_a
+        .wait(Duration::from_secs(5))
+        .expect("A did not exit after SIGKILL");
+    assert_eq!(a_exit.signal(), Some(9), "A must have died by SIGKILL: {a_exit:?}");
+    assert!(
+        dir.join("supervisor.pid").exists(),
+        "SIGKILL leaves supervisor.pid behind (stale)"
+    );
+    assert_eq!(
+        read_pid(&state, bridge),
+        Some(engine_pid),
+        "SIGKILL leaves engine.pid behind (stale)"
+    );
+
+    // end the orphaned engine (A's death does not signal it) so engine.pid is a STALE
+    // record (dead pid) — the successor's adoption path must remove it, not adopt it.
+    if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || proc_gone(engine_pid)),
+        "the orphaned engine did not die"
+    );
+    assert_eq!(
+        read_pid(&state, bridge),
+        Some(engine_pid),
+        "the stale engine.pid must still be on disk before B boots"
+    );
+
+    // B starts immediately: the lock MUST be acquirable (A is dead — the flock died
+    // with it), and the dead engine.pid must take the stale-removal path.
+    let log_b = tmp.path().join("s10-b.stderr");
+    let mut sup_b = ChildGuard::new(spawn_supervisor(&state, bridge, &log_b));
+    // poll for a FRESH engine.pid (stale removed + new spawn) — NOT wait_ready: A's
+    // stale status.json still says "ready" with the OLD pid, which would false-pass.
+    let fresh = wait_until(Duration::from_secs(10), || {
+        read_pid(&state, bridge).map(|p| p != engine_pid).unwrap_or(false)
+    });
+    assert!(
+        fresh,
+        "B never spawned a fresh engine — lock refusal or stale-adopt? stderr: {}",
+        stderr_text(&log_b)
+    );
+    assert!(
+        sup_b.try_wait().is_none(),
+        "B exited early (must not refuse a dead supervisor's lock); stderr: {}",
+        stderr_text(&log_b)
+    );
+    assert!(
+        !stderr_text(&log_b).contains("already running"),
+        "B must not see the lock as held: {}",
+        stderr_text(&log_b)
+    );
+    let new_pid = read_pid(&state, bridge).unwrap();
+    assert_ne!(new_pid, engine_pid);
+    // supervisor.pid now names B (the stale A record was overwritten at B's boot)
+    let sup_pid_file: u32 = std::fs::read_to_string(dir.join("supervisor.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(sup_pid_file, sup_b.pid());
+
+    // clean stop of B (drill hygiene): drain → exit 0, bookkeeping reaped
+    let stop_out = stop_supervisor(&state, bridge);
+    assert_eq!(
+        stop_out.status.code(),
+        Some(0),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let b_exit = sup_b
+        .wait(Duration::from_secs(10))
+        .expect("B did not exit after stop");
+    assert_eq!(b_exit.code(), Some(0), "stderr: {}", stderr_text(&log_b));
+    let st = read_status(&state, bridge).expect("status.json after stop");
+    assert_eq!(st["state"], serde_json::json!("stopped"), "{st}");
+    assert!(!dir.join("engine.pid").exists());
+    assert!(!dir.join("supervisor.pid").exists());
+    assert!(!pid_alive(new_pid), "B's engine must be gone after the drain");
+}
+
+// ---------------------------------------------------------------- crash-classification boundary
+
+/// §4.2 boundary pin: CRASH_QUICK_S is the PINNED classification floor (not policy) —
+/// a session that survives less than it is a "quick crash", the only kind that counts
+/// toward crash_loop_limit. The S2/S8 drills use instant exits and CANNOT catch a floor
+/// mutation (they park for any floor above ~0), so pin the value here. The behavioral
+/// reset boundary (a survivor ≥ CRASH_QUICK_S zeroes the consecutive-quick counter) is
+/// the ignored drill below — it needs >10 s of wall time per run.
+#[test]
+fn crash_quick_s_floor_is_pinned_at_ten_seconds() {
+    assert_eq!(lem_bridge::supervisor::CRASH_QUICK_S, 10.0);
+}
+
+/// §4.2 crash-counter reset boundary — #[ignore]: proving "a session that survives
+/// ≥ CRASH_QUICK_S (10 s) resets the consecutive-quick-crash counter" needs a survivor
+/// that stays up >10 s of wall time (this drill runs ~12 s), which the default-gate
+/// budget forbids — and the classification (`survived < CRASH_QUICK_S`) is inline in
+/// supervise(), NOT factored into a callable boundary function, so it cannot be
+/// unit-tested directly either. Drill recipe (what this test proves when run):
+/// engine session 1 exits 7 (quick → counter 1); session 2 survives 10.5 s then exits 0
+/// (survivor → counter MUST reset to 0); sessions 3+4 exit 7 (counter 1 → 2 → park at
+/// crash_loop_limit 2). WITH the reset the park happens at generation 4; WITHOUT it the
+/// counter never zeroes and the bridge parks one generation early (3). Repro:
+/// `cargo test -p lem-bridge crash_counter_reset_by_a_long_enough_survivor -- --ignored`
+#[test]
+#[ignore = "needs a >CRASH_QUICK_S (10 s) wall-time survivor session to prove the counter reset; classification is inline in supervise() (not factored out) — see the drill recipe in the doc comment"]
+fn crash_counter_reset_by_a_long_enough_survivor() {
+    let tmp = TempDir::new("s13");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s13";
+    let count = tmp.path().join("s13-count");
+    let script = format!(
+        "n=$(cat {count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {count}; \
+         if [ $n -eq 2 ]; then sleep 10.5; exit 0; else exit 7; fi",
+        count = count.display()
+    );
+    let b = drill_bundle(bridge, sh_args(&script), 0.25, (0.05, 0.2, 2.0, 2), 2.0, None);
+    persist(&state, &b);
+
+    let (status, stderr) = run_supervisor(&state, bridge, Duration::from_secs(30));
+    assert_eq!(status.code(), Some(1), "the park is fatal (1); stderr: {stderr}");
+    let st = read_status(&state, bridge).expect("status.json after park");
+    assert_eq!(st["state"], serde_json::json!("crash_loop"), "{st}");
+    // WITH the reset: the survivor consumes a session WITHOUT counting → park at
+    // generation 4. WITHOUT it (counter never zeroed): park at generation 3.
+    assert_eq!(
+        st["generation"],
+        serde_json::json!(4),
+        "the long survivor must reset the consecutive-quick counter: {st}"
+    );
+    let wal_dir = state.join("bridges").join(bridge).join("wal");
+    assert_eq!(
+        std::fs::read_dir(&wal_dir).unwrap().count(),
+        4,
+        "one WAL file per session run_id"
     );
 }
 

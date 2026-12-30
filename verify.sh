@@ -70,7 +70,12 @@ assert not bad, f"failing test harnesses: {bad}"
 # move applies to lem-proto/lem-registry/lem-store (their lib rows keep only the internal-machinery
 # tests, the public-API tests moved to tests/); and the 2400-line lem/tests/cli.rs monolith is
 # split by domain into cli_store/cli_bridge/cli_secrets/cli_meta (shared helpers in tests/common).
-# Totals unchanged (158 passed); only the per-harness distribution moved.
+# Totals unchanged by that move; only the per-harness distribution moved.
+# T4 hardening wave (supervisor regression proofs): session_run +2 (final-line race under a
+# 50-line burst-exit engine; WAL-open failure kills+reaps instead of orphaning) and supervisor
+# +3 passed (S9 WAL-orphan fatal-exit drill, S10 SIGKILL lock-release + stale engine.pid
+# removal, CRASH_QUICK_S floor pin) +1 deliberate #[ignore] (crash-counter reset boundary —
+# needs a >10 s wall-time survivor; see EXPECTED_IGNORED).
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli_store": 2,     # crates/lem/tests/cli_store.rs (T4c domain split: interface-commit + extract/unit-rev drills)
@@ -82,9 +87,9 @@ EXPECTED = {
     "bundle_store": 9,  # crates/lem-bridge/tests/bundle_store.rs (public persistence surface: roundtrip/rotation/degraded/tamper/symlink/name-guard)
     "render": 13,       # crates/lem-bridge/tests/render.rs (public §11 render/parse surface + grammar table)
     "secrets": 14,      # crates/lem-bridge/tests/secrets.rs (public resolver surface: open/resolve/containment/mode/missing-refs)
-    "session_run": 10,  # crates/lem-bridge/tests/session_run.rs (one-shot run_bridge: seq/gap/truncation/secret-scrub/env_file/persist)
+    "session_run": 12,  # crates/lem-bridge/tests/session_run.rs (one-shot run_bridge: seq/gap/truncation/secret-scrub/env_file/persist + T4 final-line race & WAL-orphan proofs)
     "validate": 19,     # crates/lem-bridge/tests/validate.rs (public validate-before-apply surface + policy ceilings/dry-run/shape)
-    "supervisor": 8,    # crates/lem-bridge/tests/supervisor.rs (T4b drills S1-S8, driven through the real lem-bridge binary)
+    "supervisor": 11,   # crates/lem-bridge/tests/supervisor.rs (T4b drills S1-S8 + T4 hardening S9 WAL-orphan / S10 SIGKILL lock-release / crash-floor pin; driven through the real lem-bridge binary)
     "lem_proto": 1,     # crates/lem-proto src/internal_tests/civil.rs (civil_from_days roundtrip — private-machinery unit test only after T4c)
     "wire": 14,         # crates/lem-proto/tests/wire.rs (public wire surface: bundle/record/frame serde, sha pinning, enum wire names; carries the deliberate W1 #[ignore] probe — see EXPECTED_IGNORED)
     "lem_registry": 0,  # crates/lem-registry lib (all 9 tests moved to tests/registry.rs after T4c)
@@ -98,9 +103,11 @@ EXPECTED = {
 }
 # Deliberate ignored-test expectation (bumped from 0): the W1 lenient-foreign-payload probe
 # lives in the lem-proto `wire` integration harness (moved there by T4c) with a documented
-# #[ignore] reason (see crates/lem-proto/tests/wire.rs). Every other harness must keep
-# ignored == 0; drift fails loudly.
-EXPECTED_IGNORED = {"wire": 1}
+# #[ignore] reason (see crates/lem-proto/tests/wire.rs). T4 hardening adds one more: the
+# supervisor crash-counter-reset boundary drill (a >CRASH_QUICK_S = 10 s wall-time survivor
+# session is needed; classification is inline in supervise(), not factored out) with a
+# documented repro. Every other harness must keep ignored == 0; drift fails loudly.
+EXPECTED_IGNORED = {"wire": 1, "supervisor": 1}
 seen = {}
 for name, status, passed_h, failed_h, ignored_h in rows:
     assert name in EXPECTED, (
@@ -136,7 +143,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (23 rows, 158 passed), 0 failed, 1 ignored (deliberate W1 probe in the lem-proto wire harness; EXPECTED_IGNORED pinned)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (23 rows, 163 passed), 0 failed, 2 ignored (deliberate W1 probe in the lem-proto wire harness + supervisor crash-reset boundary drill; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi

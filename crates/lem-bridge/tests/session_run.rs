@@ -12,6 +12,7 @@ use lem_proto::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
 
@@ -689,6 +690,108 @@ fn env_file_values_resolved_into_engine_env_and_scrubbed_in_wal() {
     assert_eq!(recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(), expected);
     let wal_recs: Vec<LogRecord> = wal_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(wal_recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(), expected);
+}
+
+/// T4 hardening (final-line race): the engine writes its WHOLE log as one burst and exits
+/// within microseconds of the last line — the drain-until-Disconnected loop in `run_session`
+/// must capture EVERY line (the pre-repair `rx.recv().is_err()` probe CONSUMED one final line
+/// when it raced the readers). The single-write burst maximizes the race window; three
+/// iterations pin the invariant with no sleep-based hopes: exactly 50 records, seq 1..=50,
+/// in order, in the artifact AND in the WAL (the durable record).
+#[test]
+fn engine_exiting_right_after_a_50_line_burst_loses_nothing() {
+    let burst: String = (0..50).map(|i| format!("line-{i}\\n")).collect();
+    for iter in 0..3 {
+        let (mut b, paths, _tmp) = test_bundle(
+            "/bin/sh",
+            vec!["-c".into(), format!("printf '{burst}'")],
+            &format!("final-line-{iter}"),
+        );
+        b.bridge = "final-line-test".into();
+        b.policy.heartbeat_s = 3.0; // no gap records can interleave inside the burst
+        let o = run_bridge(&b, &paths, None).unwrap();
+        assert_eq!(o.exit_code, Some(0), "iteration {iter}");
+        assert_eq!(o.crash_class, "ok", "iteration {iter}");
+        assert_eq!(o.records, 50, "iteration {iter}: the final-line race lost records");
+        let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(recs.len(), 50, "iteration {iter}: artifact line count");
+        assert_eq!(
+            recs.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            (1..=50).collect::<Vec<_>>(),
+            "iteration {iter}: seq run must be exactly 1..=50"
+        );
+        assert_eq!(
+            recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(),
+            (0..50).map(|i| format!("line-{i}")).collect::<Vec<_>>(),
+            "iteration {iter}: raw order must be line-0..line-49"
+        );
+        assert!(
+            recs.iter().all(|r| r.kind == RecordKind::Line),
+            "iteration {iter}: no gap markers inside the burst"
+        );
+        // the WAL (the durable record) carries the same 50 lines
+        let wal = paths.wal("final-line-test").join(format!("{}.jsonl", o.run_id));
+        let wal_txt = std::fs::read_to_string(&wal).unwrap();
+        assert_eq!(wal_txt.lines().count(), 50, "iteration {iter}: WAL line count");
+    }
+}
+
+/// Any /proc entry whose cmdline carries the marker (an orphaned engine would for its
+/// whole lifetime; a reaped one never shows).
+fn proc_cmdline_contains(marker: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for e in rd.filter_map(|e| e.ok()) {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if raw
+                .split(|b| *b == 0)
+                .any(|a| String::from_utf8_lossy(a).contains(marker))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// T4 hardening (WAL-orphan, one-shot door): when the WAL cannot be opened AFTER the engine
+/// is up, `run_session` must kill+reap the child and fail — the spliced `?` used to ORPHAN
+/// the engine on IO failure. Sabotage: the WAL path is a REGULAR FILE (deterministic and
+/// uid-independent; the per-run WAL FILE path carries the time-derived run_id and cannot be
+/// pre-created, so this directory-level equivalent fails `create_dir_all` in the SAME match
+/// arm a `File::open` failure rides). Oracle: the engine sleeps 5 s; an orphan would still
+/// be alive (marker in its cmdline) long after `run_bridge` returned — the kill+wait is
+/// synchronous, so by return time a repaired session leaves nothing behind.
+#[test]
+fn wal_open_failure_fails_the_session_and_orphans_no_engine() {
+    let (mut b, paths, _tmp) = test_bundle("/bin/sh", vec![], "wal-orphan");
+    b.bridge = "wal-orphan-test".into();
+    b.policy.heartbeat_s = 3.0;
+    let marker = format!("lem-wal-orphan-inproc-probe-{}", std::process::id());
+    b.launch.args = vec!["-c".into(), format!("sleep 5 # {marker}")];
+    // sabotage: bridges/<bridge>/wal as a regular file (run_bridge needs no persisted
+    // bundle — it takes the Bundle directly; prepare_session creates the parent itself)
+    let wal = paths.wal("wal-orphan-test");
+    std::fs::create_dir_all(wal.parent().unwrap()).unwrap();
+    std::fs::write(&wal, b"not a directory").unwrap();
+
+    let e = run_bridge(&b, &paths, None).unwrap_err().to_string();
+    assert!(e.contains("open WAL"), "the failure must name the WAL open: {e}");
+    // an orphan would exec within ~5 ms and carry the marker for 5 s — a 1 s poll is a
+    // 100x margin; fail-closed on any sighting.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        assert!(
+            !proc_cmdline_contains(&marker),
+            "engine was ORPHANED by the WAL failure — marker still alive in /proc"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
