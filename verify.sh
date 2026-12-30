@@ -70,11 +70,11 @@ assert not bad, f"failing test harnesses: {bad}"
 # move applies to lem-proto/lem-registry/lem-store (their lib rows keep only the internal-machinery
 # tests, the public-API tests moved to tests/); and the 2400-line lem/tests/cli.rs monolith is
 # split by domain into cli_store/cli_bridge/cli_secrets/cli_meta (shared helpers in tests/common).
-# Totals unchanged (157 passed); only the per-harness distribution moved.
+# Totals unchanged (158 passed); only the per-harness distribution moved.
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli_store": 2,     # crates/lem/tests/cli_store.rs (T4c domain split: interface-commit + extract/unit-rev drills)
-    "cli_bridge": 5,    # crates/lem/tests/cli_bridge.rs (T4c domain split: bridge set/online-run/slug/push-bundle/push-cap drills)
+    "cli_bridge": 6,    # crates/lem/tests/cli_bridge.rs (T4c domain split: bridge set/online-run/slug/push-bundle/push-cap drills)
     "cli_secrets": 2,   # crates/lem/tests/cli_secrets.rs (T4c domain split: secret-mode/env_file + symlink-escape drills)
     "cli_meta": 9,      # crates/lem/tests/cli_meta.rs (T4c domain split: exit codes / typed records / rejected-metadata atomicity / BOM)
     "mcp": 6,           # crates/lem/tests/mcp.rs
@@ -136,7 +136,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (23 rows, 157 passed), 0 failed, 1 ignored (deliberate W1 probe in the lem-proto wire harness; EXPECTED_IGNORED pinned)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (23 rows, 158 passed), 0 failed, 1 ignored (deliberate W1 probe in the lem-proto wire harness; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
