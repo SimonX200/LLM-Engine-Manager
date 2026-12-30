@@ -1255,3 +1255,289 @@ supports_load = true
     assert!(!body.contains("Lem-Definition:"), "run commit is not a definition edit: {body}");
     assert_store_clean(&store);
 }
+
+/// Independent digest via the `sha256sum` binary (not lem-proto's sha256_hex helper): the
+/// W5 recipe recomputes unit hashes from raw bytes outside our own hashing code.
+fn sha256sum_digest(tmp: &TempDir, tag: &str, bytes: &[u8]) -> String {
+    let path = tmp.path().join(format!("sha256sum-{tag}.bin"));
+    std::fs::write(&path, bytes).unwrap();
+    let out = Command::new("sha256sum")
+        .arg(&path)
+        .output()
+        .expect("spawn sha256sum");
+    assert!(
+        out.status.success(),
+        "sha256sum failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let hex = text.split_whitespace().next().expect("sha256sum digest").to_string();
+    assert_eq!(hex.len(), 64, "sha256sum digest length: {hex}");
+    assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "sha256sum digest hex: {hex}");
+    hex
+}
+
+fn sha256sum_16(tmp: &TempDir, tag: &str, bytes: &[u8]) -> String {
+    sha256sum_digest(tmp, tag, bytes)[..16].to_string()
+}
+
+/// W5(a) extension of the independent-sha256sum check: an extraction-rule edit (seed → append
+/// rule) must change the canonical UNIT revision (definition.toml ++ extract.toml bytes, with
+/// the CLI's documented `[id].version` bump included), in the Lem-Definition trailer computed
+/// over the committed/staged blobs AND in the bundle after re-push, and in the run record + log
+/// record. Hash values are recomputed independently with `sha256sum`; the trailer must not be a
+/// definition.toml-only hash and must not carry the stale pre-edit unit rev.
+#[test]
+fn extract_only_edit_changes_unit_rev_in_trailer_and_bundle_after_repush() {
+    let tmp = TempDir::new("extract-unitrev");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+    let def_rel = "definitions/demo-def/definition.toml";
+    let ext_rel = "definitions/demo-def/extract.toml";
+
+    let def_src = tmp.path().join("unit-def-src");
+    write_definition_source(&def_src, "demo-def", "[level.default]\nregex = 'x'\n");
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        store_s,
+        "--from",
+        def_src.to_str().unwrap(),
+        "--reason",
+        "seed definition",
+    ]);
+    assert!(
+        seed.status.success(),
+        "seed definition failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let def_before = std::fs::read(store.join(def_rel)).unwrap();
+    let ext_before = std::fs::read(store.join(ext_rel)).unwrap();
+    let mut unit_before = def_before.clone();
+    unit_before.extend_from_slice(&ext_before);
+    let want_before = sha256sum_16(&tmp, "unit-before", &unit_before);
+    assert_eq!(want_before.len(), 16);
+
+    // seed bridge + push: bundle carries the seed unit hash
+    let created = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-run",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--model-sha",
+        "sha-unit",
+        "--exe",
+        "/bin/sh",
+        "--cwd",
+        "/",
+        "--argv",
+        "-c",
+        "--argv",
+        "echo hello",
+        "--heartbeat",
+        "3.0",
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new demo-run failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let state = tmp.path().join("state");
+    let bundle_path = state.join("bridges/demo-run/bundle.json");
+    let artifacts = tmp.path().join("artifacts");
+
+    let pushed1 = run(&[
+        "bridge",
+        "push",
+        "--store",
+        store_s,
+        "--state",
+        state.to_str().unwrap(),
+        "--bridge",
+        "demo-run",
+    ]);
+    assert!(
+        pushed1.status.success(),
+        "bridge push (seed) failed: {}",
+        String::from_utf8_lossy(&pushed1.stderr)
+    );
+    let push1 = parse_single_record(&pushed1.stdout);
+    assert_eq!(push1["definition_rev"], json!(want_before));
+    let bundle1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    assert_eq!(bundle1["definition_rev"], json!(want_before));
+    assert_eq!(
+        bundle1["extraction_spec"],
+        json!("[level.default]\nregex = 'x'\n")
+    );
+    let bundle_sha_seed = push1["bundle_sha256"].as_str().unwrap().to_string();
+
+    // extraction-rule edit (also bumps [id].version display metadata, as documented by CLI;
+    // unit hash covers BOTH committed blobs, so extract bytes must participate).
+    let appended = "[error.oom]\nany_of = [\"out of memory\"]\nunless = [\"no error\"]\nevent = \"oom\"";
+    let edit = run(&[
+        "extract",
+        "append",
+        "--store",
+        store_s,
+        "--name",
+        "demo-def",
+        "--block",
+        appended,
+        "--reason",
+        "unit extract edit",
+    ]);
+    assert!(
+        edit.status.success(),
+        "extract append failed: {}",
+        String::from_utf8_lossy(&edit.stderr)
+    );
+
+    let def_after = std::fs::read(store.join(def_rel)).unwrap();
+    let ext_after = std::fs::read(store.join(ext_rel)).unwrap();
+    assert_ne!(def_after, def_before, "extract append bumps [id].version metadata bytes");
+    assert_ne!(ext_after, ext_before, "extract.toml bytes must change");
+    let ext_text = String::from_utf8(ext_after.clone()).unwrap();
+    assert!(ext_text.contains("[error.oom]"), "{ext_text}");
+    let def_toml: toml::Value = std::str::from_utf8(&def_after).unwrap().parse().unwrap();
+    assert_eq!(
+        def_toml["id"]["version"].as_integer(),
+        Some(2),
+        "display version bump only — [id].version is metadata, never a revision"
+    );
+
+    let mut unit_after = def_after.clone();
+    unit_after.extend_from_slice(&ext_after);
+    let want_after = sha256sum_16(&tmp, "unit-after", &unit_after);
+    assert_ne!(want_after, want_before, "extract edit must change the unit revision");
+    assert_ne!(
+        want_after,
+        sha256sum_16(&tmp, "def-only-after", &def_after),
+        "unit hash must include extract.toml bytes, not definition.toml alone"
+    );
+
+    // Trailer must name the unit hash over committed/staged blobs (git show HEAD:…), checked
+    // against an independent sha256sum over those committed bytes.
+    let committed_def = git_raw(&store, &["show", &format!("HEAD:{def_rel}")]);
+    let committed_ext = git_raw(&store, &["show", &format!("HEAD:{ext_rel}")]);
+    assert_eq!(committed_def, def_after, "committed definition blob == worktree bytes");
+    assert_eq!(committed_ext, ext_after, "committed extract blob == worktree bytes");
+    let mut committed_unit = committed_def.clone();
+    committed_unit.extend_from_slice(&committed_ext);
+    let committed_rev = sha256sum_16(&tmp, "unit-committed", &committed_unit);
+    assert_eq!(committed_rev, want_after, "committed-blob unit hash matches byte recipe");
+
+    let body = git_text(&store, &["log", "-1", "--format=%s%n%n%b"]);
+    assert_eq!(body.lines().next().unwrap(), "extract: append rule to demo-def");
+    assert!(
+        body.contains(&format!("Lem-Definition: demo-def@{want_after}")),
+        "trailer must carry the new unit rev {want_after}: {body}"
+    );
+    assert!(
+        !body.contains(&format!("Lem-Definition: demo-def@{want_before}")),
+        "trailer must not carry the stale pre-edit unit rev: {body}"
+    );
+    assert!(
+        !body.contains(&format!(
+            "Lem-Definition: demo-def@{}",
+            sha256sum_16(&tmp, "def-only-after-2", &def_after)
+        )),
+        "trailer must not be a definition.toml-only hash: {body}"
+    );
+
+    // Re-push: bundle definition_rev moves to the new unit hash, spec carries the appended
+    // rule, and content_sha256 (bundle_sha256) changes accordingly.
+    let pushed2 = run(&[
+        "bridge",
+        "push",
+        "--store",
+        store_s,
+        "--state",
+        state.to_str().unwrap(),
+        "--bridge",
+        "demo-run",
+    ]);
+    assert!(
+        pushed2.status.success(),
+        "bridge push (post-edit) failed: {}",
+        String::from_utf8_lossy(&pushed2.stderr)
+    );
+    let push2 = parse_single_record(&pushed2.stdout);
+    assert_eq!(push2["definition_rev"], json!(want_after));
+    assert_ne!(push2["definition_rev"], push1["definition_rev"]);
+    assert_ne!(
+        push2["bundle_sha256"],
+        json!(bundle_sha_seed),
+        "re-pushed bundle content hash must change with definition_rev + extraction_spec"
+    );
+    let bundle2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    assert_eq!(bundle2["definition_rev"], json!(want_after));
+    assert_eq!(bundle2["definition_rev"], push2["definition_rev"]);
+    let spec = bundle2["extraction_spec"].as_str().unwrap();
+    assert!(spec.contains("[error.oom]"), "bundle extraction_spec missing appended rule: {spec}");
+    assert!(
+        bundle2["definition_rev"].as_str().unwrap().len() == 16,
+        "bundle definition_rev must stay a 16-char hash string"
+    );
+
+    // Online run after re-push binds the new unit hash in run open, meta and log records.
+    let ran = run(&[
+        "bridge",
+        "run",
+        "--store",
+        store_s,
+        "--state",
+        state.to_str().unwrap(),
+        "--artifacts",
+        artifacts.to_str().unwrap(),
+        "--bridge",
+        "demo-run",
+        "--online",
+        "--reason",
+        "unit post-edit run",
+    ]);
+    assert!(
+        ran.status.success(),
+        "online run after repush failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let run_rec = parse_single_record(&ran.stdout);
+    let run_id = run_rec["run_id"].as_str().unwrap().to_string();
+    let art_sha = run_rec["artifact_sha256"].as_str().unwrap();
+    let art_path = artifacts.join(&art_sha[..2]).join(format!("{art_sha}.jsonl"));
+    let recs: Vec<serde_json::Value> = std::fs::read_to_string(&art_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 1, "one delivered line: {recs:?}");
+    assert_eq!(recs[0]["raw"], json!("hello"));
+    assert_eq!(recs[0]["definition_rev"], json!(want_after));
+    assert!(recs[0].get("update_idx").is_none(), "plain first line omits update_idx 0: {}", recs[0]);
+
+    let idx_text = std::fs::read_to_string(store.join("bridges/demo-run/history/index.jsonl"))
+        .expect("history/index.jsonl");
+    let lines: Vec<serde_json::Value> = idx_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let open = lines
+        .iter()
+        .find(|l| l["kind"] == json!("open") && l["run_id"] == json!(run_id))
+        .expect("open record");
+    assert_eq!(open["definition_rev"], json!(want_after));
+    let meta_path = store.join(format!("bridges/demo-run/history/runs/{run_id}/meta.json"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["open"]["definition_rev"], json!(want_after));
+    assert_store_clean(&store);
+}

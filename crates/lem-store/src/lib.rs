@@ -884,4 +884,231 @@ mod tests {
         let tmp_files = files_with_suffix(&dir, ".tmp");
         assert!(tmp_files.is_empty(), "artifact store left .tmp residue: {tmp_files:?}");
     }
+
+    /// Concatenate the definition unit exactly as the contract specifies: definition.toml bytes
+    /// first, extract.toml bytes second.
+    fn unit_bytes(def: &[u8], ext: &[u8]) -> Vec<u8> {
+        let mut v = def.to_vec();
+        v.extend_from_slice(ext);
+        v
+    }
+
+    fn unit_rev_of(def: &[u8], ext: &[u8]) -> String {
+        sha256_hex(&unit_bytes(def, ext))[..16].to_string()
+    }
+
+    /// W5(c): the unit hash is BYTE-level identity (definition.toml ++ extract.toml raw bytes,
+    /// no TOML normalization). Same logical content in a SECOND definition dir — reordered
+    /// keys/tables, comment-only and trailing-whitespace changes — must change the hash;
+    /// byte-identical content across two dirs gives the identical hash. Documented byte-level
+    /// identity: a cosmetic edit to either file changes the unit revision by design.
+    #[test]
+    fn unit_rev_is_byte_level_two_dirs_reordered_and_whitespace_or_comment_only_differ() {
+        let tmp = TempDir::new("bytelevel");
+        let s = Store::init(tmp.path()).unwrap();
+        let canonical = "[id]\nname = \"demo\"\nversion = 1\n\n[launch]\nexe = \"{{ cfg.exe }}\"\nargs = [\"--serve\"]\n";
+        // Same logical TOML: one comment line, tables/key order reordered, trailing whitespace.
+        let reordered = "# same logical TOML content: comment-only + reordered tables/keys\n[launch]\nargs = [\"--serve\"]\nexe = \"{{ cfg.exe }}\"\n   \n[id]\nversion = 1\nname = \"demo\"\n";
+        let ext = "[level.default]\nregex = 'x'\n";
+
+        // Prove the non-comment, trimmed key/value lines are the same logical set.
+        let mut a_lines: Vec<&str> = canonical
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let mut b_lines: Vec<&str> = reordered
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        a_lines.sort_unstable();
+        b_lines.sort_unstable();
+        assert_eq!(a_lines, b_lines, "same logical key/value lines (reordered/whitespace)");
+        assert!(reordered.contains("# same logical") && reordered.contains("   \n"));
+
+        let alpha_def = "definitions/alpha/definition.toml";
+        let alpha_ext = "definitions/alpha/extract.toml";
+        let beta_def = "definitions/beta/definition.toml";
+        let beta_ext = "definitions/beta/extract.toml";
+        s.write_uncommitted(alpha_def, canonical.as_bytes()).unwrap();
+        s.write_uncommitted(alpha_ext, ext.as_bytes()).unwrap();
+        s.write_uncommitted(beta_def, reordered.as_bytes()).unwrap();
+        s.write_uncommitted(beta_ext, ext.as_bytes()).unwrap();
+
+        let rev_alpha = s.definition_unit_rev("alpha").unwrap();
+        let rev_beta = s.definition_unit_rev("beta").unwrap();
+        assert_eq!(rev_alpha, unit_rev_of(canonical.as_bytes(), ext.as_bytes()));
+        assert_eq!(rev_beta, unit_rev_of(reordered.as_bytes(), ext.as_bytes()));
+        assert_ne!(
+            rev_alpha, rev_beta,
+            "byte-level identity: reordered keys/comment/trailing whitespace must change the unit hash"
+        );
+
+        // Byte-identical content in the second dir => identical revision (content-addressed).
+        s.write_uncommitted(beta_def, canonical.as_bytes()).unwrap();
+        assert_eq!(
+            s.definition_unit_rev("beta").unwrap(),
+            rev_alpha,
+            "identical bytes must hash identically across definition dirs"
+        );
+    }
+
+    /// W5(d): unit hash stability across clone / re-clone / re-init — git blob bytes are stable,
+    /// verified via `git cat-file blob HEAD:…` in each repo and independently recomputed hash.
+    #[test]
+    fn definition_unit_rev_stable_across_clone_reclone_and_reinit_via_git_blob_bytes() {
+        let tmp = TempDir::new("clone");
+        let src = tmp.path().join("store-src");
+        let s = Store::init(&src).unwrap();
+        let def_rel = "definitions/demo/definition.toml";
+        let ext_rel = "definitions/demo/extract.toml";
+        let def_bytes = b"[id]\nname = \"demo\"\nversion = 1\n";
+        let ext_bytes = b"[level.default]\nregex = 'x'\n";
+        s.write_uncommitted(def_rel, def_bytes).unwrap();
+        s.write_uncommitted(ext_rel, ext_bytes).unwrap();
+        s.commit_files(&[def_rel, ext_rel], "definition: demo updated", "tester", "seed")
+            .unwrap();
+        let rev_src = s.definition_unit_rev("demo").unwrap();
+        let src_def_blob = git_bytes(&s.path, &["cat-file", "blob", &format!("HEAD:{def_rel}")]).unwrap();
+        let src_ext_blob = git_bytes(&s.path, &["cat-file", "blob", &format!("HEAD:{ext_rel}")]).unwrap();
+        assert_eq!(src_def_blob, def_bytes);
+        assert_eq!(src_ext_blob, ext_bytes);
+        assert_eq!(rev_src, unit_rev_of(&src_def_blob, &src_ext_blob));
+
+        let clone_git = |from: &Path, to: &Path| {
+            let st = std::process::Command::new("git")
+                .arg("clone")
+                .arg("-q")
+                .arg(from)
+                .arg(to)
+                .status()
+                .expect("spawn git clone");
+            assert!(st.success(), "git clone {} -> {} failed: {:?}", from.display(), to.display(), st);
+        };
+
+        // Fresh clone (new .git object store + checkout) must keep identical blob bytes/hash.
+        let clone1 = tmp.path().join("store-clone1");
+        clone_git(&src, &clone1);
+        let sc1 = Store::open(&clone1).unwrap();
+        let clone1_def_blob = git_bytes(&sc1.path, &["cat-file", "blob", &format!("HEAD:{def_rel}")]).unwrap();
+        let clone1_ext_blob = git_bytes(&sc1.path, &["cat-file", "blob", &format!("HEAD:{ext_rel}")]).unwrap();
+        assert_eq!(clone1_def_blob, src_def_blob, "git blob bytes stable across clone");
+        assert_eq!(clone1_ext_blob, src_ext_blob);
+        assert_eq!(sc1.definition_unit_rev("demo").unwrap(), rev_src, "unit hash stable across clone");
+        assert_eq!(unit_rev_of(&clone1_def_blob, &clone1_ext_blob), rev_src);
+
+        // Re-clone the clone.
+        let clone2 = tmp.path().join("store-clone2");
+        clone_git(&clone1, &clone2);
+        let sc2 = Store::open(&clone2).unwrap();
+        let clone2_def_blob = git_bytes(&sc2.path, &["cat-file", "blob", &format!("HEAD:{def_rel}")]).unwrap();
+        let clone2_ext_blob = git_bytes(&sc2.path, &["cat-file", "blob", &format!("HEAD:{ext_rel}")]).unwrap();
+        assert_eq!(clone2_def_blob, src_def_blob);
+        assert_eq!(clone2_ext_blob, src_ext_blob);
+        assert_eq!(sc2.definition_unit_rev("demo").unwrap(), rev_src, "unit hash stable across re-clone");
+
+        // Re-init a fresh repo in temp and commit the same bytes via Store: identical blob bytes/hash.
+        let reinit = tmp.path().join("store-reinit");
+        let sr = Store::init(&reinit).unwrap();
+        sr.write_uncommitted(def_rel, def_bytes).unwrap();
+        sr.write_uncommitted(ext_rel, ext_bytes).unwrap();
+        sr.commit_files(&[def_rel, ext_rel], "definition: demo updated", "tester", "reinit")
+            .unwrap();
+        let reinit_def_blob = git_bytes(&sr.path, &["cat-file", "blob", &format!("HEAD:{def_rel}")]).unwrap();
+        let reinit_ext_blob = git_bytes(&sr.path, &["cat-file", "blob", &format!("HEAD:{ext_rel}")]).unwrap();
+        assert_eq!(reinit_def_blob, src_def_blob, "git blob bytes stable after re-init");
+        assert_eq!(reinit_ext_blob, src_ext_blob);
+        assert_eq!(sr.definition_unit_rev("demo").unwrap(), rev_src);
+        assert_eq!(unit_rev_of(&reinit_def_blob, &reinit_ext_blob), rev_src);
+    }
+
+    /// W5(b) + W6: `Lem-Definition` trailer equals the committed-blob unit hash; the private
+    /// staged helper (the exact source the trailer reads) sees STAGED index bytes, never the
+    /// mutated working tree. The TOCTOU staging drill writes v2 + `git add`, then mutates the
+    /// worktree to v3 before any commit: `staged_definition_unit_rev` must name v2 while
+    /// `definition_unit_rev` names v3. NOTE: `commit_files` runs `git add` and `git cat-file
+    /// :<rel>` synchronously in one call — there is no public API hook to mutate the worktree
+    /// between those two calls, so a TOCTOU race through the public commit API is unreachable;
+    /// the staged helper contract is pinned directly and commit trailers are cross-checked
+    /// against `git cat-file blob HEAD:…` (committed blobs) after commit.
+    #[test]
+    fn staged_definition_unit_rev_reads_staged_blobs_and_trailer_matches_committed_blobs() {
+        let tmp = TempDir::new("stagedunit");
+        let s = Store::init(tmp.path()).unwrap();
+        let def_rel = "definitions/demo/definition.toml";
+        let ext_rel = "definitions/demo/extract.toml";
+        let def1 = b"[id]\nname = \"demo\"\nversion = 1\n\n[launch]\nexe = \"a\"\n";
+        let ext1 = b"[level.default]\nregex = 'x'\n";
+        s.write_uncommitted(def_rel, def1).unwrap();
+        s.write_uncommitted(ext_rel, ext1).unwrap();
+        let c1 = s
+            .commit_files(&[def_rel, ext_rel], "definition: demo updated", "tester", "seed")
+            .unwrap();
+
+        // Trailer values must equal the committed blob bytes (staged path), not our input vars.
+        let committed_def = git_bytes(&s.path, &["cat-file", "blob", &format!("HEAD:{def_rel}")]).unwrap();
+        let committed_ext = git_bytes(&s.path, &["cat-file", "blob", &format!("HEAD:{ext_rel}")]).unwrap();
+        assert_eq!(committed_def, def1);
+        assert_eq!(committed_ext, ext1);
+        let unit1 = unit_rev_of(&committed_def, &committed_ext);
+        assert_eq!(s.definition_unit_rev("demo").unwrap(), unit1);
+        let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains(&format!("Lem-Definition: demo@{unit1}")), "{body}");
+        assert_ne!(unit1, sha256_hex(&committed_def)[..16].to_string(), "unit covers extract too");
+        for (rel, blob) in [(def_rel, &committed_def), (ext_rel, &committed_ext)] {
+            let file_rev = sha256_hex(blob)[..16].to_string();
+            assert!(body.contains(&format!("Lem-Revision: {file_rev}")), "{body}");
+            assert_eq!(s.staged_revision_of(rel).unwrap(), file_rev);
+        }
+
+        // Crafted staging drill: stage v2 blobs, then mutate worktree to v3 BEFORE any commit.
+        let def2 = b"[id]\nname = \"demo\"\nversion = 2\n\n[launch]\nexe = \"b\"\n";
+        let ext2 = b"[level.default]\nregex = 'y'\n";
+        s.write_uncommitted(def_rel, def2).unwrap();
+        s.write_uncommitted(ext_rel, ext2).unwrap();
+        git(&s.path, &["add", "--", def_rel]).unwrap();
+        git(&s.path, &["add", "--", ext_rel]).unwrap();
+        let def3 = b"[id]\nname = \"demo\"\nversion = 3\n\n[launch]\nexe = \"c\"\n";
+        let ext3 = b"[level.default]\nregex = 'z'\n";
+        s.write_uncommitted(def_rel, def3).unwrap();
+        s.write_uncommitted(ext_rel, ext3).unwrap();
+
+        // Single-file staged revision already has an equivalent test; extend to the unit hash.
+        assert_eq!(s.staged_revision_of(def_rel).unwrap(), sha256_hex(def2)[..16].to_string());
+        assert_eq!(s.staged_revision_of(ext_rel).unwrap(), sha256_hex(ext2)[..16].to_string());
+        assert_eq!(
+            s.staged_definition_unit_rev("demo").unwrap(),
+            unit_rev_of(def2, ext2),
+            "Lem-Definition trailer source must hash STAGED index blobs, not the mutated worktree"
+        );
+        assert_eq!(
+            s.definition_unit_rev("demo").unwrap(),
+            unit_rev_of(def3, ext3),
+            "working-tree read names the current worktree bytes"
+        );
+        assert_ne!(s.staged_definition_unit_rev("demo").unwrap(), s.definition_unit_rev("demo").unwrap());
+
+        // Fail-closed: missing staged definition blob is Err, never a silent empty hash.
+        assert!(
+            s.staged_definition_unit_rev("absent").is_err(),
+            "missing staged definition blob must propagate an error"
+        );
+
+        // Normal commit after the drill (git add re-stages worktree v3): the committed blobs and
+        // the trailer both name the v3 unit — committed-blob cross-check, not input buffers.
+        let c2 = s
+            .commit_files(&[def_rel, ext_rel], "definition: demo updated", "tester", "v3")
+            .unwrap();
+        assert_ne!(c1, c2);
+        let committed_def2 = git_bytes(&s.path, &["cat-file", "blob", &format!("HEAD:{def_rel}")]).unwrap();
+        let committed_ext2 = git_bytes(&s.path, &["cat-file", "blob", &format!("HEAD:{ext_rel}")]).unwrap();
+        assert_eq!(committed_def2, def3);
+        assert_eq!(committed_ext2, ext3);
+        let body2 = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body2.contains(&format!(
+            "Lem-Definition: demo@{}",
+            unit_rev_of(&committed_def2, &committed_ext2)
+        )), "{body2}");
+    }
 }

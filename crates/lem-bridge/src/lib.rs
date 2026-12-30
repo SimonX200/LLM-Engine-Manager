@@ -875,33 +875,57 @@ mod tests {
     fn cr_rewrites_share_one_seq_as_updates() {
         let (mut b, paths, _tmp) = test_bundle(
             "/bin/sh",
-            vec!["-c".into(), "printf 'load: 1%%\\rload: 2%%\\rload: 3%%\\n'".into()],
+            vec![
+                "-c".into(),
+                "printf 'load: 1%%\\rload: 2%%\\rload: 3%%\\nnext line\\n'".into(),
+            ],
             "cr",
         );
         b.bridge = "cr-test".into();
         let o = run_bridge(&b, &paths, None).unwrap();
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
         let lines: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(lines.len(), 3);
-        // §6.1: all three updates of one physical line share seq 1, and the raws stay intact
-        assert_eq!(lines.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 1, 1]);
+        assert_eq!(lines.len(), 4, "3 CR updates on physical line 1 + next physical line");
+        // §6.1: all three records of one physical line share seq 1; the next physical line gets
+        // seq 2 and its first record must reset update_idx to 0 (omitted on the wire).
+        assert_eq!(lines.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 1, 1, 2]);
         assert_eq!(
             lines.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(),
-            vec!["load: 1%", "load: 2%", "load: 3%"]
+            vec!["load: 1%", "load: 2%", "load: 3%", "next line"]
         );
-        assert_eq!(lines[0].kind, RecordKind::Line);
-        assert_eq!(lines[1].kind, RecordKind::Update);
-        assert_eq!(lines[2].kind, RecordKind::Update);
+        assert_eq!(
+            lines.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            vec![RecordKind::Line, RecordKind::Update, RecordKind::Update, RecordKind::Line]
+        );
         // §4.4/§6.1 dedup key (run_id, seq, update_idx): 0 for the physical line's first
-        // record, n for its n-th `\r` update sharing the same seq.
+        // record, n for its n-th `\r` update sharing the same seq; resets per line.
         assert_eq!(
             lines.iter().map(|r| r.update_idx).collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            vec![0, 1, 2, 0]
         );
         assert_eq!(
             lines.iter().map(|r| r.definition_rev.as_str()).collect::<Vec<_>>(),
-            vec!["0123456789abcdef", "0123456789abcdef", "0123456789abcdef"]
+            vec!["0123456789abcdef"; 4]
         );
+        // Wire pins: update_idx 0 is OMITTED; updates carry exact increasing `"update_idx":n`.
+        let vals: Vec<serde_json::Value> = txt
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            !vals[0].as_object().unwrap().contains_key("update_idx"),
+            "first record of physical line 1 must omit update_idx 0: {}",
+            vals[0]
+        );
+        assert_eq!(vals[1]["update_idx"], serde_json::json!(1), "{}", vals[1]);
+        assert_eq!(vals[2]["update_idx"], serde_json::json!(2), "{}", vals[2]);
+        assert!(
+            !vals[3].as_object().unwrap().contains_key("update_idx"),
+            "first record of physical line 2 must omit update_idx 0: {}",
+            vals[3]
+        );
+        assert!(vals[1].to_string().contains("\"update_idx\":1"));
+        assert!(vals[2].to_string().contains("\"update_idx\":2"));
     }
 
     #[test]
@@ -931,6 +955,14 @@ mod tests {
             assert_eq!(g.level, "gap", "gap record must carry level=gap");
             assert_eq!(g.raw, "", "gap marker has no raw line");
             assert!(g.ts_native.is_none(), "gap marker must not carry ts_native");
+            // §4.4/W3: update_idx is NEVER present on gap records (0 omitted on the wire).
+            assert_eq!(g.update_idx, 0, "gap record must carry update_idx 0: {g:?}");
+            let gap_json = serde_json::to_string(g).unwrap();
+            assert!(
+                !gap_json.contains("update_idx"),
+                "gap wire record must omit update_idx entirely: {gap_json}"
+            );
+            assert_eq!(g.definition_rev, "0123456789abcdef", "gap carries string definition_rev");
             let idle = g.idle_s.expect("gap record must carry idle_s");
             assert!(idle >= b.policy.heartbeat_s, "idle_s {idle} < heartbeat {}", b.policy.heartbeat_s);
             gap_seqs.push(g.seq);
@@ -988,6 +1020,11 @@ name = "ghost_metric"
             assert_eq!(gap.ts_source, TsSource::Ingest, "gap ts_source");
             assert!(gap.event.is_none(), "extraction attached event to gap: {gap:?}");
             assert!(gap.fields.is_empty(), "extraction attached fields to gap: {gap:?}");
+            assert_eq!(gap.update_idx, 0, "gap must never carry a nonzero update_idx: {gap:?}");
+            assert!(
+                !serde_json::to_string(gap).unwrap().contains("update_idx"),
+                "gap wire record must have no update_idx key: {gap:?}"
+            );
             assert!(gap.idle_s.is_some(), "gap marker keeps idle_s");
         }
     }
@@ -1060,7 +1097,15 @@ name = "ghost_metric"
 
         let st: serde_json::Value =
             serde_json::from_slice(&std::fs::read(paths.dir("secret-test").join("status.json")).unwrap()).unwrap();
-        assert_eq!(st["state"], "waiting_for_secret");
+        // W8: on-disk status.json state is the exact BridgeState enum wire name — P4 can consume
+        // both the status file and the StatusFrame without mapping drift.
+        let enum_wire = serde_json::to_value(BridgeState::WaitingForSecret).unwrap();
+        assert_eq!(enum_wire, serde_json::json!("waiting_for_secret"));
+        assert_eq!(
+            st["state"], enum_wire,
+            "status.json state must equal the BridgeState enum wire string: {st}"
+        );
+        assert_eq!(st["state"], serde_json::json!("waiting_for_secret"));
         assert_eq!(st["missing"], serde_json::json!(["absent_key"]));
         // rendered argv keeps the reference, never a resolved value
         let rendered: serde_json::Value = serde_json::from_slice(

@@ -65,17 +65,21 @@ assert not bad, f"failing test harnesses: {bad}"
 # 4 Doc-tests rows). Update when adding tests deliberately; drift fails loudly naming the harness.
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
-    "cli": 11,          # crates/lem/tests/cli.rs
+    "cli": 12,          # crates/lem/tests/cli.rs
     "mcp": 6,           # crates/lem/tests/mcp.rs
     "lem_bridge": 14,   # crates/lem-bridge/src/lib.rs
-    "lem_proto": 9,     # crates/lem-proto/src/lib.rs
+    "lem_proto": 14,    # crates/lem-proto/src/lib.rs (15th test is the deliberate W1 ignored probe)
     "lem_registry": 9,  # crates/lem-registry/src/lib.rs
-    "lem_store": 11,    # crates/lem-store/src/lib.rs
+    "lem_store": 14,    # crates/lem-store/src/lib.rs
     "Doc-tests lem_bridge": 0,
     "Doc-tests lem_proto": 0,
     "Doc-tests lem_registry": 0,
     "Doc-tests lem_store": 0,
 }
+# Deliberate ignored-test expectation (bumped from 0): the W1 lenient-foreign-payload probe
+# lives in lem_proto with a documented #[ignore] reason (see crates/lem-proto/src/lib.rs).
+# Every other harness must keep ignored == 0; drift fails loudly.
+EXPECTED_IGNORED = {"lem_proto": 1}
 seen = {}
 for name, status, passed_h, failed_h, ignored_h in rows:
     assert name in EXPECTED, (
@@ -87,25 +91,31 @@ for name in sorted(EXPECTED):
     entries = seen[name]
     assert len(entries) == 1, f"harness {name!r} produced multiple test-result rows: {entries}"
     status, passed_h, failed_h, ignored_h = entries[0]
-    assert status == "ok" and failed_h == 0 and ignored_h == 0, (
-        f"harness {name!r} not clean: status={status} failed={failed_h} ignored={ignored_h}"
+    want_ignored = EXPECTED_IGNORED.get(name, 0)
+    assert status == "ok" and failed_h == 0 and ignored_h == want_ignored, (
+        f"harness {name!r} not clean: status={status} failed={failed_h} "
+        f"ignored={ignored_h} expected_ignored={want_ignored}"
     )
     want = EXPECTED[name]
     assert passed_h == want, (
         f"harness {name!r}: expected exactly {want} passed tests, got {passed_h} "
         "(update EXPECTED when adding tests deliberately)"
     )
-    print(f"  harness {name}: {passed_h} passed == expected {want}, {failed_h} failed, {ignored_h} ignored")
+    print(f"  harness {name}: {passed_h} passed == expected {want}, {failed_h} failed, {ignored_h} ignored == expected {want_ignored}")
 passed = sum(r[2] for r in rows)
 ignored = sum(r[4] for r in rows)
-assert ignored == 0, f"ignored tests must stay 0, got {ignored} ignored across harnesses"
+expected_ignored_total = sum(EXPECTED_IGNORED.values())
+assert ignored == expected_ignored_total, (
+    f"ignored tests must equal the deliberate expectation {expected_ignored_total} "
+    f"(EXPECTED_IGNORED={EXPECTED_IGNORED}), got {ignored} ignored across harnesses"
+)
 assert passed == sum(EXPECTED.values()), (
     f"total passed {passed} != per-harness expected total {sum(EXPECTED.values())}"
 )
-print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored)")
+print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 63 passed), 0 failed, 0 ignored"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 72 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
@@ -608,6 +618,11 @@ assert kinds[0] == "line" and kinds[-1] == "line", f"must start/end with a line:
 gaps = recs[1:-1]
 assert gaps and all(r["kind"] == "gap" for r in gaps), f"gaps must be contiguous between lines: {kinds}"
 assert [r["seq"] for r in recs] == list(range(1, len(recs) + 1)), "seq must be distinct and contiguous 1..N"
+# §4.4/W3: gap records and plain lines both carry update_idx 0, omitted on the wire.
+assert all("update_idx" not in r for r in recs), "gap/plain line records must omit update_idx 0 (§4.4/W3)"
+assert all(
+    isinstance(r.get("definition_rev"), str) and len(r["definition_rev"]) == 16 for r in recs
+), "gap run records must carry hash16 definition_rev (§6)"
 for gap in gaps:
     assert gap["level"] == "gap", f"gap level: {gap['level']}"
     assert gap["raw"] == "", f"gap raw must be empty: {gap['raw']!r}"
@@ -618,7 +633,7 @@ for gap in gaps:
     )
 assert recs[0]["raw"] == "strata generate: dense weights loading"
 assert recs[-1]["raw"] == "done"
-print(f"gap-c: Line + {len(gaps)} contiguous Gap(s) + Line, seqs 1..{len(recs)} distinct, idle_s>=heartbeat {heartbeat}, level=gap raw='' ts_source=ingest no event/ts_native")
+print(f"gap-c: Line + {len(gaps)} contiguous Gap(s) + Line, seqs 1..{len(recs)} distinct, idle_s>=heartbeat {heartbeat}, level=gap raw='' ts_source=ingest no event/ts_native, no update_idx key (all records), definition_rev hash16")
 EOF
 then die "gap marker assertions"; fi
 ok "M0: silence emits Line→Gap+(≥1 contiguous)→Line marker (raw='', ts_source=ingest, no event/ts_native, idle_s>=heartbeat_s, seqs 1..N distinct, level=gap) (§6)"
@@ -639,6 +654,11 @@ assert kinds[0] == "line" and kinds[-1] == "line", f"must start/end with a line:
 gaps = recs[1:-1]
 assert gaps and all(r["kind"] == "gap" for r in gaps), f"gaps must be contiguous between lines: {kinds}"
 assert [r["seq"] for r in recs] == list(range(1, len(recs) + 1)), "seq must be distinct and contiguous 1..N"
+# §4.4/W3: gap records and plain lines both omit update_idx 0 on the wire.
+assert all("update_idx" not in r for r in recs), "gap/plain line records must omit update_idx 0 (§4.4/W3)"
+assert all(
+    isinstance(r.get("definition_rev"), str) and len(r["definition_rev"]) == 16 for r in recs
+), "gap run records must carry hash16 definition_rev (§6)"
 for gap in gaps:
     assert gap["level"] == "gap", f"gap level: {gap['level']}"
     assert gap["raw"] == "", f"gap raw must be empty: {gap['raw']!r}"
