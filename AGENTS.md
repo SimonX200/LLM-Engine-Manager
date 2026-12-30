@@ -28,6 +28,10 @@ work here**; [PLAN/PLAN.md](PLAN/PLAN.md) governs **what to build** — on any c
 - `lem-bridge` depends on nothing shared with the server except `lem-proto` (wire types, zero logic).
 - Only the server writes git; bridges/arbiters never do (§4.7).
 - No backtracking regex engines, period; extraction rules carry compiled-size limits (§7, §15).
+- **User-editable config files** (`desired.toml`, `definition.toml`, `extract.toml`, env-file
+  secrets): readers strip **one leading UTF-8 BOM** (`lem_proto::strip_utf8_bom`); git always
+  keeps the user's raw bytes, and tool/model inputs are never stripped. env-file parsing rejects
+  NUL bytes and pins grammar per line (see `secrets.rs` tests).
 - Docs in this repo are English. Commit style follows `git log` (`docs(plan):`, later
   `feat(P<N>):` per phase). A change to PLAN prose that alters a decision cites §15 with a reason —
   decision changes are plan changes, not drive-by edits.

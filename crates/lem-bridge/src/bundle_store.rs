@@ -15,9 +15,10 @@
 //! history on disk: §4.4 specifies one `bundle.prev.json`; git remains authoritative for
 //! revision history, so a diverged cache is drift to report, never something the bridge edits.
 //!
-//! Transitional asymmetry (T3, documented in both this module and `crates/lem/src/main.rs`):
-//! the only writer today is the CLI `lem bridge push` — in the M0/M2 shape the CLI plays the
-//! server and calls `BridgePaths::persist_bundle`, which delegates to `persist_bundle` below.
+//! Transitional asymmetry (T3+T4a, documented in both this module and `crates/lem/src/main.rs`):
+//! the only production writer today is the CLI `lem bridge push` — it calls
+//! `BridgePaths::apply_bundle` (validate-before-persist). `persist_bundle` below is the RAW
+//! writer: `pub` only for tests and the deliberate boot-gate drill, never for production use.
 //! The authoritative reader is the bridge (`load_bundle`). T8's push-over-transport delivers
 //! bundles to the bridge process itself and retires the CLI's direct client-side write; the
 //! on-disk shape and the atomic writer below stay unchanged by that move.
@@ -95,7 +96,28 @@ fn tmp_name(prefix_base: &str) -> String {
 fn checked_bridge_dir(state_dir: &Path, name: &str) -> R<PathBuf> {
     validate_bridge_name(name)
         .map_err(|why| err_box(format!("bad bridge name {name} (§4.5 slug rules, reserved words): {why}")))?;
-    Ok(state_dir.join("bridges").join(name))
+    let bridges = state_dir.join("bridges");
+    // Round-2 MAJOR-3: validating the NAME is not enough — a symlink at `bridges` or
+    // `bridges/<name>` redirects EVERY subsequent create/rename/chmod/fsync outside the
+    // state root (O_NOFOLLOW protects only the final file). Each intermediate component must
+    // be absent or a real directory. state_dir itself is the operator's choice and not
+    // resolved further. TOCTOU on these components is mitigated (not eliminated) by the
+    // 0700 directory modes; the supervisor (T4b) additionally holds apply.lock.
+    for comp in [bridges.as_path(), bridges.join(name).as_path()] {
+        match std::fs::symlink_metadata(comp) {
+            Ok(md) if md.file_type().is_dir() => {}
+            Ok(md) => {
+                return Err(err_box(format!(
+                    "state path {} is not a real directory ({}; symlinked state dirs are refused, §4.4)",
+                    comp.display(),
+                    if md.file_type().is_symlink() { "symlink" } else { "file" }
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(bridges.join(name))
 }
 
 /// Clear marker carried by a degraded load result (current `bundle.json` corrupt, previous
@@ -234,6 +256,9 @@ pub fn apply_bundle(
     persist_bundle(state_dir, b)
 }
 
+/// RAW writer — production must call [`apply_bundle`] (validation first). `pub` only so tests
+/// and the boot-gate drill can deliberately bypass the gate (documented exception).
+///
 /// Atomically persist `<state_dir>/bridges/<bundle.bridge>/bundle.json` (§4.4).
 ///
 /// Order (after name validation + `apply.lock` flock):
@@ -700,5 +725,39 @@ mod tests {
         let loaded = load_bundle(&state, "fault").unwrap().unwrap();
         assert_eq!(loaded.bundle, b1);
         assert!(!loaded.degraded);
+    }
+
+    #[test]
+    fn symlinked_state_directories_are_refused() {
+        // round-2 MAJOR-3: `bridges/<name>` or `bridges` as symlinks would redirect every
+        // write/chmod outside the state root — the component guard refuses before any IO.
+        #[cfg(unix)]
+        {
+            let (_tmp, state) = state_for("bstore-dirsym");
+            let victim = {
+                let v = state.parent().unwrap().join("victim-dir");
+                std::fs::create_dir_all(&v).unwrap();
+                v
+            };
+            std::fs::create_dir_all(state.join("bridges")).unwrap();
+            std::os::unix::fs::symlink(&victim, state.join("bridges/symname")).unwrap();
+            let e = persist_bundle(&state, &bundle_for("symname")).unwrap_err().to_string();
+            assert!(e.contains("not a real directory"), "dir symlink must be refused: {e}");
+            assert!(
+                !victim.join("bundle.json").exists(),
+                "nothing may land in the symlink target"
+            );
+
+            // bridges/ itself symlinked
+            let (_tmp2, state2) = state_for("bstore-dirsym2");
+            std::fs::create_dir_all(&state2).unwrap();
+            std::os::unix::fs::symlink(&victim, state2.join("bridges")).unwrap();
+            let e = persist_bundle(&state2, &bundle_for("anything")).unwrap_err().to_string();
+            assert!(e.contains("not a real directory"), "bridges symlink refused: {e}");
+            assert!(!victim.join("bundle.json").exists());
+            // load_bundle shares the guard
+            let e = load_bundle(&state, "symname").unwrap_err().to_string();
+            assert!(e.contains("not a real directory"), "load guard: {e}");
+        }
     }
 }

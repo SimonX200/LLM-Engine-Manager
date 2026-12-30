@@ -127,6 +127,7 @@ name = "lem-bridge"
 version = "0.0.1"
 dependencies = [
  "lem-proto",
+ "libc",
  "regex",
  "rustix",
  "serde",

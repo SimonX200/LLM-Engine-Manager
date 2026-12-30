@@ -394,41 +394,24 @@ pub struct RunOutcome {
     pub artifact_bytes: Vec<u8>,
 }
 
-/// Everything a session needs BEFORE the engine is spawned: the parsed extraction spec, the
-/// rendered launch view, the resolved env + conservative scrub set, and the per-run identity.
-/// Built by `prepare_session` — the single prepare step shared by the one-shot `run_bridge`
-/// path and the §4.2 supervisor's per-session loop (T4b: one implementation, no forks).
-pub(crate) struct PreparedSession {
-    pub spec: CompiledSpec,
-    pub rendered: render::Rendered,
-    pub env: BTreeMap<String, String>,
-    pub secret_values: Vec<String>,
-    pub run_id: String,
-    pub run_start: Instant,
-    pub run_date: String,
-}
-
-/// Why a session could not be prepared. `MissingSecrets` is the §4.4 WAIT state (the unified
-/// `missing` list, review E5 shape); `Failed` is any other render/resolve refusal (mode gate,
-/// containment escape, IO…) — fatal for the caller, never a wait.
-pub(crate) enum PrepareError {
-    MissingSecrets { missing: Vec<String> },
-    Failed(String),
-}
-
-/// Render + resolve for ONE session attempt: parse the extraction spec, generate the run id,
-/// render the launch templates (§11), persist `rendered.argv.json` (references only, §4.4 —
-/// written BEFORE secret resolution so a missing secret still leaves the launch view on
-/// disk), and resolve the `secret:`/`env_file:` refs (`secrets.rs` single source).
-///
-/// Validation is NOT part of this step: the §4.4 validate-before-apply boot gate lives with
-/// each caller (`run_bridge` and the supervisor each run `validate_bundle` once at boot).
-pub(crate) fn prepare_session(
+pub fn run_bridge(
     b: &Bundle,
     paths: &BridgePaths,
     secrets_dir: Option<&Path>,
-) -> Result<PreparedSession, PrepareError> {
-    let spec = parse_spec(&b.extraction_spec).map_err(|e| PrepareError::Failed(e.to_string()))?;
+) -> R<RunOutcome> {
+    // §4.4 boot gate (review B1): a persisted bundle is validated BEFORE any spawn or state
+    // write — a hand-edited or corrupt-but-parseable cache is refused, never executed.
+    if let Err(reports) = crate::validate::validate_bundle(
+        b,
+        crate::validate::PolicyLimits::default(),
+    ) {
+        return Err(format!(
+            "bundle failed validation at boot (§4.4 validate-before-apply): {}",
+            crate::validate::join_reports(&reports)
+        )
+        .into());
+    }
+    let spec = parse_spec(&b.extraction_spec)?;
     let run_start = Instant::now();
     let run_date = now_utc()[..10].to_string();
     let run_id = format!(
@@ -441,20 +424,16 @@ pub(crate) fn prepare_session(
     // struct supplies exe/args/cwd/env_file + env_refs AS WRITTEN (secret:/env_file: references,
     // never resolved values — resolution stays T3/§4.4). rendered.argv.json keeps the reference
     // values and the bundle content hash.
-    let rendered =
-        render::render_launch(b).map_err(|e| PrepareError::Failed(e.to_string()))?;
+    let rendered = render::render_launch(b)?;
     let rendered_path = paths.rendered(&b.bridge);
-    std::fs::create_dir_all(rendered_path.parent().unwrap())
-        .map_err(|e| PrepareError::Failed(format!("create rendered-argv dir: {e}")))?;
+    std::fs::create_dir_all(rendered_path.parent().unwrap())?;
     std::fs::write(
         &rendered_path,
         serde_json::to_vec_pretty(&serde_json::json!({
             "run_id": run_id, "exe": rendered.exe, "args": rendered.args, "cwd": rendered.cwd,
             "env": rendered.env_refs, "bundle_sha256": b.content_sha256(),
-        }))
-        .map_err(|e| PrepareError::Failed(format!("serialize rendered.argv.json: {e}")))?,
-    )
-    .map_err(|e| PrepareError::Failed(format!("write rendered.argv.json: {e}")))?;
+        }))?,
+    )?;
 
     // §4.4 secrets single source (`secrets.rs`): resolve `secret:<name>` and `env_file:<path>`
     // as written, enforce containment/mode/size gates, and collect the conservative scrub set
@@ -462,142 +441,40 @@ pub(crate) fn prepare_session(
     let (env, secret_values) = match secrets::resolve_env(&rendered.env_refs, secrets_dir) {
         Ok(pair) => pair,
         Err(e) if e.code == "missing_secret" => {
+            // waiting_for_secret, not a crash loop (§4.4); wire string from BridgeState.
             // `e.missing` carries the UNIFIED prefixed shape (review E5): every entry is
             // `secret:<name>` or `env_file:<path>`, sorted and deduped.
-            return Err(PrepareError::MissingSecrets { missing: e.missing });
+            let missing = e.missing.clone();
+            let status = paths.dir(&b.bridge).join("status.json");
+            std::fs::write(
+                &status,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "state": serde_json::to_value(BridgeState::WaitingForSecret)?,
+                    "missing": missing,
+                    "at": now_utc()
+                }))?,
+            )?;
+            return Err(format!("missing_secret: {}", missing.join(",")).into());
         }
-        Err(e) => return Err(PrepareError::Failed(e.to_string())),
+        Err(e) => return Err(e.into()),
     };
     // §4.4: resolved secret VALUES (secret: contents + EVERY env_file resolved value) are
     // scrubbed from every log record by the bridge itself, independent of [redact.*] rules;
     // plain literal env values never enter the set.
-    Ok(PreparedSession {
-        spec,
-        rendered,
-        env,
-        secret_values,
-        run_id,
-        run_start,
-        run_date,
-    })
-}
 
-/// One lifecycle event out of `run_session` (T4b): the supervisor maps these to status.json
-/// transitions + `engine.pid` bookkeeping without owning any of the ingest machinery.
-pub(crate) enum SessionEvent {
-    /// The engine child was spawned — the pid is handed over immediately.
-    Spawned(u32),
-    /// The drain began: SIGTERM was forwarded to the engine (§4.2 graceful drain).
-    Draining,
-}
-
-pub(crate) struct SessionRequest<'a> {
-    pub bundle: &'a Bundle,
-    pub paths: &'a BridgePaths,
-    pub prepared: &'a PreparedSession,
-    /// Supervisor drain watch (§4.2): when this flag flips true, the ingest loop forwards
-    /// SIGTERM to the engine, waits `drain_timeout`, then SIGKILLs if it is still alive.
-    /// `None` = one-shot (`run_bridge`): no drain, original heartbeat polling cadence.
-    pub stop: Option<&'a AtomicBool>,
-    pub drain_timeout: Duration,
-    /// Lifecycle events (spawn pid / drain start). ONE event closure — the supervisor's
-    /// status writer stays under a single mutable borrow.
-    pub on_event: Option<&'a mut dyn FnMut(SessionEvent)>,
-    /// Keep the in-memory artifact copy (the CLI one-shot publishes it). The supervisor
-    /// passes false: the WAL file is its durable record and a long session must not buffer
-    /// the whole log in RAM.
-    pub collect_artifact: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct SessionOutcome {
-    pub run_id: String,
-    pub records: u64,
-    pub exit_code: Option<i32>,
-    pub crash_class: String,
-    pub artifact_bytes: Vec<u8>,
-    /// Engine pid — 0 when the session was aborted before spawn (stop flag observed during
-    /// `start_delay_s`).
-    pub pid: u32,
-    /// Wall time from spawn to engine reap — the supervisor's crash-classification input
-    /// (quick-crash threshold: `supervisor::CRASH_QUICK_S`). Zero when aborted.
-    pub survived: Duration,
-    /// True when the stop flag was observed during the session (drain ran, or the session
-    /// was aborted before spawn).
-    pub stop_observed: bool,
-    /// True when SIGKILL was needed after the drain timeout expired.
-    pub killed: bool,
-}
-
-/// Spawn + ingest ONE engine session: start_delay → spawn → reader threads → §6 ordering +
-/// §4.4 scrub → per-run WAL → (§4.2 drain watch) → reap. The shared core under the one-shot
-/// `run_bridge` path AND the supervisor's session loop (T4b: no copy-paste forks).
-pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
-    let SessionRequest {
-        bundle: b,
-        paths,
-        prepared,
-        stop,
-        drain_timeout,
-        mut on_event,
-        collect_artifact,
-    } = req;
-    let spec = &prepared.spec;
-    let rendered = &prepared.rendered;
-    let env = &prepared.env;
-    let secret_values = &prepared.secret_values;
-    let run_id = prepared.run_id.as_str();
-    let run_start = &prepared.run_start;
-    let run_date = prepared.run_date.as_str();
-    let aborted = |stop_observed: bool| SessionOutcome {
-        run_id: run_id.to_string(),
-        records: 0,
-        exit_code: None,
-        crash_class: "aborted".to_string(),
-        artifact_bytes: Vec::new(),
-        pid: 0,
-        survived: Duration::ZERO,
-        stop_observed,
-        killed: false,
-    };
-
-    // §4.4 boot policy: start_delay_s before the engine comes up — stop-aware (sliced sleep)
-    // when the supervisor watches, plain sleep on the one-shot path (identical to before).
     if b.policy.start_delay_s > 0.0 {
-        let d = Duration::from_secs_f64(b.policy.start_delay_s);
-        match stop {
-            None => std::thread::sleep(d),
-            Some(flag) => {
-                let deadline = Instant::now() + d;
-                while Instant::now() < deadline {
-                    if flag.load(Ordering::SeqCst) {
-                        return Ok(aborted(true));
-                    }
-                    std::thread::sleep((deadline - Instant::now()).min(Duration::from_millis(50)));
-                }
-            }
-        }
+        std::thread::sleep(Duration::from_secs_f64(b.policy.start_delay_s));
     }
-    if let Some(flag) = stop {
-        if flag.load(Ordering::SeqCst) {
-            return Ok(aborted(true));
-        }
-    }
-    let spawn_instant = Instant::now();
     let mut child: Child = Command::new(&rendered.exe)
         .args(&rendered.args)
         .current_dir(&rendered.cwd)
         .env_clear()
-        .envs(env)
+        .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn {} failed: {e}", rendered.exe))?;
-    let engine_pid = child.id();
-    if let Some(h) = on_event.as_mut() {
-        (*h)(SessionEvent::Spawned(engine_pid));
-    }
 
     // reader thread: physical lines (bytes, lossy) to the main loop (§6.1)
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -665,14 +542,14 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
             // §4.4: scrub resolved secret values BEFORE the line becomes a record — the single
             // point covering WAL, artifact and any future forwarding. Scrubbing before cap_line
             // also prevents a hidden secret from leaking as a truncated prefix.
-            let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), secret_values);
+            let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), &secret_values);
             let (truncated, capped) = cap_line(&raw_full, b.policy.max_line_bytes);
             let raw = capped.strip_suffix('\n').unwrap_or(&capped).to_string();
-            let (ts_native, ts_source, level, event, mut fields) = spec.ingest(&raw, run_date);
-            let ts_native = ts_native.map(|s| scrub_secrets(&s, secret_values));
-            let event = event.map(|s| scrub_secrets(&s, secret_values));
+            let (ts_native, ts_source, level, event, mut fields) = spec.ingest(&raw, &run_date);
+            let ts_native = ts_native.map(|s| scrub_secrets(&s, &secret_values));
+            let event = event.map(|s| scrub_secrets(&s, &secret_values));
             for v in fields.values_mut() {
-                scrub_json_text(v, secret_values);
+                scrub_json_text(v, &secret_values);
             }
             if truncated {
                 fields.insert("truncated".into(), serde_json::json!(true));
@@ -680,7 +557,7 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
             (raw, ts_native, ts_source, level, event, fields)
         };
         let rec = LogRecord {
-            run_id: run_id.to_string(),
+            run_id: run_id.clone(),
             engine_id: b.bridge.clone(),
             config_rev: b.config_rev.clone(),
             definition_rev: b.definition_rev.clone(),
@@ -699,9 +576,7 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
         };
         let line = serde_json::to_string(&rec).expect("record serializes");
         let _ = writeln!(wal, "{line}"); // WAL: own persistence (§4.2)
-        if collect_artifact {
-            let _ = writeln!(artifact, "{line}"); // what the harness will publish as artifact
-        }
+        let _ = writeln!(artifact, "{line}"); // what the harness will publish as artifact
         records += 1;
     };
 
@@ -739,40 +614,8 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
         }};
     }
 
-    // §4.2 drain watch + ingest loop. Polling cadence: the one-shot keeps the heartbeat
-    // cadence exactly; a supervised session polls at ≤100 ms so a stop request is answered
-    // promptly and the drain deadline is respected even with a long production heartbeat.
-    let mut reaped: Option<ExitStatus> = None;
-    let mut term_sent = false;
-    let mut kill_sent = false;
-    let mut drain_deadline: Option<Instant> = None;
-    let tick = match stop {
-        Some(_) => hb.min(Duration::from_millis(100)),
-        None => hb,
-    };
     loop {
-        if let Some(flag) = stop {
-            if flag.load(Ordering::SeqCst) {
-                if !term_sent {
-                    term_sent = true;
-                    drain_deadline = Some(Instant::now() + drain_timeout);
-                    if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
-                        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
-                    }
-                    if let Some(h) = on_event.as_mut() {
-                        (*h)(SessionEvent::Draining);
-                    }
-                } else if let Some(dl) = drain_deadline {
-                    if !kill_sent && Instant::now() >= dl {
-                        kill_sent = true;
-                        if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
-                            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
-                        }
-                    }
-                }
-            }
-        }
-        match rx.recv_timeout(tick) {
+        match rx.recv_timeout(hb) {
             Ok(buf) => handle_physical!(buf),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let idle = last_emit.elapsed().as_secs_f64();
@@ -787,23 +630,14 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
         while let Ok(buf) = rx.try_recv() {
             handle_physical!(buf);
         }
-        if reaped.is_none() {
-            if let Some(st) = child.try_wait().ok().flatten() {
-                reaped = Some(st);
-                if rx.recv().is_err() {
-                    break; // child gone and channel drained
-                }
-            }
+        if child.try_wait().ok().flatten().is_some() && rx.recv().is_err() {
+            break; // child gone and channel drained
         }
         while let Ok(buf) = rx.try_recv() {
             handle_physical!(buf);
         }
     }
-    let status = match reaped {
-        Some(s) => s,
-        None => child.wait()?,
-    };
-    let survived = spawn_instant.elapsed();
+    let status = child.wait()?;
     let exit_code = status.code();
     let crash_class = if status.success() {
         "ok"
@@ -813,68 +647,12 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
         "error_exit"
     };
     wal.flush()?;
-    Ok(SessionOutcome {
-        run_id: run_id.to_string(),
+    Ok(RunOutcome {
+        run_id,
         records,
         exit_code,
         crash_class: crash_class.to_string(),
         artifact_bytes: artifact,
-        pid: engine_pid,
-        survived,
-        stop_observed: term_sent,
-        killed: kill_sent,
-    })
-}
-
-pub fn run_bridge(
-    b: &Bundle,
-    paths: &BridgePaths,
-    secrets_dir: Option<&Path>,
-) -> R<RunOutcome> {
-    // §4.4 boot gate (review B1): a persisted bundle is validated BEFORE any spawn or state
-    // write — a hand-edited or corrupt-but-parseable cache is refused, never executed.
-    if let Err(reports) = crate::validate::validate_bundle(
-        b,
-        crate::validate::PolicyLimits::default(),
-    ) {
-        return Err(format!(
-            "bundle failed validation at boot (§4.4 validate-before-apply): {}",
-            crate::validate::join_reports(&reports)
-        )
-        .into());
-    }
-    let prepared = match prepare_session(b, paths, secrets_dir) {
-        Ok(p) => p,
-        Err(PrepareError::MissingSecrets { missing }) => {
-            // waiting_for_secret, not a crash loop (§4.4); wire string from BridgeState.
-            let status = paths.dir(&b.bridge).join("status.json");
-            std::fs::write(
-                &status,
-                serde_json::to_vec_pretty(&serde_json::json!({
-                    "state": serde_json::to_value(BridgeState::WaitingForSecret)?,
-                    "missing": missing,
-                    "at": now_utc()
-                }))?,
-            )?;
-            return Err(format!("missing_secret: {}", missing.join(",")).into());
-        }
-        Err(PrepareError::Failed(e)) => return Err(e.into()),
-    };
-    let outcome = run_session(SessionRequest {
-        bundle: b,
-        paths,
-        prepared: &prepared,
-        stop: None,
-        drain_timeout: Duration::ZERO,
-        on_event: None,
-        collect_artifact: true,
-    })?;
-    Ok(RunOutcome {
-        run_id: outcome.run_id,
-        records: outcome.records,
-        exit_code: outcome.exit_code,
-        crash_class: outcome.crash_class,
-        artifact_bytes: outcome.artifact_bytes,
     })
 }
 
@@ -1600,7 +1378,7 @@ name = "ghost_metric"
         b.policy.heartbeat_s = 3.0;
         // §4.4 floors require max_line_bytes >= 64; the cap (66) now lands 2 bytes INTO the
         // secret's original span (offset 64), pinning that scrub happens BEFORE cap_line.
-        b.policy.max_line_bytes = 66;
+        b.policy.max_line_bytes = 76;
         set_env_ref(&mut b, "API_KEY", "secret:demo_key");
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
@@ -1608,7 +1386,9 @@ name = "ghost_metric"
         write_secret_file(&secrets.join("demo_key"), secret_value, 0o400);
         // raw line: 60 A's + pre-<secret>-post; secret starts at byte 64, so cap 66 cuts the
         // RAW span at "le" — a cap-before-scrub implementation would leak that prefix. The
-        // scrubbed line is 60A + pre-[redacted]-post = 78 bytes -> cut at 66 removes 12.
+        // scrubbed line is 60A + pre-[redacted]-post = 79 bytes -> cut at 76 removes 3.
+        // 76 keeps the full [redacted] marker while still slicing the RAW secret span at
+        // exactly 12 bytes — a cap-before-scrub implementation would emit needle[..12].
         b.launch.args = vec![
             "-c".into(),
             format!(
@@ -1629,7 +1409,7 @@ name = "ghost_metric"
         assert_eq!(recs.len(), 1);
         assert_eq!(wal_recs.len(), 1);
         let expected = format!(
-            "{}pre-[r [truncated 13 bytes]",
+            "{}pre-[redacted]-p [truncated 3 bytes]",
             "A".repeat(60)
         );
         assert_eq!(recs[0].raw, expected, "artifact raw mismatch");
@@ -1638,7 +1418,7 @@ name = "ghost_metric"
         // the cap intentionally slices the marker itself ("[r") — what matters is that NO
         // secret bytes survive; a half marker leaks nothing.
         assert!(recs[0].raw.starts_with(&"A".repeat(60)), "cut moved content: {}", recs[0].raw);
-        assert!(recs[0].raw.contains("[truncated 13 bytes]"), "truncation marker lost: {}", recs[0].raw);
+        assert!(recs[0].raw.contains("[redacted]") && recs[0].raw.contains("[truncated 3 bytes]"), "truncation marker lost: {}", recs[0].raw);
         // Neither the full secret nor any 12-char prefix may appear in artifact or WAL.
         for blob in [txt.as_str(), wal_txt.as_str()] {
             assert!(!blob.contains(secret_value), "secret leaked: {blob}");

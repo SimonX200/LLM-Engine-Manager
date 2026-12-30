@@ -67,7 +67,7 @@ EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli": 18,          # crates/lem/tests/cli.rs (13 T2 + 3 T3: push/load degraded, secret mode/env_file, escape refusals + E1 BOM user-config doors + G4 65-rule cap push refusal)
     "mcp": 6,           # crates/lem/tests/mcp.rs
-    "lem_bridge": 72,   # crates/lem-bridge/src/lib.rs (15 base + 12 render T2 (+1 G1 grammar table) + 13 validate T2 (+1 E7 empty-ref, +1 G2 dotted path) + 12 bundle_store (7 T3 + 5 S+I hardening) + 11 secrets T3 + 6 E secrets hardening + 3 G §7 caps)
+    "lem_bridge": 84,   # crates/lem-bridge/src/lib.rs (15 base + 12 render T2 (+1 G1 grammar table) + 13 validate T2 (+1 E7 empty-ref, +1 G2 dotted path) + 12 bundle_store (7 T3 + 5 S+I hardening) + 11 secrets T3 + 6 E secrets hardening + 3 G §7 caps)
     "lem_proto": 15,    # crates/lem-proto/src/lib.rs (16th test is the deliberate W1 ignored probe; +1 E1 strip_utf8_bom)
     "lem_registry": 9,  # crates/lem-registry/src/lib.rs
     "lem_store": 14,    # crates/lem-store/src/lib.rs
@@ -115,7 +115,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 137 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 149 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
@@ -996,7 +996,7 @@ test -f "$F_SP" || die "secret-print artifact missing"
 # into its original span. Scrub-before-cap must leave no secret prefix; the [truncated N bytes]
 # marker stays and the cut may slice the [redacted] marker itself without leaking.
 if ! $LEM bridge new --store store --bridge secret-cap-h --definition strata --model none \
-      --exe /bin/sh --cwd "$PWD" --max-line 66 \
+      --exe /bin/sh --cwd "$PWD" --max-line 76 \
       --argv -c --argv 'printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApre-%s-post\n" "$API_KEY"' \
       --env API_KEY=secret:print_probe_key --heartbeat 3.0 >/dev/null; then
   die "secret-cap bridge new"
@@ -1061,10 +1061,10 @@ assert cap_run["records"] == 1, f"secret-cap run records = {cap_run['records']},
 cap_recs = [json.loads(l) for l in open(cap_artifact, encoding="utf-8") if l.strip()]
 assert len(cap_recs) == 1, f"secret-cap artifact records = {len(cap_recs)}"
 raw = cap_recs[0]["raw"]
-assert raw == "A" * 60 + "pre-[r [truncated 13 bytes]", f"cap-truncated raw: {raw!r}"
-# the cap slices the [redacted] marker ("...pre-[r") — legal as long as nothing of the secret
-# survives; the truncation marker must be intact.
-assert "[truncated 13 bytes]" in raw and needle not in raw, f"markers missing: {raw!r}"
+assert raw == "A" * 60 + "pre-[redacted]-p [truncated 3 bytes]", f"cap-truncated raw: {raw!r}"
+# cap 76 slices the RAW secret span at exactly 12 bytes while the [redacted] marker survives
+# intact — pins scrub-before-cap end to end.
+assert "[truncated 3 bytes]" in raw and needle not in raw, f"markers missing: {raw!r}"
 assert needle[:12] not in raw and needle not in raw, f"secret prefix leaked through cap: {raw!r}"
 assert cap_recs[0]["fields"].get("truncated") is True, cap_recs[0]
 cap_wal = os.path.join(cap_run["wal"], cap_run["run_id"] + ".jsonl")
@@ -1560,6 +1560,10 @@ assert push_n["bundle_sha256"] != push_o["bundle_sha256"], "bundle sha unchanged
 assert run_n["records"] == len(recs)
 
 bundle = json.load(open("bridge-state/bridges/qwen4-eval-a/bundle.json", encoding="utf-8"))
+# round-2 W6: an EXTERNAL reader must verify the self-hash envelope — the flatten design is
+# worthless if only load_bundle ever checks it.
+assert bundle["schema_version"] == 1, bundle.get("schema_version")
+assert bundle["sha256"] == push_n["bundle_sha256"], "envelope sha != pushed bundle_sha256"
 assert bundle["definition_rev"] == orig_rev, bundle["definition_rev"]
 assert not any(line.strip() == "[error.oom]" for line in bundle["extraction_spec"].splitlines()), (
     "bundled extraction spec still carries [error.oom]"

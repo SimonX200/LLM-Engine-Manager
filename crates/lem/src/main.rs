@@ -728,8 +728,9 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     })
 }
 
-// Transitional CLI write (T3): `bridge push` plays the server and directly persists the
-// bridge-state cache via `BridgePaths::persist_bundle` (the same atomic writer + prev
+// Transitional CLI write (T3, updated by T4a): `bridge push` plays the server and persists the
+// bridge-state cache via `BridgePaths::apply_bundle` — the §4.4 validate-before-apply gate in
+// front of the SAME atomic writer + prev
 // rotation as `lem_bridge::bundle_store`). The bridge's boot loader tolerates the on-disk
 // file identically (`load_bundle` reads `bundle.json` only, degraded fallback to prev). T8's
 // push-over-transport moves delivery into the bridge process and removes this direct write.
@@ -751,9 +752,16 @@ fn c_bridge_push(a: &[String]) -> R<()> {
     };
     // §4.4 validate-before-apply LIVE (review B1): invalid bundle ⇒ error record, NOTHING
     // persisted (apply_bundle validates before the atomic writer runs).
-    paths
-        .apply_bundle(&b)
-        .map_err(|e| CliFail::new("bundle_invalid", e.to_string()))?;
+    paths.apply_bundle(&b).map_err(|e| {
+        // round-2 W9: only VALIDATION rejections are data errors (§12.5 exit 2); flock/IO
+        // failures stay internal (1) so operators see the right class.
+        let msg = e.to_string();
+        if msg.starts_with("bundle rejected by validation") {
+            CliFail::new("bundle_invalid", msg)
+        } else {
+            CliFail::new("internal", msg)
+        }
+    })?;
     print_ok(&serde_json::json!({
         "bridge": bridge,
         "bundle_sha256": b.content_sha256(),
@@ -802,7 +810,16 @@ fn c_bridge_run(a: &[String]) -> R<()> {
     // Render bridge-side before spawning (same §11 renderer run_bridge applies); this also gives
     // the run record its concrete engine_path without any pre-rendered bundle field.
     let rendered = render_launch(&bundle)?;
-    let outcome = run_bridge(&bundle, &paths, secrets.exists().then_some(secrets.as_path()))?;
+    let outcome = run_bridge(&bundle, &paths, secrets.exists().then_some(secrets.as_path()))
+        .map_err(|e| {
+            // a persisted bundle refused by the §4.4 boot gate is a data error too (exit 2)
+            let msg = e.to_string();
+            if msg.contains("failed validation at boot") || msg.contains("bundle_sha_mismatch") {
+                CliFail::new("bundle_invalid", msg)
+            } else {
+                CliFail::new("internal", msg)
+            }
+        })?;
     let ended_at = now_utc();
     let mut out = serde_json::json!({
         "bridge": bridge, "run_id": outcome.run_id, "records": outcome.records,
@@ -1009,5 +1026,7 @@ mod tests {
         assert_eq!(exit_code_for("no_such_bridge"), 3);
         assert_eq!(exit_code_for("search_failed"), 1);
         assert_eq!(exit_code_for("internal"), 1);
+        // round-2 W9: bundle_invalid is a DATA error class → 2 (not precondition 3)
+        assert_eq!(exit_code_for("bundle_invalid"), 2);
     }
 }

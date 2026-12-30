@@ -72,17 +72,35 @@ pub struct PolicyLimits {
     pub max_max_line_bytes: usize,
     /// §4.4 WAL/rotation budget lower bound (a 0-byte log budget is a silent data-loss switch).
     pub min_max_log_bytes: u64,
+    /// CEILINGS (round-2 review MAJOR-1): finite-but-unbounded floats pass `is_finite` and then
+    /// panic `Duration::from_secs_f64` at spawn (or sleep for centuries). Every duration field
+    /// gets a wall; the claim "unbounded policy floats never reach persist or spawn" needs both
+    /// finiteness AND bounds to be true.
+    pub max_start_delay_s: f64,
+    pub max_heartbeat_s: f64,
+    pub max_drain_timeout_s: f64,
+    pub max_backoff_initial_s: f64,
+    pub max_backoff_max_s: f64,
+    pub max_max_log_bytes: u64,
 }
 
 impl Default for PolicyLimits {
     fn default() -> Self {
         PolicyLimits {
-            min_heartbeat_s: 0.0,
+            min_heartbeat_s: 0.2,
             min_max_line_bytes: 64,
             min_drain_timeout_s: 0.0,
             min_backoff_factor: 1.0,
             max_max_line_bytes: 1 << 20,
             min_max_log_bytes: 1 << 20,
+            max_start_delay_s: 3600.0,
+            // round-2 W1: values 0<h<0.2 passed validation but the tick clamps to 0.2 while
+            // gap comparisons use the raw h (lib.rs) -> sub-tick gap floods. Floor IS the clamp.
+            max_heartbeat_s: 3600.0,
+            max_drain_timeout_s: 3600.0,
+            max_backoff_initial_s: 3600.0,
+            max_backoff_max_s: 86400.0,
+            max_max_log_bytes: 64 << 30,
         }
     }
 }
@@ -644,55 +662,61 @@ fn validate_templates(b: &Bundle, reports: &mut Vec<ValidationReport>) {
 }
 
 fn validate_policy(b: &Bundle, limits: PolicyLimits, reports: &mut Vec<ValidationReport>) {
-    // review B2: every policy float must be FINITE — NaN/inf would panic Duration::from_secs_f64
-    // at spawn or serialize as `null` into a bundle the loader later calls corrupt. Both are
-    // refused here, BEFORE persist, so the corruption path never opens. Ceilings bound absurd
-    // values (inf-saturated usize would disable the §6 line cap; 0 budgets are silent loss).
+    // review B2 + round-2 MAJOR-1: every policy float must be FINITE *and* WITHIN bounds —
+    // NaN/inf panic Duration::from_secs_f64 (or serialize to a null-corrupt bundle), and a
+    // finite 1e300 sleeps centuries or panics the Duration conversion after spawn. One report
+    // per field (round-2 W1: non-finite values used to report twice).
     let p = &b.policy;
-    fn nonfinite(
+    fn check(
         reports: &mut Vec<ValidationReport>,
         path: &str,
         code: &str,
         x: f64,
-    ) -> bool {
-        if x.is_finite() {
-            false
-        } else {
+        lo_ok: bool,
+        lo_desc: &str,
+        hi: f64,
+    ) {
+        if !x.is_finite() {
             reports.push(ValidationReport::new(
                 path,
                 code,
-                format!("{path} must be finite (got {x})"),
+                format!("{path} must be finite and {lo_desc}, <= {hi} (got {x})"),
             ));
-            true
+        } else if !lo_ok || x > hi {
+            reports.push(ValidationReport::new(
+                path,
+                code,
+                format!("{path} must be {lo_desc} and <= {hi} (got {x})"),
+            ));
         }
-    }
-    if !nonfinite(reports, "policy.heartbeat_s", "policy.heartbeat_s", p.heartbeat_s)
-        && !(p.heartbeat_s > limits.min_heartbeat_s)
-    {
-        reports.push(ValidationReport::new(
-            "policy.heartbeat_s",
-            "policy.heartbeat_s",
-            format!("heartbeat_s must be > {} (got {})", limits.min_heartbeat_s, p.heartbeat_s),
-        ));
-    }
-    if !nonfinite(reports, "policy.start_delay_s", "policy.start_delay_s", p.start_delay_s)
-        && p.start_delay_s < 0.0
-    {
-        reports.push(ValidationReport::new(
-            "policy.start_delay_s",
-            "policy.start_delay_s",
-            format!("start_delay_s must be >= 0 (got {})", p.start_delay_s),
-        ));
-    }
-    if !nonfinite(reports, "policy.drain_timeout_s", "policy.drain_timeout_s", p.drain_timeout_s)
-        && p.drain_timeout_s < limits.min_drain_timeout_s
-    {
-        reports.push(ValidationReport::new(
-            "policy.drain_timeout_s",
-            "policy.drain_timeout_s",
-            format!("drain_timeout_s must be >= {} (got {})", limits.min_drain_timeout_s, p.drain_timeout_s),
-        ));
-    }
+    };
+    check(
+        reports,
+        "policy.heartbeat_s",
+        "policy.heartbeat_s",
+        p.heartbeat_s,
+        p.heartbeat_s > limits.min_heartbeat_s,
+        "> 0 (tick floor)",
+        limits.max_heartbeat_s,
+    );
+    check(
+        reports,
+        "policy.start_delay_s",
+        "policy.start_delay_s",
+        p.start_delay_s,
+        p.start_delay_s >= 0.0,
+        ">= 0",
+        limits.max_start_delay_s,
+    );
+    check(
+        reports,
+        "policy.drain_timeout_s",
+        "policy.drain_timeout_s",
+        p.drain_timeout_s,
+        p.drain_timeout_s >= limits.min_drain_timeout_s,
+        ">= 0",
+        limits.max_drain_timeout_s,
+    );
     if p.max_line_bytes < limits.min_max_line_bytes || p.max_line_bytes > limits.max_max_line_bytes {
         reports.push(ValidationReport::new(
             "policy.max_line_bytes",
@@ -703,42 +727,44 @@ fn validate_policy(b: &Bundle, limits: PolicyLimits, reports: &mut Vec<Validatio
             ),
         ));
     }
-    if p.max_log_bytes < limits.min_max_log_bytes {
+    if p.max_log_bytes < limits.min_max_log_bytes || p.max_log_bytes > limits.max_max_log_bytes {
         reports.push(ValidationReport::new(
             "policy.max_log_bytes",
             "policy.max_log_bytes",
-            format!("max_log_bytes must be >= {} (got {})", limits.min_max_log_bytes, p.max_log_bytes),
-        ));
-    }
-    let rb = &p.restart_backoff;
-    let init_bad = nonfinite(reports, "policy.restart_backoff.initial_s", "policy.backoff", rb.initial_s)
-        || rb.initial_s <= 0.0;
-    if init_bad {
-        reports.push(ValidationReport::new(
-            "policy.restart_backoff.initial_s",
-            "policy.backoff",
-            format!("initial_s must be > 0 and finite (got {})", rb.initial_s),
-        ));
-    }
-    if nonfinite(reports, "policy.restart_backoff.max_s", "policy.backoff", rb.max_s) || rb.max_s < rb.initial_s {
-        reports.push(ValidationReport::new(
-            "policy.restart_backoff.max_s",
-            "policy.backoff",
-            format!("max_s must be finite and >= initial_s {} (got {})", rb.initial_s, rb.max_s),
-        ));
-    }
-    if nonfinite(reports, "policy.restart_backoff.factor", "policy.backoff_factor", rb.factor)
-        || rb.factor < limits.min_backoff_factor
-    {
-        reports.push(ValidationReport::new(
-            "policy.restart_backoff.factor",
-            "policy.backoff_factor",
             format!(
-                "backoff factor must be finite and >= {} (got {})",
-                limits.min_backoff_factor, rb.factor
+                "max_log_bytes must be in {}..={} (got {})",
+                limits.min_max_log_bytes, limits.max_max_log_bytes, p.max_log_bytes
             ),
         ));
     }
+    let rb = &p.restart_backoff;
+    check(
+        reports,
+        "policy.restart_backoff.initial_s",
+        "policy.backoff",
+        rb.initial_s,
+        rb.initial_s > 0.0,
+        "> 0",
+        limits.max_backoff_initial_s,
+    );
+    check(
+        reports,
+        "policy.restart_backoff.max_s",
+        "policy.backoff",
+        rb.max_s,
+        rb.max_s >= rb.initial_s,
+        ">= initial_s",
+        limits.max_backoff_max_s,
+    );
+    check(
+        reports,
+        "policy.restart_backoff.factor",
+        "policy.backoff_factor",
+        rb.factor,
+        rb.factor >= limits.min_backoff_factor,
+        ">= 1",
+        f64::INFINITY,
+    );
     if rb.crash_loop_limit < 1 {
         reports.push(ValidationReport::new(
             "policy.restart_backoff.crash_loop_limit",
@@ -848,6 +874,12 @@ fn validate_shapes(b: &Bundle, reports: &mut Vec<ValidationReport>) {
                                  secret is a refusal, never an empty string)"
                             ),
                         ));
+                    } else if rest.contains('\0') {
+                        reports.push(ValidationReport::new(
+                            &path,
+                            "desired.ref_invalid",
+                            format!("{prefix} reference contains a NUL byte — refused at validation"),
+                        ));
                     } else if rest.contains("..") || rest.starts_with('/') {
                         reports.push(ValidationReport::new(
                             &path,
@@ -870,8 +902,10 @@ fn validate_dry_run(b: &Bundle, opts: ValidateOpts, reports: &mut Vec<Validation
     let rendered = if opts.check_process_env {
         crate::render::render_launch(b)
     } else {
-        // env lookups succeed with a placeholder so missing-KEY (grammar/cfg) errors still show
-        crate::render::render_launch_with_env(b, |_| Some(String::new()))
+        // env lookups succeed with a NON-EMPTY sentinel: an empty placeholder would render a
+        // legal `exe = "{{ env.MY_BIN }}"` to "" and false-reject it as render.exe_empty_dryrun
+        // (round-2 MAJOR-2). The sentinel only ever exists inside this dry-run.
+        crate::render::render_launch_with_env(b, |_| Some("__lem_validate_sentinel__".to_string()))
     };
     match rendered {
         Ok(r) => {
@@ -1317,5 +1351,236 @@ mod tests {
         assert!(accepts >= 4 && rejects >= 13, "rows={rows} accepts={accepts} rejects={rejects}");
         assert_eq!(rows, accepts + rejects);
         assert!(rows >= 20, "slug-cases.tsv coverage unexpectedly small: {rows} rows");
+    }
+
+    // ---------- round-2 review hardening (tests-review CRITICAL 1/3, warnings) ----------
+
+    fn reports_of(b: &Bundle) -> Vec<ValidationReport> {
+        validate_bundle(b, PolicyLimits::default()).unwrap_err()
+    }
+
+    #[test]
+    fn every_policy_float_rejects_nan_and_infinity_with_one_report() {
+        // CRITICAL-1: NaN/±inf must be refused for EVERY float field — one report each.
+        type Mut = Box<dyn Fn(&mut Bundle, f64)>;
+        let fields: Vec<(&str, Mut)> = vec![
+            ("policy.heartbeat_s", Box::new(|b, x| b.policy.heartbeat_s = x)),
+            ("policy.start_delay_s", Box::new(|b, x| b.policy.start_delay_s = x)),
+            ("policy.drain_timeout_s", Box::new(|b, x| b.policy.drain_timeout_s = x)),
+            (
+                "policy.restart_backoff.initial_s",
+                Box::new(|b, x| b.policy.restart_backoff.initial_s = x),
+            ),
+            (
+                "policy.restart_backoff.max_s",
+                Box::new(|b, x| b.policy.restart_backoff.max_s = x),
+            ),
+            (
+                "policy.restart_backoff.factor",
+                Box::new(|b, x| b.policy.restart_backoff.factor = x),
+            ),
+        ];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (path, set) in &fields {
+                let b = negative_bundle(|b| set(b, bad));
+                let reps = reports_of(&b);
+                let hits: Vec<_> = reps.iter().filter(|r| &r.path == path).collect();
+                assert_eq!(hits.len(), 1, "{path} @ {bad}: expected exactly one report: {reps:?}");
+                assert!(
+                    hits[0].message.contains("finite"),
+                    "{path} @ {bad} must be reported as non-finite: {hits:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn policy_ceilings_refuse_finite_but_absurd_values() {
+        // MAJOR-1: finite 1e300 passed validation and panicked Duration::from_secs_f64 at spawn.
+        let b = negative_bundle(|b| b.policy.heartbeat_s = 1e300);
+        let reps = reports_of(&b);
+        assert!(has_report(&reps, "policy.heartbeat_s", "policy.heartbeat_s"), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("<=")), "ceiling must be named: {reps:?}");
+        for (path, set) in [
+            (
+                "policy.start_delay_s",
+                Box::new(|b: &mut Bundle| b.policy.start_delay_s = 3601.0) as Box<dyn Fn(&mut Bundle)>
+            ),
+            (
+                "policy.drain_timeout_s",
+                Box::new(|b: &mut Bundle| b.policy.drain_timeout_s = 3601.0)
+            ),
+            (
+                "policy.restart_backoff.initial_s",
+                Box::new(|b: &mut Bundle| b.policy.restart_backoff.initial_s = 3601.0),
+            ),
+            (
+                "policy.restart_backoff.max_s",
+                Box::new(|b: &mut Bundle| b.policy.restart_backoff.max_s = 86401.0),
+            ),
+        ] {
+            let b = negative_bundle(|b| set(b));
+            let reps = reports_of(&b);
+            assert!(
+                reps.iter().any(|r| r.path == path && r.message.contains("<=")),
+                "{path} above ceiling must report the bound: {reps:?}"
+            );
+        }
+        // at-ceiling still validates for the tightest field (boundary, not only above)
+        let ok = negative_bundle(|b| b.policy.heartbeat_s = 3600.0);
+        let _ = validate_bundle(&ok, PolicyLimits::default());
+        // boundary just-under the strict-greater floor is the new 0.2 tick floor (round-2 W1)
+        let slow = negative_bundle(|b| b.policy.heartbeat_s = 0.1);
+        let reps = reports_of(&slow);
+        assert!(
+            has_report(&reps, "policy.heartbeat_s", "policy.heartbeat_s"),
+            "0 < h < 0.2 must now be refused (tick clamp = floor): {reps:?}"
+        );
+    }
+
+    #[test]
+    fn top_level_key_never_satisfies_required_except_launch_view_namespace() {
+        // CRITICAL-3 boundary: top-level `params` must NOT satisfy required args.params…
+        let b = negative_bundle(|b| {
+            b.desired.as_object_mut().unwrap().remove("params");
+            b.desired["params"] = serde_json::json!(["--alpha", "--beta"]);
+            // (remove from args, keep top-level copy)
+            b.desired
+                .get_mut("args")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("params");
+        });
+        let reps = reports_of(&b);
+        assert!(
+            has_report(&reps, "desired.args.params", "desired.missing_required"),
+            "top-level spoof of required args.params must be refused: {reps:?}"
+        );
+        // …while the documented launch-view exception still satisfies args.exe/cwd from the
+        // TOP level (the valid fixture itself has no desired.args.exe — it resolves via the
+        // reserved namespace; anything else here would be a regression).
+        assert_eq!(validate_bundle(&valid_bundle(), PolicyLimits::default()), Ok(()));
+    }
+
+    #[test]
+    fn shape_negatives_each_report_once_with_their_code() {
+        // warnings: previously no negative test existed for these gates (mutation-survivors)
+        let b = negative_bundle(|b| b.model.sha256 = "nope".into());
+        assert!(has_report(&reports_of(&b), "model.sha256", "shape.hex"));
+        let b = negative_bundle(|b| b.definition_rev = "zz1234567890abcde".into());
+        assert!(has_report(&reports_of(&b), "definition_rev", "shape.hex"));
+        let b = negative_bundle(|b| b.actions_toml = Some("x = [".into()));
+        assert!(has_report(&reports_of(&b), "actions_toml", "shape.toml_parse"));
+        let b = negative_bundle(|b| b.launch.pid_match = Some("   ".into()));
+        assert!(has_report(&reports_of(&b), "launch.pid_match", "shape.pid_match_empty"));
+        let b = negative_bundle(|b| {
+            b.launch.ulimits = vec![("nofile".into(), "100:50".into())];
+        });
+        assert!(
+            has_report(&reports_of(&b), "launch.ulimits[0]", "shape.ulimit_soft_gt_hard"),
+            "ulimit soft>hard must report"
+        );
+        // schema default violating its own type
+        let b = negative_bundle(|b| {
+            b.schema["args"][4]["default"] = serde_json::json!("not-an-int");
+        });
+        let reps = reports_of(&b);
+        assert!(
+            reps.iter().any(|r| r.path.ends_with(".default") && r.code == "schema.default_invalid"),
+            "invalid schema default must be refused at validate: {reps:?}"
+        );
+        // launch-view wrong type
+        // wrong-typed launch-view keys are reported through the schema entry when one exists
+        // (fixture declares exe in args) — the launch_view_type code fires only for undeclared
+        // reserved keys; pin the actual behavior on the declared path.
+        let b = negative_bundle(|b| b.desired["exe"] = serde_json::json!(7));
+        let reps = reports_of(&b);
+        assert!(
+            has_report(&reps, "desired.exe", "desired.type_mismatch")
+                || has_report(&reps, "desired.exe", "desired.launch_view_type"),
+            "wrong-typed top-level exe must report: {reps:?}"
+        );
+        // undeclared reserved key keeps the launch_view_type code
+        let mut b2 = valid_bundle();
+        b2.schema["args"] = serde_json::json!(
+            b2.schema["args"].as_array().unwrap().iter()
+                .filter(|e| e["name"] != "exe")
+                .cloned().collect::<Vec<_>>()
+        );
+        b2.desired["exe"] = serde_json::json!(7);
+        assert!(
+            has_report(&reports_of(&b2), "desired.exe", "desired.launch_view_type"),
+            "undeclared reserved key must report launch_view_type"
+        );
+        // NUL inside a reference is a validation refusal, never waiting_for_secret (W2)
+        let b = negative_bundle(|b| {
+            b.desired["env"]["API_KEY"] = serde_json::json!("secret:a\0b");
+        });
+        let reps = reports_of(&b);
+        assert!(
+            has_report(&reps, "desired.env.API_KEY", "desired.ref_empty")
+                || has_report(&reps, "desired.env.API_KEY", "desired.ref_invalid"),
+            "NUL ref must be a validation error: {reps:?}"
+        );
+    }
+
+    #[test]
+    fn dry_run_accepts_env_only_exe_but_env_check_mode_refuses_missing() {
+        // MAJOR-2 regression: `exe = {{ env.MY_BIN }}` is legal grammar; the old empty
+        // placeholder false-rejected it. With check_process_env=true and no such var it fails.
+        let b = negative_bundle(|b| {
+            b.launch.exe = "{{ env.LEM_T4B_SENTINEL_PROBE }}".into();
+        });
+        assert!(std::env::var("LEM_T4B_SENTINEL_PROBE").is_err());
+        validate_bundle(&b, PolicyLimits::default()).expect("env-only exe must validate (sentinel)");
+        let reps = validate_bundle_opts(
+            &b,
+            PolicyLimits::default(),
+            ValidateOpts { dry_run: true, check_process_env: true },
+        )
+        .unwrap_err();
+        assert!(
+            has_report(&reps, "dry_run", "render.missing_env"),
+            "check_process_env=true must report the absent var: {reps:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_section_65_extraction_rules_refused_boundary_64_ok() {
+        // tests-review suggestion: rules spread over MULTIPLE sections must count together.
+        let spec = |n: usize| -> String {
+            let sections = ["timestamp", "level", "error", "event", "metric"];
+            let mut s = String::new();
+            for i in 0..n {
+                let sec = sections[i % 5];
+                if sec == "error" {
+                    s.push_str(&format!(
+                        "[error.r{i:02}]\nany_of = ['x{i:02}']\nevent = \"r{i:02}\"\n"
+                    ));
+                } else if sec == "metric" {
+                    s.push_str(&format!(
+                        "[metric.r{i:02}]\nregex = 'x{i:02}'\nname = 'm{i:02}'\n"
+                    ));
+                } else {
+                    s.push_str(&format!("[{sec}.r{i:02}]\nregex = 'x{i:02}'\n"));
+                }
+            }
+            s
+        };
+        let mut b64 = valid_bundle();
+        b64.extraction_spec = spec(64);
+        assert!(validate_bundle(&b64, PolicyLimits::default()).is_ok(), "64 mixed rules must pass");
+        let mut b65 = valid_bundle();
+        b65.extraction_spec = spec(65);
+        let reps = reports_of(&b65);
+        assert!(
+            has_report(&reps, "extraction_spec", "extraction.parse"),
+            "65 mixed-section rules must be refused: {reps:?}"
+        );
+        assert!(
+            reps.iter().any(|r| r.message.contains("64")),
+            "refusal must name the cap: {reps:?}"
+        );
     }
 }

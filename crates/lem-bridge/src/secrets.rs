@@ -298,9 +298,14 @@ const S_IFREG: u32 = 0o100000;
 /// planted symlink can never be followed even if it appeared after canonicalization).
 fn open_nofollow(path: &Path, kind: GatedFile) -> Result<std::fs::File, SecretError> {
     use std::os::unix::fs::OpenOptionsExt;
+    // NOFOLLOW: never follow a planted symlink. NONBLOCK (round-2 MAJOR-4): opening a FIFO
+    // read-write-blocking would hang the bridge before the fstat regular-gate ever runs —
+    // NONBLOCK makes FIFO open return ENXIO instead (regular files are unaffected).
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        )
         .open(path)
         .map_err(|e| {
             SecretError::new(
@@ -1688,5 +1693,100 @@ mod tests {
             r.missing_refs(&env_map(&[("S", "secret:"), ("E", "env_file:")])).is_empty(),
             "empty refs are error class, never waiting_for_secret"
         );
+    }
+
+    // ---------- round-2 review hardening (tests-review CRITICAL-2 + warnings) ----------
+
+    #[test]
+    fn capped_read_reports_the_exact_max_plus_one_ingest_count() {
+        // CRITICAL-2: pin the CAP itself (65537 bytes ingested), not just "past 65536" —
+        // removing .take() must make THIS assertion fail.
+        let tmp = TempDir::new("sec-capcount");
+        let path = tmp.path().join("grown.env");
+        write_with_mode(&path, &"x".repeat(MAX_SECRET_BYTES), 0o600);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"tailover").unwrap();
+        }
+        let file = open_nofollow(&path, GatedFile::EnvFile).unwrap();
+        // gate passes fstat? file is now > cap -> gate rejects first; skip gate, read capped
+        let e = read_capped_fd(&file, &path, GatedFile::EnvFile).unwrap_err();
+        let msg = e.message.clone();
+        assert!(
+            msg.contains(&format!("returned {} bytes", MAX_SECRET_BYTES + 1)),
+            "must pin ingest == MAX+1 exactly: {msg}"
+        );
+    }
+
+    #[test]
+    fn missing_refs_dedup_repeated_references() {
+        // W: two carriers referencing the SAME absent ref must collapse to one entry.
+        let tmp = TempDir::new("sec-dedup");
+        let dir = tmp.path().join("secrets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = SecretResolver::open(&dir, None).unwrap();
+        let m = env_map(&[
+            ("A", "secret:absent_key"),
+            ("B", "secret:absent_key"),
+            ("C", "env_file:absent.env"),
+            ("D", "env_file:absent.env"),
+        ]);
+        let got = r.missing_refs(&m);
+        assert_eq!(
+            got,
+            vec!["env_file:absent.env".to_string(), "secret:absent_key".to_string()],
+            "dedup+sort pinned: {got:?}"
+        );
+        // the error path carries the same deduped shape
+        let e = r.resolve_env(&m).unwrap_err();
+        assert_eq!(e.missing.len(), 2, "error refs deduped: {:?}", e.missing);
+        assert_eq!(e.message, "env_file:absent.env,secret:absent_key");
+    }
+
+    #[test]
+    fn env_file_bom_semantics_pinned_at_parser_layer() {
+        // W: only ONE leading BOM is stripped; BOMs elsewhere are data. A global
+        // replace('\u{feff}',"") mutation would silently merge/clean corrupt payloads.
+        let got = parse_env_file("\u{feff}\u{feff}K=first\nA=1\nB=\u{feff}x\n").unwrap();
+        // first line after stripping ONE leading BOM still carries one -> key is "\u{feff}K"
+        assert_eq!(got.get("\u{feff}K").map(String::as_str), Some("first"), "{got:?}");
+        assert_eq!(got.get("A").map(String::as_str), Some("1"), "{got:?}");
+        // mid-line BOM stays in the VALUE verbatim
+        assert_eq!(got.get("B").map(String::as_str), Some("\u{feff}x"), "{got:?}");
+    }
+
+    #[test]
+    fn fifo_secret_reference_fails_fast_never_hangs() {
+        // MAJOR-4 regression: open() on a FIFO used to block before the regular-file gate.
+        // O_NONBLOCK must make the whole flow return an error immediately.
+        let tmp = TempDir::new("sec-fifo");
+        let dir = tmp.path().join("secrets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("f.fifo");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available");
+        assert!(st.success());
+        // the resolver's fail-closed scan must reject the FIFO at OPEN, fast and as an
+        // ERROR class (never missing/waiting) — and O_NONBLOCK guarantees no hang even if
+        // a later flow opens the path directly.
+        let start = std::time::Instant::now();
+        let e = secret_err(SecretResolver::open(&dir, None).unwrap_err());
+        let elapsed = start.elapsed();
+        assert!(
+            e.code.contains("not_regular") || e.code.contains("secret"),
+            "FIFO must be an error class, got {}: {}",
+            e.code,
+            e.message
+        );
+        assert!(elapsed.as_secs() < 5, "FIFO scan/open must fail fast, took {elapsed:?}");
+        // direct open_nofollow on the FIFO (the MAJOR-4 path) must not block either
+        let f = open_nofollow(&fifo, GatedFile::Secret);
+        if let Ok(file) = f {
+            let e = gate_opened_fd(&file, &fifo, GatedFile::Secret).unwrap_err();
+            assert!(e.code.contains("not_regular"), "gate must reject FIFO: {:?}", e.code);
+        }
     }
 }

@@ -1213,4 +1213,30 @@ mod tests {
         assert_eq!(r.env_file, None);
         assert!(r.env_refs.is_empty());
     }
+
+    #[test]
+    fn env_secretish_key_refused_and_value_never_read() {
+        // round-2 CRITICAL-4: the M9 guard had NO test (mutation-deleting-it survived).
+        // Pin: refusal happens BEFORE the lookup, so the process value is never even read.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for key in ["API_TOKEN", "LEM_TOKEN", "AWS_ACCESS_KEY", "DB_PASSWORD", "SERVICE_CREDENTIAL"] {
+            let reads = AtomicUsize::new(0);
+            let b = negative_bundle(|b| b.launch.args = vec![format!("--x={{{{ env.{key} }}}}").into()]);
+            let res = render_launch_with_env(&b, |k| {
+                let _ = k;
+                reads.fetch_add(1, Ordering::SeqCst);
+                Some("SHOULD-NEVER-BE-READ".to_string())
+            });
+            let e = res.unwrap_err();
+            assert_eq!(e.code(), "render.env_key_forbidden", "{key}: {e}");
+            assert_eq!(reads.load(Ordering::SeqCst), 0, "{key}: value was read before refusal");
+        }
+        // documented cost of the blunt heuristic: a legit-looking key containing KEY is also
+        // refused (allowlist model is P5) — pinned so the trade-off cannot regress silently.
+        let b = negative_bundle(|b| b.launch.args = vec!["{{ env.TOKENIZER_PATH }}".into()]);
+        assert_eq!(
+            render_launch_with_env(&b, |_| Some("/x".into())).unwrap_err().code(),
+            "render.env_key_forbidden"
+        );
+    }
 }
