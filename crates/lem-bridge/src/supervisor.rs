@@ -708,10 +708,11 @@ fn supervise(args: &RunArgs) -> i32 {
             return EXIT_OK;
         }
 
-        // ---- crash classification (§4.2): quick crashes count toward the crash-loop limit;
-        // clean exits and long-running failures reset the counter ----
+        // ---- crash classification (§4.2): EVERY sub-CRASH_QUICK_S exit counts (clean status
+        // included — a supervised engine that exits instantly is a crash loop whatever the
+        // code says); only long-running exits reset the counter ----
         let survived = outcome.survived.as_secs_f64();
-        let quick = outcome.crash_class != "ok" && survived < CRASH_QUICK_S;
+        let quick = survived < CRASH_QUICK_S;
         if quick {
             consecutive_quick = consecutive_quick.saturating_add(1);
         } else {

@@ -794,3 +794,27 @@ fn s7_invalid_persisted_bundle_is_refused_at_the_boot_gate() {
         "the boot gate must refuse before any state write"
     );
 }
+
+#[test]
+fn s8_clean_but_instant_exits_also_park_the_restart_loop() {
+    // T4b smoke finding: `exit 0` in <CRASH_QUICK_S used to restart FOREVER (gen 10+ and
+    // climbing). A supervised engine that dies instantly is a crash loop regardless of code.
+    let tmp = TempDir::new("s8");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s8";
+    let b = drill_bundle(bridge, sh_args("exit 0"), 0.25, (0.05, 0.2, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+
+    let (code, stderr) = {
+        let (status, err) = run_supervisor(&state, bridge, Duration::from_secs(10));
+        (status.code(), err)
+    };
+    assert_eq!(
+        code,
+        Some(1),
+        "clean-instant loop must park like any restart storm (fatal 1); stderr: {stderr}"
+    );
+    let st = read_status(&state, bridge).expect("status.json after park");
+    assert_eq!(st["state"], serde_json::json!("crash_loop"), "{st}");
+    assert_eq!(st["generation"], serde_json::json!(3), "parked at the limit: {st}");
+}
