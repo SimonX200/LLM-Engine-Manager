@@ -36,6 +36,12 @@ work here**; [PLAN/PLAN.md](PLAN/PLAN.md) governs **what to build** — on any c
   `feat(P<N>):` per phase). A change to PLAN prose that alters a decision cites §15 with a reason —
   decision changes are plan changes, not drive-by edits.
 - Every phase PR links its acceptance: “closes PLAN-0N exit 2,3” / “§13-M<N> demo: …”.
+- **Nothing invented may appear in any protocol file** (`.progress/`, reports, journals):
+  timestamps only from `date -u` taken *inside the same command* that writes them — never
+  model arithmetic; counts, hashes, measurements only from real command output of *this* run.
+  If a value cannot be observed at write time, omit the field or write `-` — an estimated
+  number in a log is worse than a gap, because the whole point of the journal is that it can
+  be trusted when memory cannot. Known breach: R9 (fabricated timestamp increments, owner-caught).
 
 ## `.progress/` — continuous, local, disposable
 
@@ -111,6 +117,22 @@ one file.
   in the `topic` column. Grep `log.md` for the overview, open the topic file for the story.
 - Topic files obey every `.progress` rule: local-only, no secrets or diffs, disposable — anything
   worth keeping forever belongs in commits, phase files, or PRs, never only here.
+
+### Journal review — the protocol is a work product, review it like one
+
+Every `.progress/` output is subject to adversarial review, because it is the memory multiple
+agents act on:
+
+- **When:** at every phase close, after every Rückläufer row, and whenever the journal drove a
+  decision that later proved wrong — dispatch the `reviewer` (or `log-code-explorer` for cheap
+  spot checks) over the journal and topic files.
+- **What to check:** every timestamp against `git log`/file mtimes, every count and hash against
+  the referenced artifact, every claimed test result against a re-run, every "done" against a
+  diff. Journal claims are claims: same trust-but-verify standard as a subagent report.
+- **On findings:** never rewrite history — append a correction entry with the real `date -u`
+  time, add a Rückläufer row, and treat the *content* the bad entry misled as suspect
+  (re-verify work done "on time" that was not).
+- The journal reviewer's own verdict gets logged in `log.md` like any review.
 
 ### PR etiquette
 
