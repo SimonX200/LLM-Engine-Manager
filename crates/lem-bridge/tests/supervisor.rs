@@ -856,10 +856,11 @@ fn s9_wal_open_failure_exits_fatal_and_orphans_no_engine() {
     let script = engine_script("exit 0", &format!("echo s9-up {marker}"), 40);
     let b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
     persist(&state, &b);
-    // sabotage: replace the pre-provisioned wal/ dir with a regular file
+    // sabotage AFTER the load-time component guard (which would now refuse a wal-file at
+    // boot): wal/ stays a REAL dir but becomes write-protected -> the POST-SPAWN
+    // File::create of the session WAL fails (EACCES) -> kill+reap path under test.
     let wal = state.join("bridges").join(bridge).join("wal");
-    std::fs::remove_dir_all(&wal).unwrap();
-    std::fs::write(&wal, b"not a directory").unwrap();
+    std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o500)).unwrap();
 
     let log = tmp.path().join("s9-sup.stderr");
     let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
@@ -876,8 +877,9 @@ fn s9_wal_open_failure_exits_fatal_and_orphans_no_engine() {
     assert!(err.contains("open WAL"), "stderr must name the WAL failure: {err}");
     assert!(err.contains("session failed"), "{err}");
 
-    // the Spawned event fired BEFORE the failure: status.json carries the engine pid
-    // (the Ready status is never rewritten after the fatal session error)
+    // the Spawned event fired BEFORE the failure: status.json carries the engine pid.
+    // T4 review (candidate #2 fixed): the fatal path now writes a TERMINAL stopped status
+    // (detail "session fatal: ...") that still carries the pid for post-mortem.
     let st = read_status(&state, bridge).expect("status.json after the fatal session");
     let engine_pid = st["pid"]
         .as_u64()

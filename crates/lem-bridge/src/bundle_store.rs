@@ -103,7 +103,13 @@ fn checked_bridge_dir(state_dir: &Path, name: &str) -> R<PathBuf> {
     // be absent or a real directory. state_dir itself is the operator's choice and not
     // resolved further. TOCTOU on these components is mitigated (not eliminated) by the
     // 0700 directory modes; the supervisor (T4b) additionally holds apply.lock.
-    for comp in [bridges.as_path(), bridges.join(name).as_path()] {
+    // (wal/ included: persist_bundle create_dir_all's it below — a planted symlink there
+    // would redirect session WALs outside the root, same threat class as T4a MAJOR-3.)
+    for comp in [
+        bridges.as_path(),
+        bridges.join(name).as_path(),
+        bridges.join(name).join("wal").as_path(),
+    ] {
         match std::fs::symlink_metadata(comp) {
             Ok(md) if md.file_type().is_dir() => {}
             Ok(md) => {

@@ -671,6 +671,16 @@ fn supervise(args: &RunArgs) -> i32 {
         let outcome = match outcome {
             Ok(o) => o,
             Err(e) => {
+                // T4 review (tester candidate #2): never leave `ready`/running standing
+                // after a fatal session failure — terminal status first, observability
+                // must reflect reality even on the error path.
+                status.write(
+                    BridgeState::Stopped,
+                    Some(last_pid.get()),
+                    None,
+                    generation,
+                    serde_json::json!({"detail": format!("session fatal: {e}")}),
+                );
                 eprintln!("lem-bridge: session failed (fatal): {e}");
                 return EXIT_FATAL;
             }

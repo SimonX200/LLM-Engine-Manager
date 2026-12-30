@@ -262,7 +262,9 @@ fn apply_bundle_refuses_what_persist_bundle_accepts() {
 /// is flagged for review in the T4 hardening report (the 0700 dir modes mitigate, they do
 /// not eliminate it — same threat class the bridges/<name> guard closes).
 #[test]
-fn wal_component_symlink_guard_pins_actual_behavior() {
+fn wal_component_symlink_guard_refuses_planted_wal_symlink() {
+    // T4 tester pinned the GAP; T4 review closed it: the component guard now covers
+    // bridges/<name>/wal too — planted symlink must be REFUSED, victim untouched.
     #[cfg(unix)]
     {
         let (_tmp, state) = state_for("bstore-walsym");
@@ -271,41 +273,21 @@ fn wal_component_symlink_guard_pins_actual_behavior() {
             std::fs::create_dir_all(&v).unwrap();
             v
         };
-        std::fs::create_dir_all(state.join("bridges/wsym"));
+        std::fs::create_dir_all(state.join("bridges/wsym")).unwrap();
         std::os::unix::fs::symlink(&victim, state.join("bridges/wsym/wal")).unwrap();
         let mut b = bundle_for("wsym");
+        b.bridge = "wsym".into();
         b.desired["bridge"] = serde_json::json!("wsym");
-
-        // persist ACCEPTS (the component guard does not cover `wal`) ...
-        persist_bundle(&state, &b).unwrap();
-        assert!(load_bundle(&state, "wsym").unwrap().is_some());
-        // ... and persist itself wrote nothing into the victim (it only pre-provisions wal/)
+        let e = persist_bundle(&state, &b).unwrap_err().to_string();
+        assert!(e.contains("not a real directory"), "wal symlink must be refused: {e}");
         assert!(
             std::fs::read_dir(&victim).unwrap().next().is_none(),
-            "persist must not touch the victim dir itself"
+            "victim WAL dir must stay untouched"
         );
-
-        // a session run writes its WAL THROUGH the symlink into the victim dir
-        let paths = BridgePaths { state_root: state.clone() };
-        let o = run_bridge(&b, &paths, None).unwrap();
-        let wal_in_victim: Vec<_> = std::fs::read_dir(&victim)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert_eq!(
-            wal_in_victim.len(),
-            1,
-            "CURRENT behavior pinned: the WAL escaped into the symlink target: {wal_in_victim:?}"
-        );
-        let name = wal_in_victim[0].file_name().to_string_lossy().to_string();
-        assert_eq!(name, format!("{}.jsonl", o.run_id));
-        // the state-root wal path is still the symlink (never a real dir)
-        assert!(
-            std::fs::symlink_metadata(state.join("bridges/wsym/wal"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        // and a legitimate (absent-or-real) wal dir still persists fine
+        std::fs::remove_file(state.join("bridges/wsym/wal")).unwrap();
+        persist_bundle(&state, &b).unwrap();
+        assert!(state.join("bridges/wsym/wal").is_dir());
     }
 }
 
