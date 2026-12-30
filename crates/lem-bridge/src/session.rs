@@ -1,0 +1,491 @@
+//! §4.2/§6 spawn + ingest machinery: the shared prepare step (`prepare_session`) and the
+//! session loop (`run_session`) used by BOTH the one-shot `run_bridge` path (`run.rs`) and the
+//! §4.2 supervisor (`supervisor.rs`). Moved verbatim out of the former `lib.rs` monolith
+//! (T4c move-only split) — behaviour unchanged; one implementation, no forks.
+
+use crate::paths::BridgePaths;
+use crate::render;
+use crate::R;
+use crate::secrets::{self, scrub_json_text, scrub_secrets};
+use crate::spec::{parse_spec, CompiledSpec};
+use lem_proto::{now_utc, sha256_hex, Bundle, LogRecord, RecordKind, TsSource};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// §6 line cap: BYTE-based and UTF-8-safe. A line longer than `max_line_bytes` is cut at the
+/// largest char boundary ≤ the cap (never mid-character), and the marker reports the number of
+/// bytes removed. Returns `(truncated, raw)`.
+pub(crate) fn cap_line(raw_full: &str, max_line_bytes: usize) -> (bool, String) {
+    if raw_full.len() <= max_line_bytes {
+        return (false, raw_full.to_string());
+    }
+    let mut cut_at = max_line_bytes;
+    while !raw_full.is_char_boundary(cut_at) {
+        cut_at -= 1;
+    }
+    let cut = &raw_full[..cut_at];
+    let n = raw_full.len() - cut_at;
+    (true, format!("{cut} [truncated {n} bytes]"))
+}
+
+/// Everything a session needs BEFORE the engine is spawned: the parsed extraction spec, the
+/// rendered launch view, the resolved env + conservative scrub set, and the per-run identity.
+/// Built by `prepare_session` — the single prepare step shared by the one-shot `run_bridge`
+/// path and the §4.2 supervisor's per-session loop (T4b: one implementation, no forks).
+pub(crate) struct PreparedSession {
+    pub spec: CompiledSpec,
+    pub rendered: render::Rendered,
+    pub env: BTreeMap<String, String>,
+    pub secret_values: Vec<String>,
+    pub run_id: String,
+    pub run_start: Instant,
+    pub run_date: String,
+}
+
+/// Why a session could not be prepared. `MissingSecrets` is the §4.4 WAIT state (the unified
+/// `missing` list, review E5 shape); `Failed` is any other render/resolve refusal (mode gate,
+/// containment escape, IO…) — fatal for the caller, never a wait.
+pub(crate) enum PrepareError {
+    MissingSecrets { missing: Vec<String> },
+    Failed(String),
+}
+
+/// Render + resolve for ONE session attempt: parse the extraction spec, generate the run id,
+/// render the launch templates (§11), persist `rendered.argv.json` (references only, §4.4 —
+/// written BEFORE secret resolution so a missing secret still leaves the launch view on
+/// disk), and resolve the `secret:`/`env_file:` refs (`secrets.rs` single source).
+///
+/// Validation is NOT part of this step: the §4.4 validate-before-apply boot gate lives with
+/// each caller (`run_bridge` and the supervisor each run `validate_bundle` once at boot).
+pub(crate) fn prepare_session(
+    b: &Bundle,
+    paths: &BridgePaths,
+    secrets_dir: Option<&Path>,
+) -> Result<PreparedSession, PrepareError> {
+    let spec = parse_spec(&b.extraction_spec).map_err(|e| PrepareError::Failed(e.to_string()))?;
+    let run_start = Instant::now();
+    let run_date = now_utc()[..10].to_string();
+    let run_id = format!(
+        "{}-{}",
+        b.bridge,
+        &sha256_hex(format!("{:?}", std::time::SystemTime::now()).as_bytes())[..10]
+    );
+
+    // T2: bridge-side rendering of the raw launch templates (§11 one grammar). The Rendered
+    // struct supplies exe/args/cwd/env_file + env_refs AS WRITTEN (secret:/env_file: references,
+    // never resolved values — resolution stays T3/§4.4). rendered.argv.json keeps the reference
+    // values and the bundle content hash.
+    let rendered =
+        render::render_launch(b).map_err(|e| PrepareError::Failed(e.to_string()))?;
+    let rendered_path = paths.rendered(&b.bridge);
+    std::fs::create_dir_all(rendered_path.parent().unwrap())
+        .map_err(|e| PrepareError::Failed(format!("create rendered-argv dir: {e}")))?;
+    std::fs::write(
+        &rendered_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "run_id": run_id, "exe": rendered.exe, "args": rendered.args, "cwd": rendered.cwd,
+            "env": rendered.env_refs, "bundle_sha256": b.content_sha256(),
+        }))
+        .map_err(|e| PrepareError::Failed(format!("serialize rendered.argv.json: {e}")))?,
+    )
+    .map_err(|e| PrepareError::Failed(format!("write rendered.argv.json: {e}")))?;
+
+    // §4.4 secrets single source (`secrets.rs`): resolve `secret:<name>` and `env_file:<path>`
+    // as written, enforce containment/mode/size gates, and collect the conservative scrub set
+    // (every resolved secret/env_file value; plain literals never).
+    let (env, secret_values) = match secrets::resolve_env(&rendered.env_refs, secrets_dir) {
+        Ok(pair) => pair,
+        Err(e) if e.code == "missing_secret" => {
+            // `e.missing` carries the UNIFIED prefixed shape (review E5): every entry is
+            // `secret:<name>` or `env_file:<path>`, sorted and deduped.
+            return Err(PrepareError::MissingSecrets { missing: e.missing });
+        }
+        Err(e) => return Err(PrepareError::Failed(e.to_string())),
+    };
+    // §4.4: resolved secret VALUES (secret: contents + EVERY env_file resolved value) are
+    // scrubbed from every log record by the bridge itself, independent of [redact.*] rules;
+    // plain literal env values never enter the set.
+    Ok(PreparedSession {
+        spec,
+        rendered,
+        env,
+        secret_values,
+        run_id,
+        run_start,
+        run_date,
+    })
+}
+
+/// One lifecycle event out of `run_session` (T4b): the supervisor maps these to status.json
+/// transitions + `engine.pid` bookkeeping without owning any of the ingest machinery.
+pub(crate) enum SessionEvent {
+    /// The engine child was spawned — the pid is handed over immediately.
+    Spawned(u32),
+    /// The drain began: SIGTERM was forwarded to the engine (§4.2 graceful drain).
+    Draining,
+}
+
+pub(crate) struct SessionRequest<'a> {
+    pub bundle: &'a Bundle,
+    pub paths: &'a BridgePaths,
+    pub prepared: &'a PreparedSession,
+    /// Supervisor drain watch (§4.2): when this flag flips true, the ingest loop forwards
+    /// SIGTERM to the engine, waits `drain_timeout`, then SIGKILLs if it is still alive.
+    /// `None` = one-shot (`run_bridge`): no drain, original heartbeat polling cadence.
+    pub stop: Option<&'a AtomicBool>,
+    pub drain_timeout: Duration,
+    /// Lifecycle events (spawn pid / drain start). ONE event closure — the supervisor's
+    /// status writer stays under a single mutable borrow.
+    pub on_event: Option<&'a mut dyn FnMut(SessionEvent)>,
+    /// Keep the in-memory artifact copy (the CLI one-shot publishes it). The supervisor
+    /// passes false: the WAL file is its durable record and a long session must not buffer
+    /// the whole log in RAM.
+    pub collect_artifact: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionOutcome {
+    pub run_id: String,
+    pub records: u64,
+    pub exit_code: Option<i32>,
+    pub crash_class: String,
+    pub artifact_bytes: Vec<u8>,
+    /// Engine pid — 0 when the session was aborted before spawn (stop flag observed during
+    /// `start_delay_s`).
+    pub pid: u32,
+    /// Wall time from spawn to engine reap — the supervisor's crash-classification input
+    /// (quick-crash threshold: `supervisor::CRASH_QUICK_S`). Zero when aborted.
+    pub survived: Duration,
+    /// True when the stop flag was observed during the session (drain ran, or the session
+    /// was aborted before spawn).
+    pub stop_observed: bool,
+    /// True when SIGKILL was needed after the drain timeout expired.
+    pub killed: bool,
+}
+
+/// Spawn + ingest ONE engine session: start_delay → spawn → reader threads → §6 ordering +
+/// §4.4 scrub → per-run WAL → (§4.2 drain watch) → reap. The shared core under the one-shot
+/// `run_bridge` path AND the supervisor's session loop (T4b: no copy-paste forks).
+pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
+    let SessionRequest {
+        bundle: b,
+        paths,
+        prepared,
+        stop,
+        drain_timeout,
+        mut on_event,
+        collect_artifact,
+    } = req;
+    let spec = &prepared.spec;
+    let rendered = &prepared.rendered;
+    let env = &prepared.env;
+    let secret_values = &prepared.secret_values;
+    let run_id = prepared.run_id.as_str();
+    let run_start = &prepared.run_start;
+    let run_date = prepared.run_date.as_str();
+    let aborted = |stop_observed: bool| SessionOutcome {
+        run_id: run_id.to_string(),
+        records: 0,
+        exit_code: None,
+        crash_class: "aborted".to_string(),
+        artifact_bytes: Vec::new(),
+        pid: 0,
+        survived: Duration::ZERO,
+        stop_observed,
+        killed: false,
+    };
+
+    // §4.4 boot policy: start_delay_s before the engine comes up — stop-aware (sliced sleep)
+    // when the supervisor watches, plain sleep on the one-shot path (identical to before).
+    if b.policy.start_delay_s > 0.0 {
+        let d = Duration::from_secs_f64(b.policy.start_delay_s);
+        match stop {
+            None => std::thread::sleep(d),
+            Some(flag) => {
+                let deadline = Instant::now() + d;
+                while Instant::now() < deadline {
+                    if flag.load(Ordering::SeqCst) {
+                        return Ok(aborted(true));
+                    }
+                    std::thread::sleep((deadline - Instant::now()).min(Duration::from_millis(50)));
+                }
+            }
+        }
+    }
+    if let Some(flag) = stop {
+        if flag.load(Ordering::SeqCst) {
+            return Ok(aborted(true));
+        }
+    }
+    let spawn_instant = Instant::now();
+    let mut child: Child = Command::new(&rendered.exe)
+        .args(&rendered.args)
+        .current_dir(&rendered.cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {} failed: {e}", rendered.exe))?;
+    let engine_pid = child.id();
+    if let Some(h) = on_event.as_mut() {
+        (*h)(SessionEvent::Spawned(engine_pid));
+    }
+
+    // reader thread: physical lines (bytes, lossy) to the main loop (§6.1)
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let out = child.stdout.take().expect("stdout piped");
+    let err = child.stderr.take().expect("stderr piped");
+    std::thread::spawn(move || {
+        let tx_err = tx.clone();
+        let _err_task = std::thread::spawn(move || {
+            let mut r = BufReader::new(err);
+            let mut buf = Vec::new();
+            while let Ok(n) = r.read_until(b'\n', &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if tx_err.send(std::mem::take(&mut buf)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut r = BufReader::new(out);
+        let mut buf = Vec::new();
+        while let Ok(n) = r.read_until(b'\n', &mut buf) {
+            if n == 0 {
+                break;
+            }
+            if tx.send(std::mem::take(&mut buf)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let wal_dir = paths.wal(&b.bridge);
+    // The WAL is this session's durable record (§4.2): no WAL, no session. If the WAL cannot
+    // be opened AFTER the engine is up, the error path must not leak the child — kill + reap
+    // it, then fail (T4b repair: the spliced `?` here orphaned the engine on IO failure).
+    let mut wal = match std::fs::create_dir_all(&wal_dir).and_then(|()| {
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(wal_dir.join(format!("{run_id}.jsonl")))
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("open WAL for {run_id}: {e}").into());
+        }
+    };
+    let mut artifact: Vec<u8> = Vec::new();
+    let mut seq: u64 = 0;
+    let mut records: u64 = 0;
+    let mut last_emit = Instant::now();
+    let hb = Duration::from_secs_f64(b.policy.heartbeat_s.max(0.2));
+
+    let mut emit = |bytes: &[u8], kind: RecordKind, seq_v: u64, update_idx: u32, idle_s: Option<f64>| {
+        let (raw, ts_native, ts_source, level, event, fields): (
+            String,
+            Option<String>,
+            TsSource,
+            String,
+            Option<String>,
+            serde_json::Map<String, serde_json::Value>,
+        ) = if kind == RecordKind::Gap {
+            // §6: a gap marker is `{"level":"gap","idle_s":N}` — never a log level, and
+            // extraction does not run on it: raw is empty by construction yet skipping the spec
+            // keeps even a rule matching "" from attaching ts/event/fields to the marker.
+            (
+                String::new(),
+                None,
+                TsSource::Ingest,
+                "gap".to_string(),
+                None,
+                serde_json::Map::new(),
+            )
+        } else {
+            // §4.4: scrub resolved secret values BEFORE the line becomes a record — the single
+            // point covering WAL, artifact and any future forwarding. Scrubbing before cap_line
+            // also prevents a hidden secret from leaking as a truncated prefix.
+            let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), secret_values);
+            let (truncated, capped) = cap_line(&raw_full, b.policy.max_line_bytes);
+            let raw = capped.strip_suffix('\n').unwrap_or(&capped).to_string();
+            let (ts_native, ts_source, level, event, mut fields) = spec.ingest(&raw, run_date);
+            let ts_native = ts_native.map(|s| scrub_secrets(&s, secret_values));
+            let event = event.map(|s| scrub_secrets(&s, secret_values));
+            for v in fields.values_mut() {
+                scrub_json_text(v, secret_values);
+            }
+            if truncated {
+                fields.insert("truncated".into(), serde_json::json!(true));
+            }
+            (raw, ts_native, ts_source, level, event, fields)
+        };
+        let rec = LogRecord {
+            run_id: run_id.to_string(),
+            engine_id: b.bridge.clone(),
+            config_rev: b.config_rev.clone(),
+            definition_rev: b.definition_rev.clone(),
+            seq: seq_v,
+            update_idx,
+            ingest_ts: now_utc(),
+            mono_ns: run_start.elapsed().as_nanos() as u64,
+            kind,
+            ts_native,
+            ts_source,
+            level,
+            raw,
+            event,
+            fields,
+            idle_s,
+        };
+        let line = serde_json::to_string(&rec).expect("record serializes");
+        let _ = writeln!(wal, "{line}"); // WAL: own persistence (§4.2)
+        if collect_artifact {
+            let _ = writeln!(artifact, "{line}"); // what the harness will publish as artifact
+        }
+        records += 1;
+    };
+
+    // one physical line = one seq; `\r` rewrites are update events on that seq (§6.1).
+    // macro, not closure, to keep the borrow checker out of the hot loop's way.
+    macro_rules! handle_physical {
+        ($buf:expr) => {{
+            let mut s = &$buf[..];
+            while s.last() == Some(&b'\n') || s.last() == Some(&b'\r') {
+                s = &s[..s.len() - 1];
+            }
+            seq += 1;
+            let seq_now = seq;
+            if s.contains(&b'\r') {
+                // update_idx 0 for the first record of the physical line; n for its n-th \r
+                // update sharing the seq (§6.1) — dedup key (run_id, seq, update_idx) (§4.4).
+                let mut idx: u32 = 0;
+                for p in s.split(|x| *x == b'\r') {
+                    if p.is_empty() {
+                        continue; // trailing \r or "a\r\n" — no empty record (§6.1)
+                    }
+                    emit(
+                        p,
+                        if idx == 0 { RecordKind::Line } else { RecordKind::Update },
+                        seq_now,
+                        idx,
+                        None,
+                    );
+                    idx += 1;
+                }
+            } else {
+                emit(s, RecordKind::Line, seq_now, 0, None);
+            }
+            last_emit = Instant::now();
+        }};
+    }
+
+    // §4.2 drain watch + ingest loop. Polling cadence: the one-shot keeps the heartbeat
+    // cadence exactly; a supervised session polls at ≤100 ms so a stop request is answered
+    // promptly and the drain deadline is respected even with a long production heartbeat.
+    let mut reaped: Option<ExitStatus> = None;
+    let mut term_sent = false;
+    let mut kill_sent = false;
+    let mut drain_deadline: Option<Instant> = None;
+    let tick = match stop {
+        Some(_) => hb.min(Duration::from_millis(100)),
+        None => hb,
+    };
+    loop {
+        if let Some(flag) = stop {
+            if flag.load(Ordering::SeqCst) {
+                if !term_sent {
+                    term_sent = true;
+                    drain_deadline = Some(Instant::now() + drain_timeout);
+                    if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
+                        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+                    }
+                    if let Some(h) = on_event.as_mut() {
+                        (*h)(SessionEvent::Draining);
+                    }
+                } else if let Some(dl) = drain_deadline {
+                    if !kill_sent && Instant::now() >= dl {
+                        kill_sent = true;
+                        if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
+                            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+                        }
+                    }
+                }
+            }
+        }
+        match rx.recv_timeout(tick) {
+            Ok(buf) => handle_physical!(buf),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let idle = last_emit.elapsed().as_secs_f64();
+                if idle >= b.policy.heartbeat_s {
+                    seq += 1;
+                    emit(b"", RecordKind::Gap, seq, 0, Some((idle * 10.0).round() / 10.0));
+                    last_emit = Instant::now();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(buf) = rx.try_recv() {
+            handle_physical!(buf);
+        }
+        if reaped.is_none() {
+            if let Some(st) = child.try_wait().ok().flatten() {
+                reaped = Some(st);
+                // Child gone: drain EVERYTHING the reader threads still hold, then stop.
+                // T4b repair — the spliced `rx.recv().is_err()` probe CONSUMED (and dropped)
+                // one final line when it raced the readers: a log line may never be lost at
+                // session end. The readers disconnect once the child's pipe write-ends close
+                // (guaranteed post-exit), so Disconnected always terminates this drain.
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(buf) => handle_physical!(buf),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    }
+                }
+                // The drain loop's final `last_emit` update is intentionally never read: the
+                // child is gone and the session ends here (no further gap checks).
+                let _ = last_emit;
+                break;
+            }
+        }
+        while let Ok(buf) = rx.try_recv() {
+            handle_physical!(buf);
+        }
+    }
+    let status = match reaped {
+        Some(s) => s,
+        None => child.wait()?,
+    };
+    let survived = spawn_instant.elapsed();
+    let exit_code = status.code();
+    let crash_class = if status.success() {
+        "ok"
+    } else if status.signal().is_some() {
+        "signal"
+    } else {
+        "error_exit"
+    };
+    wal.flush()?;
+    Ok(SessionOutcome {
+        run_id: run_id.to_string(),
+        records,
+        exit_code,
+        crash_class: crash_class.to_string(),
+        artifact_bytes: artifact,
+        pid: engine_pid,
+        survived,
+        stop_observed: term_sent,
+        killed: kill_sent,
+    })
+}
