@@ -881,6 +881,8 @@ fn s9_wal_open_failure_exits_fatal_and_orphans_no_engine() {
     // T4 review (candidate #2 fixed): the fatal path now writes a TERMINAL stopped status
     // (detail "session fatal: ...") that still carries the pid for post-mortem.
     let st = read_status(&state, bridge).expect("status.json after the fatal session");
+    assert_eq!(st["state"], serde_json::json!("stopped"), "fatal must leave a TERMINAL status, never ready/running: {st}");
+    assert!(st["detail"].as_str().unwrap_or("").contains("session fatal"), "terminal detail must name the fatal: {st}");
     let engine_pid = st["pid"]
         .as_u64()
         .expect("the Spawned event must have recorded the engine pid")
