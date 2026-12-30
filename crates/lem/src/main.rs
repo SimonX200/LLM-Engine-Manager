@@ -22,6 +22,9 @@ fn exit_code_for(code: &str) -> i32 {
         "usage" | "bad_args" | "unknown_tool" => 2,
         // §12.5: precondition failed (e.g. ghost bridge) → 3
         "no_such_bridge" => 3,
+        // §4.4 validate-before-apply rejection (bad template/desired/policy): the bundle was
+        // refused before anything hit disk — an input/data error, not a precondition (§12.5 → 2).
+        "bundle_invalid" => 2,
         // documented internal: search_failed has no §12.5 code that fits (not usage, not a
         // precondition, not budget/lease, transport or engine-side failure)
         "search_failed" | "internal" => 1,
@@ -369,7 +372,8 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     m.insert("name".into(), opt(a, "--model").unwrap_or("unknown".into()).into());
     m.insert(
         "sha256".into(),
-        opt(a, "--model-sha").unwrap_or_else(|| "unknown".into()).into(),
+        // §4.4 shape: model.sha256 must be 64 hex — placeholder is zeros, not prose.
+    opt(a, "--model-sha").unwrap_or_else(|| "0".repeat(64)).into(),
     );
     t.insert("model".into(), m.into());
     let mut l = toml::map::Map::new();
@@ -692,7 +696,7 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
         extraction_spec,
         model: ModelRef {
             name: g(&["model", "name"]).unwrap_or_else(|| "unknown".into()),
-            sha256: g(&["model", "sha256"]).unwrap_or_else(|| "unknown".into()),
+            sha256: g(&["model", "sha256"]).unwrap_or_else(|| "0".repeat(64)),
             path: g(&["model", "path"]),
         },
         policy,
@@ -712,11 +716,24 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
 fn c_bridge_push(a: &[String]) -> R<()> {
     let store = open_store(a)?;
     let bridge = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
+    // §4.5: --bridge is a filesystem path segment for the state cache too — gate it here, not
+    // only inside the writer (review B3).
+    if validate_bridge_name(&bridge).is_err() {
+        return Err(CliFail::new(
+            "bad_args",
+            format!("bad bridge name {bridge} (§4.5 slug rules, reserved words)"),
+        )
+        .into());
+    }
     let b = build_bundle(&store, &bridge)?;
     let paths = BridgePaths {
         state_root: state_path(a),
     };
-    paths.persist_bundle(&b)?;
+    // §4.4 validate-before-apply LIVE (review B1): invalid bundle ⇒ error record, NOTHING
+    // persisted (apply_bundle validates before the atomic writer runs).
+    paths
+        .apply_bundle(&b)
+        .map_err(|e| CliFail::new("bundle_invalid", e.to_string()))?;
     print_ok(&serde_json::json!({
         "bridge": bridge,
         "bundle_sha256": b.content_sha256(),
@@ -729,6 +746,13 @@ fn c_bridge_push(a: &[String]) -> R<()> {
 
 fn c_bridge_run(a: &[String]) -> R<()> {
     let bridge = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
+    if validate_bridge_name(&bridge).is_err() {
+        return Err(CliFail::new(
+            "bad_args",
+            format!("bad bridge name {bridge} (§4.5 slug rules, reserved words)"),
+        )
+        .into());
+    }
     let state = state_path(a);
     let paths = BridgePaths {
         state_root: state.clone(),

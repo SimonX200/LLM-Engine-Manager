@@ -287,6 +287,12 @@ impl BridgePaths {
     pub fn persist_bundle(&self, b: &Bundle) -> R<()> {
         bundle_store::persist_bundle(&self.state_root, b)
     }
+
+    /// §4.4 validate-before-apply gate + atomic persist in one call
+    /// (`bundle_store::apply_bundle`). Every bundle writer must use THIS, not `persist_bundle`.
+    pub fn apply_bundle(&self, b: &Bundle) -> R<()> {
+        bundle_store::apply_bundle(&self.state_root, b, crate::validate::PolicyLimits::default())
+    }
 }
 
 // ---------------------------------------------------------------- spawn + ingest (§4.2, §6)
@@ -305,6 +311,18 @@ pub fn run_bridge(
     paths: &BridgePaths,
     secrets_dir: Option<&Path>,
 ) -> R<RunOutcome> {
+    // §4.4 boot gate (review B1): a persisted bundle is validated BEFORE any spawn or state
+    // write — a hand-edited or corrupt-but-parseable cache is refused, never executed.
+    if let Err(reports) = crate::validate::validate_bundle(
+        b,
+        crate::validate::PolicyLimits::default(),
+    ) {
+        return Err(format!(
+            "bundle failed validation at boot (§4.4 validate-before-apply): {}",
+            crate::validate::join_reports(&reports)
+        )
+        .into());
+    }
     let spec = parse_spec(&b.extraction_spec)?;
     let run_start = Instant::now();
     let run_date = now_utc()[..10].to_string();
@@ -763,12 +781,12 @@ mod tests {
                 ulimits: vec![],
                 pid_match: None,
             },
-            schema: serde_json::json!({}),
+            schema: serde_json::json!({"args": [], "env": [], "request": []}),
             desired: serde_json::json!({"bridge": "unit-test", "env": {}}),
             extraction_spec: spec_toml(),
             model: ModelRef {
                 name: "test".into(),
-                sha256: "0".into(),
+                sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
                 path: None,
             },
             policy: Policy {
@@ -794,8 +812,14 @@ mod tests {
         (b, BridgePaths { state_root }, tmp)
     }
 
-    /// Set one env reference in the desired config (rendered into `Rendered.env_refs` as written).
+    /// Set one env reference in the desired config (rendered into `Rendered.env_refs` as
+    /// written) AND declare it in the schema — §4.4 wants desired.env ⊆ schema.env, and the
+    /// now-live boot gate enforces exactly that.
     fn set_env_ref(b: &mut Bundle, key: &str, value: &str) {
+        b.schema["env"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"name": key, "type": "string"}));
         b.desired["env"]
             .as_object_mut()
             .expect("desired.env object")
@@ -1194,17 +1218,22 @@ name = "ghost_metric"
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-cap");
         b.bridge = "secret-cap-test".into();
         b.policy.heartbeat_s = 3.0;
-        b.policy.max_line_bytes = 16;
+        // §4.4 floors require max_line_bytes >= 64; the cap (66) now lands 2 bytes INTO the
+        // secret's original span (offset 64), pinning that scrub happens BEFORE cap_line.
+        b.policy.max_line_bytes = 66;
         set_env_ref(&mut b, "API_KEY", "secret:demo_key");
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
         write_secret_file(&secrets.join("demo_key"), secret_value, 0o400);
-        // raw line: pre-<secret>-post + 24 A's = 4 + secret + 5 + 24; cap 16 lands inside the
-        // secret's original span. After scrub it is 43 bytes -> cut at 16, 27 bytes removed.
+        // raw line: 60 A's + pre-<secret>-post; secret starts at byte 64, so cap 66 cuts the
+        // RAW span at "le" — a cap-before-scrub implementation would leak that prefix. The
+        // scrubbed line is 60A + pre-[redacted]-post = 78 bytes -> cut at 66 removes 12.
         b.launch.args = vec![
             "-c".into(),
-            "printf 'pre-%s-post%s\\n' \"$API_KEY\" AAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            format!(
+                "printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApre-%s-post\\n' \"$API_KEY\""
+            ),
         ];
         paths.persist_bundle(&b).unwrap();
         let o = run_bridge(&b, &paths, Some(&secrets)).unwrap();
@@ -1219,12 +1248,17 @@ name = "ghost_metric"
         let wal_recs: Vec<LogRecord> = wal_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(recs.len(), 1);
         assert_eq!(wal_recs.len(), 1);
-        let expected = "pre-[redacted]-p [truncated 27 bytes]";
+        let expected = format!(
+            "{}pre-[r [truncated 13 bytes]",
+            "A".repeat(60)
+        );
         assert_eq!(recs[0].raw, expected, "artifact raw mismatch");
         assert_eq!(wal_recs[0].raw, expected, "WAL raw mismatch");
         assert_eq!(recs[0].fields["truncated"], serde_json::json!(true));
-        assert!(recs[0].raw.contains("[redacted]"), "redaction marker lost: {}", recs[0].raw);
-        assert!(recs[0].raw.contains("[truncated 27 bytes]"), "truncation marker lost: {}", recs[0].raw);
+        // the cap intentionally slices the marker itself ("[r") — what matters is that NO
+        // secret bytes survive; a half marker leaks nothing.
+        assert!(recs[0].raw.starts_with(&"A".repeat(60)), "cut moved content: {}", recs[0].raw);
+        assert!(recs[0].raw.contains("[truncated 13 bytes]"), "truncation marker lost: {}", recs[0].raw);
         // Neither the full secret nor any 12-char prefix may appear in artifact or WAL.
         for blob in [txt.as_str(), wal_txt.as_str()] {
             assert!(!blob.contains(secret_value), "secret leaked: {blob}");

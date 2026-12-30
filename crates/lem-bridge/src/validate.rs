@@ -6,9 +6,18 @@
 //! Checks:
 //! - bridge name via the single-sourced §4.5 `lem_proto::validate_bridge_name`
 //! - schema self-consistency: every entry has a valid `type`; enum `values` non-empty; `min<=max`
-//! - desired config keys ⊆ schema keys; required keys present; types/min/max/enum honored.
-//!   `desired` may be a JSON object (the serialized desired.toml from build_bundle) or a TOML
-//!   text string parsed with the existing `toml` dependency.
+//! - desired config keys ⊆ schema keys; required keys present (SECTION-accurate: a top-level
+//!   key never satisfies a required args/env/request entry); types/min/max/enum honored; schema
+//!   `default`s validated against their own entry. `desired` must be the JSON-object form
+//!   (build_bundle serializes it); TOML text is rejected as `desired.decode`.
+//! - reserved flat launch-view keys (`exe/cwd/args/env_file/user`, injected by build_bundle when
+//!   the definition carries `[launch]` templates) are accepted with their concrete types
+//!   (string/string/list/string/string) when the schema does not declare them.
+//! - policy: every float finite, floors AND ceilings (§4.4/§6), backoff sane.
+//! - shapes: model.sha256 64 hex, revisions 16 hex, actions/probe TOML-parseable,
+//!   ulimits value-shaped, pid_match non-blank; `secret:`/`env_file:` refs lexically contained.
+//! - dry-run render of the launch templates (catches missing cfg keys/defaults, each-type errors,
+//!   empty rendered exe BEFORE apply; process-env lookups optional via `ValidateOpts`).
 //! - template legality of exe/args/cwd/env_file/user via the §11 parser (`render::validate_template`)
 //! - extraction_spec parses via the existing `parse_spec`
 //! - launch exe non-empty; policy sanity; model.name non-empty.
@@ -51,14 +60,18 @@ pub fn join_reports(reports: &[ValidationReport]) -> String {
         .join("; ")
 }
 
-/// Policy sanity limits. `Default` is the §4.4/P2 policy floor:
-/// heartbeat_s > 0, max_line_bytes >= 64, drain_timeout_s >= 0, backoff factor >= 1.
+/// Policy sanity limits. `Default` is the §4.4/P2 floor; ceilings bound absurd/DoS values
+/// (review B2: non-finite or unbounded policy floats must never reach persist or spawn).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolicyLimits {
     pub min_heartbeat_s: f64,
     pub min_max_line_bytes: usize,
     pub min_drain_timeout_s: f64,
     pub min_backoff_factor: f64,
+    /// §6 line cap upper bound — an `inf`-saturated usize must not disable truncation.
+    pub max_max_line_bytes: usize,
+    /// §4.4 WAL/rotation budget lower bound (a 0-byte log budget is a silent data-loss switch).
+    pub min_max_log_bytes: u64,
 }
 
 impl Default for PolicyLimits {
@@ -68,8 +81,37 @@ impl Default for PolicyLimits {
             min_max_line_bytes: 64,
             min_drain_timeout_s: 0.0,
             min_backoff_factor: 1.0,
+            max_max_line_bytes: 1 << 20,
+            min_max_log_bytes: 1 << 20,
         }
     }
+}
+
+/// Options for the live validate gate. `dry_run` renders the launch templates against
+/// schema/desired WITHOUT resolving secrets; `check_process_env` additionally requires every
+/// `{{ env.* }}` key to exist in this process — off by default (the spawner's environment may
+/// legitimately differ from the validating one).
+#[derive(Debug, Clone, Copy)]
+pub struct ValidateOpts {
+    pub dry_run: bool,
+    pub check_process_env: bool,
+}
+
+impl Default for ValidateOpts {
+    fn default() -> Self {
+        ValidateOpts {
+            dry_run: true,
+            check_process_env: false,
+        }
+    }
+}
+
+fn is_finite(x: f64) -> bool {
+    x.is_finite()
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 const SCHEMA_TYPES: [&str; 6] = ["int", "bool", "string", "float", "list", "enum"];
@@ -250,6 +292,46 @@ fn validate_schema(schema: &Value, reports: &mut Vec<ValidationReport>) -> Vec<S
                 }
             }
 
+            // review W6: a schema `default` must satisfy its own type/min/max/enum — render
+            // falls back to it unchecked, so an invalid default is a latent corrupt launch.
+            if let Some(def) = obj.get("default") {
+                let dpath = format!("schema.{section}[{idx}].default");
+                if ty.is_none() {
+                    reports.push(ValidationReport::new(
+                        dpath,
+                        "schema.default_invalid",
+                        format!("default {def} declared but the entry has no valid type"),
+                    ));
+                } else if let Some(t) = ty.as_deref() {
+                    let kind_ok = match t {
+                        "int" => def.is_i64() || def.is_u64(),
+                        "bool" => def.is_boolean(),
+                        "float" => def.is_number(),
+                        "string" => def.is_string(),
+                        "list" => def.is_array(),
+                        "enum" => values
+                            .as_ref()
+                            .map_or(false, |vals| vals.iter().any(|a| a == def)),
+                        _ => false,
+                    };
+                    if !kind_ok {
+                        reports.push(ValidationReport::new(
+                            dpath,
+                            "schema.default_invalid",
+                            format!("default {def} violates type {t:?}"),
+                        ));
+                    } else if let Some(n) = def.as_f64() {
+                        if min.map_or(false, |m| n < m) || max.map_or(false, |m| n > m) {
+                            reports.push(ValidationReport::new(
+                                dpath,
+                                "schema.default_invalid",
+                                format!("default {n} outside bounds {min:?}..{max:?}"),
+                            ));
+                        }
+                    }
+                }
+            }
+
             entries.push(SchemaEntry {
                 section,
                 name,
@@ -281,6 +363,12 @@ const ENVELOPE_KEYS: [&str; 14] = [
     "extraction_spec",
 ];
 const SECTION_KEYS: [&str; 5] = ["args", "env", "request", "config", "values"];
+
+/// Reserved flat launch-view namespace (build_bundle's concrete cfg view when the definition
+/// carries `[launch]` templates). Top-level instances of these keys are harness-injected, not
+/// user-authored, so they MAY satisfy a required entry of the same name even though the
+/// section-accurate rule otherwise forbids top-level satisfaction (review M4 exception).
+const LAUNCH_VIEW_KEYS: [&str; 5] = ["exe", "cwd", "args", "env_file", "user"];
 
 struct Candidate {
     section: Option<&'static str>,
@@ -432,42 +520,19 @@ fn validate_desired(
     entries: &[SchemaEntry],
     reports: &mut Vec<ValidationReport>,
 ) {
+    // review M4: ONE canonical form — the JSON object build_bundle serializes. TOML-text
+    // acceptance was a second, silently-different parsing path (values reached some checks but
+    // never render), so it is gone.
     let desired: serde_json::Map<String, Value> = match desired_value {
-        Value::String(s) => match toml::from_str::<toml::Value>(s) {
-            Ok(t) => match serde_json::to_value(t) {
-                Ok(Value::Object(m)) => m,
-                Ok(other) => {
-                    reports.push(ValidationReport::new(
-                        "desired",
-                        "desired.not_object",
-                        format!("desired TOML must decode to an object, got {}", value_kind(&other)),
-                    ));
-                    return;
-                }
-                Err(e) => {
-                    reports.push(ValidationReport::new(
-                        "desired",
-                        "desired.decode",
-                        format!("desired TOML could not be converted to JSON: {e}"),
-                    ));
-                    return;
-                }
-            },
-            Err(e) => {
-                reports.push(ValidationReport::new(
-                    "desired",
-                    "desired.toml_parse",
-                    format!("desired TOML does not parse: {e}"),
-                ));
-                return;
-            }
-        },
         Value::Object(m) => m.clone(),
         other => {
             reports.push(ValidationReport::new(
                 "desired",
-                "desired.not_object",
-                format!("desired config must be an object, got {}", value_kind(other)),
+                "desired.decode",
+                format!(
+                    "desired must be the JSON-object form from build_bundle, got {}",
+                    value_kind(other)
+                ),
             ));
             return;
         }
@@ -475,22 +540,50 @@ fn validate_desired(
 
     let candidates = collect_candidates(&desired);
 
-    // desired keys ⊆ schema keys: every candidate key must name a declared schema entry.
+    // desired keys ⊆ schema keys; the reserved flat launch-view namespace (build_bundle's
+    // concrete cfg view when the definition has [launch] templates) is accepted with its
+    // concrete types instead of an unknown_key report.
+    const LAUNCH_VIEW: [(&str, &str); 5] = [
+        ("exe", "string"),
+        ("cwd", "string"),
+        ("args", "list"),
+        ("env_file", "string"),
+        ("user", "string"),
+    ];
     for cand in &candidates {
-        match find_entry(entries, cand) {
-            Some(entry) => validate_desired_entry(entry, &cand.value, &cand.path, reports),
-            None => reports.push(ValidationReport::new(
-                cand.path.clone(),
-                "desired.unknown_key",
-                format!(
-                    "desired key {:?} is not declared by the definition schema (desired keys must be ⊆ schema keys)",
-                    cand.key
-                ),
-            )),
+        if let Some(entry) = find_entry(entries, cand) {
+            validate_desired_entry(entry, &cand.value, &cand.path, reports);
+            continue;
         }
+        if cand.section.is_none() {
+            if let Some((_, want)) = LAUNCH_VIEW.iter().find(|(k, _)| *k == cand.key) {
+                let ok = match *want {
+                    "string" => cand.value.is_string(),
+                    "list" => cand.value.is_array(),
+                    _ => false,
+                };
+                if !ok {
+                    reports.push(ValidationReport::new(
+                        cand.path.clone(),
+                        "desired.launch_view_type",
+                        format!("reserved launch-view key {:?} must be {want}", cand.key),
+                    ));
+                }
+                continue;
+            }
+        }
+        reports.push(ValidationReport::new(
+            cand.path.clone(),
+            "desired.unknown_key",
+            format!(
+                "desired key {:?} is not declared by the definition schema (desired keys must be ⊆ schema keys)",
+                cand.key
+            ),
+        ));
     }
 
-    // required keys must be present in desired.
+    // required keys must be present in their OWN section (review M4: a top-level key never
+    // satisfies a required args/env/request entry; config/values are the accepted flat views).
     for entry in entries {
         if !entry.required {
             continue;
@@ -498,7 +591,7 @@ fn validate_desired(
         let present = candidates.iter().any(|c| {
             c.key == entry.name
                 && match c.section {
-                    None => true,
+                    None => LAUNCH_VIEW_KEYS.contains(&entry.name.as_str()),
                     Some("config") | Some("values") => true,
                     Some(sec) => sec == entry.section,
                 }
@@ -551,46 +644,235 @@ fn validate_templates(b: &Bundle, reports: &mut Vec<ValidationReport>) {
 }
 
 fn validate_policy(b: &Bundle, limits: PolicyLimits, reports: &mut Vec<ValidationReport>) {
-    if !(b.policy.heartbeat_s > limits.min_heartbeat_s) {
+    // review B2: every policy float must be FINITE — NaN/inf would panic Duration::from_secs_f64
+    // at spawn or serialize as `null` into a bundle the loader later calls corrupt. Both are
+    // refused here, BEFORE persist, so the corruption path never opens. Ceilings bound absurd
+    // values (inf-saturated usize would disable the §6 line cap; 0 budgets are silent loss).
+    let p = &b.policy;
+    fn nonfinite(
+        reports: &mut Vec<ValidationReport>,
+        path: &str,
+        code: &str,
+        x: f64,
+    ) -> bool {
+        if x.is_finite() {
+            false
+        } else {
+            reports.push(ValidationReport::new(
+                path,
+                code,
+                format!("{path} must be finite (got {x})"),
+            ));
+            true
+        }
+    }
+    if !nonfinite(reports, "policy.heartbeat_s", "policy.heartbeat_s", p.heartbeat_s)
+        && !(p.heartbeat_s > limits.min_heartbeat_s)
+    {
         reports.push(ValidationReport::new(
             "policy.heartbeat_s",
             "policy.heartbeat_s",
-            format!(
-                "heartbeat_s must be > {} (got {})",
-                limits.min_heartbeat_s, b.policy.heartbeat_s
-            ),
+            format!("heartbeat_s must be > {} (got {})", limits.min_heartbeat_s, p.heartbeat_s),
         ));
     }
-    if b.policy.max_line_bytes < limits.min_max_line_bytes {
+    if !nonfinite(reports, "policy.start_delay_s", "policy.start_delay_s", p.start_delay_s)
+        && p.start_delay_s < 0.0
+    {
+        reports.push(ValidationReport::new(
+            "policy.start_delay_s",
+            "policy.start_delay_s",
+            format!("start_delay_s must be >= 0 (got {})", p.start_delay_s),
+        ));
+    }
+    if !nonfinite(reports, "policy.drain_timeout_s", "policy.drain_timeout_s", p.drain_timeout_s)
+        && p.drain_timeout_s < limits.min_drain_timeout_s
+    {
+        reports.push(ValidationReport::new(
+            "policy.drain_timeout_s",
+            "policy.drain_timeout_s",
+            format!("drain_timeout_s must be >= {} (got {})", limits.min_drain_timeout_s, p.drain_timeout_s),
+        ));
+    }
+    if p.max_line_bytes < limits.min_max_line_bytes || p.max_line_bytes > limits.max_max_line_bytes {
         reports.push(ValidationReport::new(
             "policy.max_line_bytes",
             "policy.max_line_bytes",
             format!(
-                "max_line_bytes must be >= {} (got {})",
-                limits.min_max_line_bytes, b.policy.max_line_bytes
+                "max_line_bytes must be in {}..={} (got {})",
+                limits.min_max_line_bytes, limits.max_max_line_bytes, p.max_line_bytes
             ),
         ));
     }
-    if !(b.policy.drain_timeout_s >= limits.min_drain_timeout_s) {
+    if p.max_log_bytes < limits.min_max_log_bytes {
         reports.push(ValidationReport::new(
-            "policy.drain_timeout_s",
-            "policy.drain_timeout_s",
-            format!(
-                "drain_timeout_s must be >= {} (got {})",
-                limits.min_drain_timeout_s, b.policy.drain_timeout_s
-            ),
+            "policy.max_log_bytes",
+            "policy.max_log_bytes",
+            format!("max_log_bytes must be >= {} (got {})", limits.min_max_log_bytes, p.max_log_bytes),
         ));
     }
-    let factor = b.policy.restart_backoff.factor;
-    if !(factor >= limits.min_backoff_factor) {
+    let rb = &p.restart_backoff;
+    let init_bad = nonfinite(reports, "policy.restart_backoff.initial_s", "policy.backoff", rb.initial_s)
+        || rb.initial_s <= 0.0;
+    if init_bad {
+        reports.push(ValidationReport::new(
+            "policy.restart_backoff.initial_s",
+            "policy.backoff",
+            format!("initial_s must be > 0 and finite (got {})", rb.initial_s),
+        ));
+    }
+    if nonfinite(reports, "policy.restart_backoff.max_s", "policy.backoff", rb.max_s) || rb.max_s < rb.initial_s {
+        reports.push(ValidationReport::new(
+            "policy.restart_backoff.max_s",
+            "policy.backoff",
+            format!("max_s must be finite and >= initial_s {} (got {})", rb.initial_s, rb.max_s),
+        ));
+    }
+    if nonfinite(reports, "policy.restart_backoff.factor", "policy.backoff_factor", rb.factor)
+        || rb.factor < limits.min_backoff_factor
+    {
         reports.push(ValidationReport::new(
             "policy.restart_backoff.factor",
             "policy.backoff_factor",
             format!(
-                "restart backoff factor must be >= {} (got {factor})",
-                limits.min_backoff_factor
+                "backoff factor must be finite and >= {} (got {})",
+                limits.min_backoff_factor, rb.factor
             ),
         ));
+    }
+    if rb.crash_loop_limit < 1 {
+        reports.push(ValidationReport::new(
+            "policy.restart_backoff.crash_loop_limit",
+            "policy.backoff",
+            format!("crash_loop_limit must be >= 1 (got {})", rb.crash_loop_limit),
+        ));
+    }
+}
+
+/// Shape checks beyond schema/policy (review M4): formats that later phases JOIN on
+/// (git-trailer revisions, artifact names) must be pinned at the door, and secret/env_file
+/// references must be lexically contained BEFORE any resolution attempts (§4.4: containment
+/// failures are validation errors, not runtime surprises).
+fn validate_shapes(b: &Bundle, reports: &mut Vec<ValidationReport>) {
+    if !is_hex(&b.model.sha256, 64) {
+        reports.push(ValidationReport::new(
+            "model.sha256",
+            "shape.hex",
+            format!("model.sha256 must be 64 hex chars (got {:?})", b.model.sha256),
+        ));
+    }
+    for (path, v) in [
+        ("definition_rev", &b.definition_rev),
+        ("config_rev", &b.config_rev),
+    ] {
+        if !is_hex(v, 16) {
+            reports.push(ValidationReport::new(
+                path,
+                "shape.hex",
+                format!("{path} must be 16 hex chars (got {v:?})"),
+            ));
+        }
+    }
+    for (path, src) in [
+        ("actions_toml", &b.actions_toml),
+        ("probe_toml", &b.probe_toml),
+    ] {
+        if let Some(t) = src {
+            if let Err(e) = t.parse::<toml::Value>() {
+                reports.push(ValidationReport::new(
+                    path,
+                    "shape.toml_parse",
+                    format!("{path} does not parse as TOML: {e}"),
+                ));
+            }
+        }
+    }
+    for (i, (name, value)) in b.launch.ulimits.iter().enumerate() {
+        let path = format!("launch.ulimits[{i}]");
+        if name.trim().is_empty() {
+            reports.push(ValidationReport::new(
+                &path,
+                "shape.ulimit_name",
+                "ulimit name must be non-empty",
+            ));
+        }
+        // value: "soft" or "soft:hard", both numeric or "unlimited"
+        let parts: Vec<&str> = value.split(':').collect();
+        let ok = |s: &str| s == "unlimited" || (s.parse::<u64>().is_ok() && !s.starts_with('-'));
+        let well = match parts.len() {
+            1 => ok(parts[0]),
+            2 => ok(parts[0]) && ok(parts[1]),
+            _ => false,
+        };
+        if !well {
+            reports.push(ValidationReport::new(
+                &path,
+                "shape.ulimit_value",
+                format!("ulimit {name:?} value must be \"soft[:hard]\" or \"unlimited\" (got {value:?})"),
+            ));
+        } else if parts.len() == 2 {
+            if let (Ok(s), Ok(h)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                if s > h {
+                    reports.push(ValidationReport::new(
+                        &path,
+                        "shape.ulimit_soft_gt_hard",
+                        format!("ulimit {name:?} soft {s} exceeds hard {h}"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(pm) = &b.launch.pid_match {
+        if pm.trim().is_empty() {
+            reports.push(ValidationReport::new(
+                "launch.pid_match",
+                "shape.pid_match_empty",
+                "pid_match template must be non-blank when declared",
+            ));
+        }
+    }
+    // §4.4 lexical containment for secret:/env_file: refs in desired.env (+ launch.env_file)
+    if let Some(env) = b.desired.get("env").and_then(|e| e.as_object()) {
+        for (k, v) in env {
+            let Some(s) = v.as_str() else { continue };
+            for prefix in ["secret:", "env_file:"] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    let path = format!("desired.env.{k}");
+                    if rest.contains("..") || rest.starts_with('/') {
+                        reports.push(ValidationReport::new(
+                            &path,
+                            "desired.ref_escape",
+                            format!(
+                                "{prefix} reference {rest:?} must be a contained relative name/path (§4.4); \"..\" and absolute paths are rejected at validation"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dry-run render (review M4): render the launch templates against schema/desired WITHOUT
+/// resolving secrets — catches missing cfg keys/defaults, `each` type errors and an empty
+/// rendered exe at validate time instead of at 3 a.m. in the supervisor.
+fn validate_dry_run(b: &Bundle, opts: ValidateOpts, reports: &mut Vec<ValidationReport>) {
+    let rendered = if opts.check_process_env {
+        crate::render::render_launch(b)
+    } else {
+        // env lookups succeed with a placeholder so missing-KEY (grammar/cfg) errors still show
+        crate::render::render_launch_with_env(b, |_| Some(String::new()))
+    };
+    match rendered {
+        Ok(r) => {
+            if r.exe.trim().is_empty() {
+                reports.push(ValidationReport::new(
+                    "exe",
+                    "render.exe_empty_dryrun",
+                    "rendered exe is empty",
+                ));
+            }
+        }
+        Err(e) => reports.push(ValidationReport::new("dry_run", e.code(), e.to_string())),
     }
 }
 
@@ -598,6 +880,15 @@ fn validate_policy(b: &Bundle, limits: PolicyLimits, reports: &mut Vec<Validatio
 /// Returns `Ok(())` or the full structured report list; `policy_limits` carries the policy floor
 /// in force (`PolicyLimits::default()` is P2's floor).
 pub fn validate_bundle(b: &Bundle, policy_limits: PolicyLimits) -> Result<(), Vec<ValidationReport>> {
+    validate_bundle_opts(b, policy_limits, ValidateOpts::default())
+}
+
+/// Full gate with explicit options (see `ValidateOpts`).
+pub fn validate_bundle_opts(
+    b: &Bundle,
+    policy_limits: PolicyLimits,
+    opts: ValidateOpts,
+) -> Result<(), Vec<ValidationReport>> {
     let mut reports: Vec<ValidationReport> = Vec::new();
 
     if let Err(reason) = validate_bridge_name(&b.bridge) {
@@ -621,6 +912,11 @@ pub fn validate_bundle(b: &Bundle, policy_limits: PolicyLimits) -> Result<(), Ve
     }
 
     validate_policy(b, policy_limits, &mut reports);
+    validate_shapes(b, &mut reports);
+
+    if opts.dry_run {
+        validate_dry_run(b, opts, &mut reports);
+    }
 
     if b.model.name.trim().is_empty() {
         reports.push(ValidationReport::new(
@@ -652,23 +948,15 @@ mod tests {
         let b = valid_bundle();
         assert_eq!(validate_bundle(&b, PolicyLimits::default()), Ok(()));
         assert!(reports_for(&b).is_empty());
-        // TOML-string desired also parses via the existing toml dependency
-        let mut b_toml = valid_bundle();
-        b_toml.desired = Value::String(
-            "exe = \"/bin/true\"\ncwd = \"/tmp\"\nenv_file = \"\"\nuser = \"\"\n\
-             context = 4096\nparams = [\"--alpha\", \"--beta\"]\nmode = \"hybrid\"\n\
-             flag = true\nratio = 2.5\nlabel = \"unit-label\"\n\n[env]\n\
-             TEST_ENV = \"true\"\nTEST_RATIO = \"1.5\"\nTEST_NAME = \"n\"\n\n\
-             [request]\nrequest_mode = \"hybrid\"\n"
-                .to_string(),
-        );
-        assert_eq!(validate_bundle(&b_toml, PolicyLimits::default()), Ok(()));
+        // (the old TOML-string `desired` acceptance is gone — see
+        // desired_must_be_the_json_object_form for the replacement negative)
     }
 
     #[test]
     fn validation_reports_unknown_desired_key() {
         let b = negative_bundle(|b| {
-            b.desired["args"] = json!({"bogus_key": 1});
+            // keep the required params entry so ONLY the unknown-key reports remain
+            b.desired["args"] = json!({"bogus_key": 1, "params": ["--alpha", "--beta"]});
             b.desired["unknown_top"] = json!(true);
         });
         let reps = reports_for(&b);
@@ -703,8 +991,10 @@ mod tests {
     #[test]
     fn validation_reports_missing_required_keys() {
         let b = negative_bundle(|b| {
-            b.desired.as_object_mut().unwrap().remove("exe");
-            b.desired.as_object_mut().unwrap().remove("params");
+            let d = b.desired.as_object_mut().unwrap();
+            d.remove("exe");
+            d.remove("params");
+            d.get_mut("args").unwrap().as_object_mut().unwrap().remove("params");
         });
         let reps = reports_for(&b);
         assert!(
@@ -715,7 +1005,9 @@ mod tests {
             has_report(&reps, "desired.args.params", "desired.missing_required"),
             "{reps:?}"
         );
-        assert_eq!(reps.len(), 2, "{reps:?}");
+        // dry-run render additionally fails on the first missing cfg lookup
+        assert!(has_report(&reps, "dry_run", "render.missing_key"), "{reps:?}");
+        assert_eq!(reps.len(), 3, "{reps:?}");
     }
 
     #[test]
@@ -752,7 +1044,9 @@ mod tests {
                 "type mismatch missing for {key}: {reps:?}"
             );
         }
-        assert_eq!(reps.len(), 5, "each wrong-typed key reports exactly once: {reps:?}");
+        // the string-typed params additionally breaks `{{ each params }}` in the dry-run render
+        assert!(has_report(&reps, "dry_run", "render.each_not_list"), "{reps:?}");
+        assert_eq!(reps.len(), 6, "each wrong-typed key reports exactly once (+1 dry_run): {reps:?}");
 
         // schema env / request types are honored too
         let bad_env = negative_bundle(|b| {
@@ -802,7 +1096,10 @@ mod tests {
             has_report(&reps, "args[2]", "parse.unknown_namespace"),
             "illegal template in args[2] must report path args[2]: {reps:?}"
         );
-        assert_eq!(reps.len(), 1, "{reps:?}");
+        // the same illegal form surfaces AGAIN through the dry-run render (§4.4 catches it twice
+        // by design: static template check + attempted resolution)
+        assert!(has_report(&reps, "dry_run", "parse.unknown_namespace"), "{reps:?}");
+        assert_eq!(reps.len(), 2, "{reps:?}");
 
         // request-scoped forms in launch fields and each placement / illegal exe/cwd/env_file/user
         let multi = negative_bundle(|b| {
@@ -854,7 +1151,7 @@ mod tests {
             "{reps:?}"
         );
         assert_eq!(reps.len(), 4, "{reps:?}");
-        assert!(reps.iter().any(|r| r.message.contains("max_line_bytes must be >= 64")), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("max_line_bytes must be in 64..")), "{reps:?}");
         assert!(reps.iter().any(|r| r.message.contains(">= 1")), "{reps:?}");
     }
 
@@ -870,15 +1167,23 @@ mod tests {
         assert!(reps.iter().any(|r| r.message.contains("reserved")), "{reps:?}");
         assert!(has_report(&reps, "exe", "launch.exe_empty"), "{reps:?}");
         assert!(has_report(&reps, "model.name", "model.name_empty"), "{reps:?}");
-        assert_eq!(reps.len(), 3, "{reps:?}");
+        assert!(has_report(&reps, "exe", "render.exe_empty_dryrun"), "{reps:?}");
+        assert_eq!(reps.len(), 4, "{reps:?}");
     }
 
     #[test]
-    fn validation_reports_desired_toml_parse_failure() {
+    fn desired_must_be_the_json_object_form() {
+        // review M4: the TOML-text acceptance path is gone — only the build_bundle form parses.
         let b = negative_bundle(|b| b.desired = Value::String("exe = [unclosed".into()));
         let reps = reports_for(&b);
-        assert!(has_report(&reps, "desired", "desired.toml_parse"), "{reps:?}");
-        assert!(reps.iter().any(|r| r.message.contains("does not parse")), "{reps:?}");
+        assert!(has_report(&reps, "desired", "desired.decode"), "{reps:?}");
+        assert!(
+            reps.iter().any(|r| r.message.contains("JSON-object form")),
+            "{reps:?}"
+        );
+        let arr = negative_bundle(|b| b.desired = Value::Array(vec![]));
+        let reps2 = reports_for(&arr);
+        assert!(has_report(&reps2, "desired", "desired.decode"), "{reps2:?}");
     }
 
     #[test]

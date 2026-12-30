@@ -1076,7 +1076,7 @@ supports_load = true
         "--model",
         "demo-model",
         "--model-sha",
-        "sha-unit",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "--exe",
         "/bin/sh",
         "--cwd",
@@ -1180,7 +1180,7 @@ supports_load = true
     assert_eq!(open["run_id"], json!(run_id));
     assert_eq!(open["definition_rev"], json!(want_rev));
     assert_eq!(open["engine_path"], json!("/bin/sh"));
-    assert_eq!(open["model_sha256"], json!("sha-unit"));
+    assert_eq!(open["model_sha256"], json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 
     let meta_path = store.join(format!("bridges/demo-run/history/runs/{run_id}/meta.json"));
     let meta: serde_json::Value =
@@ -1227,7 +1227,7 @@ supports_load = true
     assert_eq!(bundle["desired"]["bridge"], json!("demo-run"));
     assert_eq!(bundle["extraction_spec"], json!("[level.default]\nregex = 'x'\n"));
     assert_eq!(bundle["model"]["name"], json!("demo-model"));
-    assert_eq!(bundle["model"]["sha256"], json!("sha-unit"));
+    assert_eq!(bundle["model"]["sha256"], json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     assert_eq!(bundle["policy"]["start_delay_s"], json!(0.0));
     assert_eq!(bundle["policy"]["heartbeat_s"], json!(3.0));
     assert_eq!(bundle["policy"]["max_line_bytes"], json!(4096));
@@ -1343,7 +1343,7 @@ fn extract_only_edit_changes_unit_rev_in_trailer_and_bundle_after_repush() {
         "--model",
         "demo-model",
         "--model-sha",
-        "sha-unit",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "--exe",
         "/bin/sh",
         "--cwd",
@@ -1664,7 +1664,14 @@ fn seed_demo_store(tmp: &TempDir) -> (PathBuf, String) {
     std::fs::create_dir_all(&def_src).unwrap();
     std::fs::write(
         def_src.join("definition.toml"),
-        "[id]\nname = \"demo-def\"\nversion = 1\n\n[capabilities]\nsupports_load = true\n",
+        "[id]\nname = \"demo-def\"\nversion = 1\n\n[capabilities]\nsupports_load = true\n\n\
+         [[schema.env]]\nname = \"API_KEY\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"ENV_FILE_REF\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"PLAIN\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"S\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"E\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"L\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"UNIT_KEEPALIVE\"\ntype = \"string\"\n",
     )
     .unwrap();
     std::fs::write(def_src.join("extract.toml"), "[level.default]\nregex = 'x'\n").unwrap();
@@ -2068,14 +2075,19 @@ fn cli_bridge_run_refuses_symlink_escape_dotdot_secret_and_env_file_traversal() 
         &[("S", "secret:../outside_secret")],
     );
     assert!(dot.status.success(), "{}", String::from_utf8_lossy(&dot.stderr));
-    assert!(cli_push_bridge(&store_s, state_s, "escape-dot").status.success());
-    let refused = cli_run_bridge(state_s, "escape-dot");
-    assert!(!refused.status.success(), "secret:../.. must be refused");
-    let stderr = String::from_utf8(refused.stderr).unwrap();
-    assert!(stderr.contains("secret_escape"), "expected secret_escape: {stderr:?}");
-    assert!(!marker.exists(), "engine spawned despite .. secret ref refusal");
+    // `..` secret reference is now refused EARLIER than before: §4.4 validate-before-apply
+    // rejects the lexical escape at PUSH — nothing is persisted, the bridge never even runs.
+    let dot_push = cli_push_bridge(&store_s, state_s, "escape-dot");
+    assert!(!dot_push.status.success(), "secret:../.. must be refused at push");
+    let stderr = String::from_utf8(dot_push.stderr).unwrap();
+    assert!(stderr.contains("bundle rejected by validation"), "expected reject: {stderr:?}");
+    assert!(stderr.contains("ref_escape"), "expected ref_escape: {stderr:?}");
+    assert!(
+        !state.join("bridges/escape-dot/bundle.json").exists(),
+        "rejected push must write NOTHING (§4.4)"
+    );
 
-    // `..` env_file traversal refused with env_file_escape
+    // `..` env_file traversal likewise refused at push
     let env_dot = cli_new_sh_bridge(
         &store_s,
         "escape-env",
@@ -2083,12 +2095,42 @@ fn cli_bridge_run_refuses_symlink_escape_dotdot_secret_and_env_file_traversal() 
         &[("E", "env_file:../outside.env")],
     );
     assert!(env_dot.status.success(), "{}", String::from_utf8_lossy(&env_dot.stderr));
-    assert!(cli_push_bridge(&store_s, state_s, "escape-env").status.success());
-    let refused = cli_run_bridge(state_s, "escape-env");
-    assert!(!refused.status.success(), "env_file:../.. must be refused");
+    let env_push = cli_push_bridge(&store_s, state_s, "escape-env");
+    assert!(!env_push.status.success(), "env_file:../.. must be refused at push");
+    let stderr = String::from_utf8(env_push.stderr).unwrap();
+    assert!(stderr.contains("ref_escape"), "expected ref_escape: {stderr:?}");
+    assert!(
+        !state.join("bridges/escape-env/bundle.json").exists(),
+        "rejected push must write NOTHING (§4.4)"
+    );
+
+    // BOOT gate: a bundle that was persisted through the RAW writer (bypassing apply) with an
+    // escape reference must still be refused at run — validate-before-apply covers both doors.
+    let seed = cli_new_sh_bridge(&store_s, "boot-gate", &script, &[("L", "secret:ok_key")]);
+    assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
+    assert!(
+        cli_push_bridge(&store_s, state_s, "boot-gate").status.success(),
+        "clean push for boot-gate seed"
+    );
+    let mut evaded = lem_bridge::bundle_store::load_bundle(&state, "boot-gate")
+        .unwrap()
+        .expect("seeded bundle")
+        .bundle;
+    evaded.desired
+        .get_mut("env")
+        .and_then(|e| e.as_object_mut())
+        .expect("env table")
+        .insert("L".into(), serde_json::json!("secret:../outside_secret"));
+    // raw persist (primitive, no validation) — the envelope hash makes it parseable+loadable
+    lem_bridge::bundle_store::persist_bundle(&state, &evaded).unwrap();
+    let refused = cli_run_bridge(state_s, "boot-gate");
+    assert!(!refused.status.success(), "escaped persisted bundle must be refused at boot");
     let stderr = String::from_utf8(refused.stderr).unwrap();
-    assert!(stderr.contains("env_file_escape"), "expected env_file_escape: {stderr:?}");
-    assert!(!marker.exists(), "engine spawned despite env_file traversal refusal");
+    assert!(
+        stderr.contains("failed validation at boot"),
+        "expected boot gate: {stderr:?}"
+    );
+    assert!(!marker.exists(), "engine spawned despite boot validation refusal");
 
     // symlink escape (`ln -s /etc/passwd`) inside the secrets dir is refused
     std::os::unix::fs::symlink("/etc/passwd", secrets.join("escape_link")).unwrap();

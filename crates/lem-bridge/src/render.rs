@@ -75,6 +75,10 @@ pub enum RenderError {
     EachNotStandalone { offset: usize },
     MissingKey { path: String },
     MissingEnv { name: String },
+    /// §4.4/process-env hygiene (review M9): bridge-held secrets must not ride `{{ env.* }}`
+    /// into argv/rendered state. Key-name heuristic; full declared-allowlist model is a P5 item.
+    ForbiddenEnvKey { name: String },
+
     EachNotList { path: String, actual: &'static str },
     TypeMismatch {
         path: String,
@@ -105,6 +109,7 @@ impl RenderError {
             RenderError::EachNotStandalone { .. } => "launch.each_not_standalone",
             RenderError::MissingKey { .. } => "render.missing_key",
             RenderError::MissingEnv { .. } => "render.missing_env",
+            RenderError::ForbiddenEnvKey { .. } => "render.env_key_forbidden",
             RenderError::EachNotList { .. } => "render.each_not_list",
             RenderError::TypeMismatch { .. } => "render.type_mismatch",
         }
@@ -204,6 +209,10 @@ impl fmt::Display for RenderError {
             RenderError::TypeMismatch { path, expected, actual } => write!(
                 f,
                 "{path} requires a {expected} value, got {actual}"
+            ),
+            RenderError::ForbiddenEnvKey { name } => write!(
+                f,
+                "env key {name} looks like a credential; {{ env.* }} must not carry secrets (§4.4)"
             ),
         }
     }
@@ -631,6 +640,15 @@ fn lookup_scalar(view: &ConfigView, key: &str) -> Result<String, RenderError> {
     scalar_string(&v, &path)
 }
 
+/// Heuristic gate (review M9): the bridge process env may hold its OWN credentials (server
+/// token etc.); a definition template must not exfiltrate them into argv / rendered state.
+/// Case-insensitive substring match on common secret markers — deliberately blunt; the
+/// principled model (schema-declared env allowlist) is tracked for P5.
+fn is_secretish_env_key(key: &str) -> bool {
+    let k = key.to_ascii_uppercase();
+    ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"].iter().any(|m| k.contains(m))
+}
+
 fn render_segment_into(
     seg: &Segment,
     view: &ConfigView,
@@ -641,6 +659,9 @@ fn render_segment_into(
         Segment::Literal(s) => out.push_str(s),
         Segment::Cfg(key) => out.push_str(&lookup_scalar(view, key)?),
         Segment::Env(key) => {
+            if is_secretish_env_key(key) {
+                return Err(RenderError::ForbiddenEnvKey { name: key.clone() });
+            }
             let value = env_lookup(key).ok_or_else(|| RenderError::MissingEnv { name: key.clone() })?;
             out.push_str(&value);
         }
@@ -1032,7 +1053,7 @@ mod tests {
         assert_eq!(missing.path().as_deref(), Some("cfg.missing.deep.key"));
         assert!(missing.to_string().contains("cfg.missing.deep.key"), "{missing}");
 
-        let absent_name = "LEM_T2_ENV_SURELY_ABSENT_KEY";
+        let absent_name = "LEM_T2_ENV_SURELY_ABSENT_MARK";
         assert!(std::env::var(absent_name).is_err());
         let missing_env = render_launch_with_env(
             &negative_bundle(|b| b.launch.args = vec![format!("{{{{ env.{absent_name} }}}}")]),

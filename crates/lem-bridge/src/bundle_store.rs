@@ -216,6 +216,24 @@ fn write_tmp_synced(tmp: &Path, bytes: &[u8]) -> R<()> {
     Ok(())
 }
 
+/// The one authoritative apply-path entrypoint (review B1): **validate → persist**, in that
+/// order, in a single call so no caller can forget the gate. Today the CLI `bridge push` uses
+/// it; T8's transport push must route through here too. Validation failure means NOTHING is
+/// written to disk.
+pub fn apply_bundle(
+    state_dir: &Path,
+    b: &Bundle,
+    limits: crate::validate::PolicyLimits,
+) -> R<()> {
+    crate::validate::validate_bundle(b, limits).map_err(|reports| {
+        err_box(format!(
+            "bundle rejected by validation (§4.4 validate-before-apply): {}",
+            crate::validate::join_reports(&reports)
+        ))
+    })?;
+    persist_bundle(state_dir, b)
+}
+
 /// Atomically persist `<state_dir>/bridges/<bundle.bridge>/bundle.json` (§4.4).
 ///
 /// Order (after name validation + `apply.lock` flock):

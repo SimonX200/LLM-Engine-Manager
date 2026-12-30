@@ -102,6 +102,7 @@ pub fn valid_bundle() -> Bundle {
             "user": "",
             "context": 4096,
             "params": ["--alpha", "--beta"],
+            "args": {"params": ["--alpha", "--beta"]},
             "mode": "hybrid",
             "flag": true,
             "ratio": 2.5,
@@ -110,7 +111,7 @@ pub fn valid_bundle() -> Bundle {
         extraction_spec: "[level.default]\nregex = 'x'\n".into(),
         model: ModelRef {
             name: "unit-model".into(),
-            sha256: "deadbeef".into(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             path: None,
         },
         policy: Policy {

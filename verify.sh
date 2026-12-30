@@ -233,10 +233,10 @@ echo "== 2. bridges a/b: same definition, same model (§17.4 duplicate case) =="
 # broken by an incidental gap under machine load; the gap fixtures keep heartbeat 1.0 and need
 # a real gap (asserted tolerantly below).
 if ! $LEM bridge new --store store --bridge qwen4-eval-a --definition strata --model unsloth-UD-IQ4_XS \
-  --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/strata-mixed.log \
+  --model-sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/strata-mixed.log \
   --heartbeat 3.0 --env PATH=/usr/bin:/bin >/dev/null; then die "bridge new qwen4-eval-a"; fi
 if ! $LEM bridge new --store store --bridge qwen4-eval-b --definition strata --model unsloth-UD-IQ4_XS \
-  --model-sha sha-demo --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/cr-progress.log \
+  --model-sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --exe /bin/cat --cwd "$PWD" --argv tests/fixtures/cr-progress.log \
   --heartbeat 3.0 >/dev/null; then die "bridge new qwen4-eval-b"; fi
 if ! $LEM bridge new --store store --bridge gap-c --definition strata --model none \
   --exe /bin/sh --cwd "$PWD" --argv -c --argv 'echo strata generate: dense weights loading; sleep 1.6; echo done' \
@@ -753,7 +753,7 @@ assert c["records"] == artifact_line_count == len(recs), (
     f"close records {c['records']} != artifact lines {artifact_line_count} != parsed {len(recs)}"
 )
 assert c["exit_code"] == 0 and c["crash_class"] == "ok", c
-assert o["model_sha256"] == "sha-demo"
+assert o["model_sha256"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 assert o["engine_path"] == "/bin/cat"
 
 meta_path = f"{store}/bridges/qwen4-eval-a/history/runs/{run_id}/meta.json"
@@ -833,7 +833,7 @@ def check_run(bridge, f_artifact, opens, closes, reason_text):
         f"{bridge}: definition_rev {o['definition_rev']} != sha256(definition.toml ++ extract.toml)[:16] {def_unit_rev()}"
     )
     assert recs[0]["definition_rev"] == o["definition_rev"], f"{bridge}: record definition_rev mismatch"
-    assert o["model_sha256"] == "sha-demo" and o["engine_path"] == "/bin/cat", o
+    assert o["model_sha256"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" and o["engine_path"] == "/bin/cat", o
     art_bytes = open(f_artifact, "rb").read()
     art_sha = hashlib.sha256(art_bytes).hexdigest()
     assert c["artifact_sha256"] == art_sha == os.path.basename(f_artifact).removesuffix(".jsonl"), (
@@ -870,7 +870,7 @@ unit_rev = def_unit_rev()
 assert a_o["definition_rev"] == b_o["definition_rev"] == unit_rev, (
     f"definition_rev differs: a {a_o['definition_rev']} vs b {b_o['definition_rev']} vs unit {unit_rev}"
 )
-assert a_o["model_sha256"] == b_o["model_sha256"] == "sha-demo", "model sha must be equal for a/b"
+assert a_o["model_sha256"] == b_o["model_sha256"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "model sha must be equal for a/b"
 assert a_o["engine_path"] == b_o["engine_path"] == "/bin/cat"
 assert a_o["config_rev"] != b_o["config_rev"], "a/b config_rev must differ (argv/env edits on a)"
 assert a_c["artifact_sha256"] != b_c["artifact_sha256"], "a/b artifact sha must differ"
