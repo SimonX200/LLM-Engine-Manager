@@ -696,7 +696,7 @@ fn validate_policy(b: &Bundle, limits: PolicyLimits, reports: &mut Vec<Validatio
         "policy.heartbeat_s",
         p.heartbeat_s,
         p.heartbeat_s > limits.min_heartbeat_s,
-        "> 0 (tick floor)",
+        &format!("> {}", limits.min_heartbeat_s),
         limits.max_heartbeat_s,
     );
     check(
