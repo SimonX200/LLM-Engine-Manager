@@ -77,6 +77,17 @@ pub(crate) fn create_file_nofollow(path: &Path, mode: u32) -> std::io::Result<st
         .open(path)
 }
 
+/// Open `path` READ-ONLY with O_NOFOLLOW — the read-side twin of
+/// `create_file_nofollow` (P2/T5): a planted symlink at a WAL part is refused (ELOOP)
+/// instead of being redirected at a victim. Same single mechanism (rustix
+/// `OFlags::NOFOLLOW`) as every bridge write site — one mechanism, consistent with W5.
+pub(crate) fn open_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+}
+
 /// Refuse when `path` exists as a SYMLINK (T4 W5 boot gate). Absent or a real file/dir:
 /// Ok. A symlinked state file is an attack marker — the supervisor refuses to run rather
 /// than write through it or let a reader follow it. `symlink_metadata` (never `metadata`:

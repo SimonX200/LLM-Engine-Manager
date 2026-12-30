@@ -20,6 +20,8 @@ write the local WAL so logs survive a server outage.
   (module split in progress under T4c: `paths/session/run/spec/status`)
 - `supervisor.rs` — the supervised loop: single-instance lock, retry/backoff, drain, adopt,
   status transitions
+- `wal.rs` — the per-run WAL reader (P2/T5): torn-tail recovery, seq/run integrity gates,
+  rotation-part reassembly, run listing — the replay/transport foundation
 - `main.rs` — the `lem-bridge` binary: thin composition root (`run` / `status` / `stop`)
 
 ## Hard boundaries (§19)

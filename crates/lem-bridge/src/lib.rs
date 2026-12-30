@@ -30,6 +30,10 @@ pub mod test_fixtures;
 pub mod state;
 pub mod supervisor;
 pub mod validate;
+// P2/T5: the per-run WAL reader — replay/transport foundation (torn-tail recovery,
+// seq/run integrity, rotation-part reassembly, run listing). See the module docs for
+// the durability scope and the PIN-DECISION on the part layout.
+pub mod wal;
 
 // Public surface preserved EXACTLY — the `lem` crate imports `run_bridge`/`BridgePaths` from the
 // crate root and the `render`/`bundle_store` modules by path.
@@ -38,6 +42,7 @@ pub use run::{run_bridge, RunOutcome};
 pub use spec::{
     CompiledSpec, ExtractSpec, MAX_RULES_PER_SPEC, MAX_SPEC_BYTES, RULE_COMPILED_SIZE_LIMIT,
 };
+pub use wal::{WalError, WalReader};
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 

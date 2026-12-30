@@ -1,0 +1,376 @@
+//! WAL reader surface (P2/T5): torn-tail recovery, mid-file corruption gates,
+//! seq/run integrity, NOFOLLOW read refusal, traversal refusal, run listing.
+//! The §6 `max_log_bytes` rotation drill against the real session lands below
+//! (added with the session-side rotation enforcement).
+
+use lem_bridge::test_fixtures::TempDir;
+use lem_bridge::wal::{latest, runs, validate_run_id, WalError, WalReader};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Minimal valid LogRecord JSON line — every §6-required field present, so the
+/// hand-crafted WALs exercise the reader's gates, not its leniency.
+fn rec(run_id: &str, seq: u64, raw: &str) -> String {
+    format!(
+        r#"{{"run_id":"{run_id}","engine_id":"wal-test","config_rev":"deadbeefdeadbeef","definition_rev":"0123456789abcdef","seq":{seq},"ingest_ts":"2026-01-01T00:00:00.000Z","mono_ns":1,"kind":"line","ts_source":"ingest","level":"info","raw":"{raw}"}}"#
+    )
+}
+
+/// Fresh state root with `state/bridges/<bridge>/wal/` already created.
+fn fresh(tag: &str, bridge: &str) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new(tag);
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(state.join("bridges").join(bridge).join("wal")).unwrap();
+    (tmp, state)
+}
+
+fn write_part(state: &Path, bridge: &str, file: &str, bytes: &[u8]) {
+    let dir = state.join("bridges").join(bridge).join("wal");
+    std::fs::write(dir.join(file), bytes).unwrap();
+}
+
+/// The torn tail is the ONLY damage a crash may leave that the reader accepts:
+/// the last physical line of the LAST part, unterminated. Everything else that
+/// is malformed is a hard error (pinned by `corrupt_mid_file_lines_are_hard_errors`).
+#[test]
+fn torn_tail_recovers_complete_lines_and_flags() {
+    let run = "wal-torn-0123456789";
+    let bridge = "wal-torn";
+
+    // (a) three complete lines + a partial tail written mid-crash (no trailing \n):
+    // the reader recovers all three, flags the tail with its byte count — never errors.
+    let (_tmp, state) = fresh("torn-a", bridge);
+    let tail = b"{\"seq\":9,";
+    let mut bytes =
+        format!("{}\n{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b"), rec(run, 3, "c")).into_bytes();
+    bytes.extend_from_slice(tail);
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let reader = WalReader::open(&state, bridge, run).expect("a torn tail must not error");
+    assert!(reader.truncated_tail());
+    assert_eq!(reader.truncated_tail_bytes(), tail.len() as u64);
+    let recs = reader.records().expect("complete lines must scan cleanly");
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(recs[2].raw, "c");
+
+    // (b) a clean file (trailing \n): no torn tail, zero bytes.
+    let (_tmp, state) = fresh("torn-b", bridge);
+    let bytes =
+        format!("{}\n{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b"), rec(run, 3, "c")).into_bytes();
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let reader = WalReader::open(&state, bridge, run).unwrap();
+    assert!(!reader.truncated_tail());
+    assert_eq!(reader.truncated_tail_bytes(), 0);
+    assert_eq!(reader.records().unwrap().len(), 3);
+
+    // (c) a torn tail in a part that is NOT the last is corruption (rotated parts
+    // are closed complete by construction) — hard error at open.
+    let (_tmp, state) = fresh("torn-c", bridge);
+    let mut p1 = format!("{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b")).into_bytes();
+    p1.extend_from_slice(tail); // part 1 ends mid-line
+    write_part(&state, bridge, &format!("{run}.jsonl"), &p1);
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl.2"),
+        format!("{}\n", rec(run, 3, "c")).as_bytes(),
+    );
+    let err = WalReader::open(&state, bridge, run).unwrap_err();
+    assert!(
+        matches!(err, WalError::CorruptLine { part: 1, .. }),
+        "a torn tail outside the last part must be a hard error: {err}"
+    );
+
+    // (d) a file that is ONLY a torn tail: zero records, whole file flagged.
+    let (_tmp, state) = fresh("torn-d", bridge);
+    write_part(&state, bridge, &format!("{run}.jsonl"), tail);
+    let reader = WalReader::open(&state, bridge, run).unwrap();
+    assert!(reader.truncated_tail());
+    assert_eq!(reader.truncated_tail_bytes(), tail.len() as u64);
+    assert!(reader.records().unwrap().is_empty());
+}
+
+/// Corruption beyond the torn tail is NEVER tolerated: a newline-terminated line
+/// with invalid UTF-8, a NUL byte, broken JSON, or empty content is a hard error
+/// naming the line. (The task's `{"seq":9,` example is a torn tail WITHOUT the
+/// newline — pinned above; WITH the newline it is this case (c).)
+#[test]
+fn corrupt_mid_file_lines_are_hard_errors() {
+    let run = "wal-corrupt-0123456789";
+    let bridge = "wal-corrupt";
+
+    // (a) invalid UTF-8 on line 2 of 3.
+    let (_tmp, state) = fresh("corrupt-utf8", bridge);
+    let mut bytes = format!("{}\n", rec(run, 1, "a")).into_bytes();
+    bytes.extend_from_slice(b"\xff\xfe\xfd\n"); // line 2: invalid UTF-8, terminated
+    bytes.extend_from_slice(format!("{}\n", rec(run, 3, "c")).as_bytes());
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    match err {
+        WalError::CorruptLine { part, line, .. } => {
+            assert_eq!(part, 1);
+            assert_eq!(line, 2, "the error must name the corrupt line: {err}");
+        }
+        other => panic!("invalid UTF-8 must be a CorruptLine error: {other}"),
+    }
+
+    // (b) a NUL byte inside a complete line.
+    let (_tmp, state) = fresh("corrupt-nul", bridge);
+    let mut bytes = format!("{}\n", rec(run, 1, "a")).into_bytes();
+    bytes.extend_from_slice(b"trailing\0nul\n");
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    assert!(matches!(err, WalError::CorruptLine { line: 2, .. }), "{err}");
+
+    // (c) newline-terminated but broken JSON (tampering, or a write that died
+    // after emitting the newline): hard error, never a tail.
+    let (_tmp, state) = fresh("corrupt-json", bridge);
+    write_part(&state, bridge, &format!("{run}.jsonl"), b"{\"seq\":1,\n");
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    assert!(matches!(err, WalError::CorruptLine { line: 1, .. }), "{err}");
+
+    // (d) an empty complete line — the writer never mints one; a blank line means
+    // something else edited the WAL. Strict on purpose.
+    let (_tmp, state) = fresh("corrupt-empty", bridge);
+    let bytes = format!("{}\n\n{}\n", rec(run, 1, "a"), rec(run, 2, "b")).into_bytes();
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    assert!(matches!(err, WalError::CorruptLine { line: 2, .. }), "{err}");
+}
+
+/// seq is monotonic non-decreasing ACROSS the whole run (parts included): a rewind
+/// is an error naming seq + line; records sharing a seq (§6.1 \r updates) and seq
+/// holes (refused writes, T4 W4) are NOT violations.
+#[test]
+fn seq_rewind_is_refused_within_and_across_parts() {
+    let run = "wal-seq-0123456789";
+    let bridge = "wal-seq";
+
+    // (a) within one part: 1, 5, 3 — the rewind errors at line 3, naming seq 3.
+    let (_tmp, state) = fresh("seq-a", bridge);
+    let bytes =
+        format!("{}\n{}\n{}\n", rec(run, 1, "a"), rec(run, 5, "e"), rec(run, 3, "c")).into_bytes();
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    match err {
+        WalError::Integrity { part, line, seq, .. } => {
+            assert_eq!((part, line, seq), (1, 3, 3), "error must name seq+line: {err}");
+        }
+        other => panic!("seq rewind must be an Integrity error: {other}"),
+    }
+
+    // (b) across parts: part 1 ends at seq 5, part 2 starts at seq 3.
+    let (_tmp, state) = fresh("seq-b", bridge);
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl"),
+        format!("{}\n{}\n", rec(run, 1, "a"), rec(run, 5, "e")).as_bytes(),
+    );
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl.2"),
+        format!("{}\n", rec(run, 3, "c")).as_bytes(),
+    );
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    match err {
+        WalError::Integrity { part, line, seq, .. } => {
+            assert_eq!((part, line, seq), (2, 1, 3), "{err}");
+        }
+        other => panic!("cross-part seq rewind must be an Integrity error: {other}"),
+    }
+
+    // (c) a seq HOLE (1, 2, 5 — a refused write kept the stream monotonic) scans.
+    let (_tmp, state) = fresh("seq-c", bridge);
+    let bytes =
+        format!("{}\n{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b"), rec(run, 5, "e")).into_bytes();
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let recs = WalReader::open(&state, bridge, run).unwrap().records().unwrap();
+    assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 5]);
+}
+
+/// A file named for one run must never replay records of ANOTHER run (mislabeled
+/// file, or a cross-written WAL): run_id mismatch is an integrity error.
+#[test]
+fn run_id_mismatch_is_refused() {
+    let run = "wal-mismatch-0123456789";
+    let bridge = "wal-mismatch";
+    let (_tmp, state) = fresh("mismatch", bridge);
+    let other = "other-run-9999999999";
+    let bytes =
+        format!("{}\n{}\n", rec(other, 1, "a"), rec(other, 2, "b")).into_bytes();
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let err = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .unwrap_err();
+    match err {
+        WalError::Integrity { part, line, seq, .. } => {
+            assert_eq!((part, line, seq), (1, 1, 1), "{err}");
+        }
+        other => panic!("run_id mismatch must be an Integrity error: {other}"),
+    }
+}
+
+/// T4 W5 on the READ side: a planted symlink at a WAL part is refused loudly
+/// (O_NOFOLLOW → ELOOP), never followed to the victim — and `runs()` never even
+/// offers the symlinked name.
+#[test]
+fn symlinked_wal_file_on_read_is_refused() {
+    let run = "wal-sym-0123456789";
+    let bridge = "wal-sym";
+    let (tmp, state) = fresh("symlink", bridge);
+    // victim: a perfectly valid WAL OUTSIDE the bridge's wal dir
+    let victim = tmp.path().join("victim.jsonl");
+    let victim_bytes = format!("{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b")).into_bytes();
+    std::fs::write(&victim, &victim_bytes).unwrap();
+    std::os::unix::fs::symlink(
+        &victim,
+        state
+            .join("bridges")
+            .join(bridge)
+            .join("wal")
+            .join(format!("{run}.jsonl")),
+    )
+    .unwrap();
+
+    let err = WalReader::open(&state, bridge, run).unwrap_err();
+    match err {
+        WalError::Io { ref path, .. } => assert!(
+            path.ends_with(format!("{run}.jsonl")),
+            "the refusal must name the symlinked part: {err}"
+        ),
+        other => panic!("a symlinked WAL part must be refused with an IO error: {other}"),
+    }
+    assert!(
+        runs(&state, bridge).is_empty(),
+        "symlinked parts must never be offered for replay"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        victim_bytes,
+        "the victim was read through the symlink!"
+    );
+}
+
+/// Path-traversal refusal: run ids and bridge names are gated BEFORE any path is
+/// built — even when the traversed target is readable on disk.
+#[test]
+fn traversal_run_ids_and_bridges_are_refused() {
+    let (_tmp, state) = fresh("trav", "wal-trav");
+    // a readable WAL planted at what "../x" WOULD resolve to (wal/../x.jsonl =
+    // bridges/wal-trav/x.jsonl): the gate must refuse before any read.
+    let outside = state.join("bridges").join("wal-trav").join("x.jsonl");
+    std::fs::write(&outside, format!("{}\n", rec("x", 1, "a")).as_bytes()).unwrap();
+
+    for bad_run in ["../x", "a/b", "..", ".", ""] {
+        let err = WalReader::open(&state, "wal-trav", bad_run).unwrap_err();
+        assert!(
+            matches!(err, WalError::Refused(_)),
+            "run id {bad_run:?} must be refused before any read: {err}"
+        );
+    }
+    // bridge-side traversal: the §4.5 slug rules refuse; listing stays empty.
+    let err = WalReader::open(&state, "../evil", "x").unwrap_err();
+    assert!(matches!(err, WalError::Refused(_)), "{err}");
+    assert!(runs(&state, "../evil").is_empty());
+    assert!(latest(&state, "../evil").is_none());
+    // the gate itself:
+    assert!(validate_run_id("ok-run-0123456789").is_ok());
+    assert!(validate_run_id("../x").is_err());
+    assert!(validate_run_id("").is_err());
+    assert!(validate_run_id("..").is_err());
+    assert!(validate_run_id("a/b").is_err());
+    // ".." embedded inside a longer name cannot traverse without a separator: allowed.
+    assert!(validate_run_id("foo..bar-0123456789").is_ok());
+}
+
+/// `runs()` lists every run (deduplicated across a run's parts, sorted, regular
+/// files only); `latest()` picks the newest by part mtime (run ids carry a content
+/// hash, not a timestamp — they are NOT chronologically sortable); an unknown run
+/// is NoParts, never an empty success.
+#[test]
+fn runs_lists_sorted_and_latest_picks_newest() {
+    let (_tmp, state) = fresh("list", "wal-list");
+    let dir = state.join("bridges").join("wal-list").join("wal");
+    let run_a = "wal-list-aaaaaaaaaa";
+    let run_b = "wal-list-bbbbbbbbbb";
+    let run_c = "wal-list-cccccccccc";
+
+    // run-a: base only; run-b: base + rotated part; run-c: ONLY a part file (no
+    // base — hand-crafted; runs() must still offer it).
+    std::fs::write(
+        dir.join(format!("{run_a}.jsonl")),
+        format!("{}\n", rec(run_a, 1, "a")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_b}.jsonl")),
+        format!("{}\n", rec(run_b, 1, "a")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_b}.jsonl.2")),
+        format!("{}\n", rec(run_b, 2, "b")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_c}.jsonl.2")),
+        format!("{}\n", rec(run_c, 2, "b")).as_bytes(),
+    )
+    .unwrap();
+    // non-WAL names are ignored; a stray ".jsonl.1" is not a part shape.
+    std::fs::write(dir.join("junk.txt"), b"not a wal\n").unwrap();
+    std::fs::write(dir.join("wal-list-dddddddddd.jsonl.1"), b"{}\n").unwrap();
+
+    assert_eq!(
+        runs(&state, "wal-list"),
+        vec![
+            run_a.to_string(),
+            run_b.to_string(),
+            run_c.to_string()
+        ],
+        "runs() must list every run, sorted, deduplicated across parts"
+    );
+
+    // latest: mtime decides — run-a written first, run-b mid, run-c last. The
+    // writes above happened in that order, so the mtimes are already ordered; the
+    // explicit sleeps make the ordering robust even at coarse mtime granularity.
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(
+        dir.join(format!("{run_c}.jsonl.2")),
+        format!("{}\n", rec(run_c, 3, "c")).as_bytes(),
+    )
+    .unwrap();
+    let _ = SystemTime::now(); // wall clock observed; ordering rides on write order
+    assert_eq!(
+        latest(&state, "wal-list").as_deref(),
+        Some(run_c),
+        "latest() must pick the run whose newest part was modified most recently"
+    );
+
+    // a bridge with no runs: empty listing, None; an unknown run: NoParts.
+    assert!(runs(&state, "wal-none").is_empty());
+    assert!(latest(&state, "wal-none").is_none());
+    let err = WalReader::open(&state, "wal-list", "wal-list-zzzzzzzzzz").unwrap_err();
+    assert!(matches!(err, WalError::NoParts { .. }), "{err}");
+}
