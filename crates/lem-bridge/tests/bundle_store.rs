@@ -3,9 +3,12 @@
 //! so they live in the crate's `tests/` directory (cargo-test harness `bundle_store`).
 
 use lem_bridge::bundle_store::{
-    bundle_path, bundle_prev_path, load_bundle, persist_bundle, BUNDLE_FILE, DEGRADED_MARKER,
+    apply_bundle, bundle_path, bundle_prev_path, load_bundle, persist_bundle, BUNDLE_FILE,
+    DEGRADED_MARKER,
 };
 use lem_bridge::test_fixtures::{valid_bundle, TempDir};
+use lem_bridge::validate::{validate_bundle, PolicyLimits};
+use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::Bundle;
 use std::path::PathBuf;
 
@@ -195,6 +198,115 @@ fn both_current_and_prev_corrupt_return_distinct_err() {
         e.contains("bundle.json corrupt") && e.contains("bundle.prev.json absent"),
         "corrupt current without backup must be Err, not None: {e}"
     );
+}
+
+/// T4 hardening (envelope pair): `persist_bundle` is the RAW writer — the documented
+/// exception that bypasses §4.4 validation (tests + boot-gate drills only). `apply_bundle`
+/// is the ONE authoritative door (validate → persist). The pair pin: the SAME invalid input
+/// the raw writer accepts must be refused by `apply_bundle` — and the refusal must write
+/// NOTHING (validation runs before the atomic writer, so the canonical bytes stay as the
+/// raw-persisted copy).
+#[test]
+fn apply_bundle_refuses_what_persist_bundle_accepts() {
+    let (_tmp, state) = state_for("bstore-pair");
+    let mut bad = valid_bundle();
+    bad.bridge = "pair".into();
+    bad.model.name = String::new(); // §4.4 model.name_empty — validation-negative only
+
+    // sanity: the gate refuses this input ...
+    assert!(
+        validate_bundle(&bad, PolicyLimits::default()).is_err(),
+        "the fixture must be validation-negative for this pair test to mean anything"
+    );
+    // ... and the RAW writer accepts it (bypasses validation — documented exception)
+    persist_bundle(&state, &bad).unwrap();
+    let loaded = load_bundle(&state, "pair")
+        .unwrap()
+        .expect("the raw-persisted bundle must load (sha-consistent)");
+    assert_eq!(loaded.bundle.model.name, "");
+
+    // the authoritative writer refuses the SAME input ...
+    let e = apply_bundle(&state, &bad, PolicyLimits::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("bundle rejected by validation"),
+        "apply_bundle must name the §4.4 gate: {e}"
+    );
+    // ... and the refusal wrote NOTHING: the canonical file still holds the raw bytes
+    let bytes = std::fs::read(bundle_path(&state, "pair")).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        v["model"]["name"],
+        serde_json::json!(""),
+        "a refused apply_bundle must not have written"
+    );
+
+    // positive pair: a VALID bundle applies through the same door (and rotates prev)
+    let mut ok = valid_bundle();
+    ok.bridge = "pair".into();
+    apply_bundle(&state, &ok, PolicyLimits::default()).unwrap();
+    let loaded2 = load_bundle(&state, "pair").unwrap().unwrap();
+    assert_eq!(loaded2.bundle.model.name, "unit-model");
+    assert!(
+        bundle_prev_path(&state, "pair").exists(),
+        "the applied bundle must rotate the previous (raw-persisted) copy to prev"
+    );
+}
+
+/// T4 hardening (component-guard scope pin): the round-2 MAJOR-3 guard covers `bridges`
+/// and `bridges/<name>` ONLY. The per-bridge `wal/` dir is created LATER by persist_bundle
+/// (`create_dir_all`) and is NOT component-checked: a `wal` symlink planted before persist
+/// is FOLLOWED, and a session's WAL writes land in the symlink target — OUTSIDE the state
+/// root. This test PINS THAT ACTUAL BEHAVIOR (a passing pin, not an aspiration); the gap
+/// is flagged for review in the T4 hardening report (the 0700 dir modes mitigate, they do
+/// not eliminate it — same threat class the bridges/<name> guard closes).
+#[test]
+fn wal_component_symlink_guard_pins_actual_behavior() {
+    #[cfg(unix)]
+    {
+        let (_tmp, state) = state_for("bstore-walsym");
+        let victim = {
+            let v = state.parent().unwrap().join("victim-wal");
+            std::fs::create_dir_all(&v).unwrap();
+            v
+        };
+        std::fs::create_dir_all(state.join("bridges/wsym"));
+        std::os::unix::fs::symlink(&victim, state.join("bridges/wsym/wal")).unwrap();
+        let mut b = bundle_for("wsym");
+        b.desired["bridge"] = serde_json::json!("wsym");
+
+        // persist ACCEPTS (the component guard does not cover `wal`) ...
+        persist_bundle(&state, &b).unwrap();
+        assert!(load_bundle(&state, "wsym").unwrap().is_some());
+        // ... and persist itself wrote nothing into the victim (it only pre-provisions wal/)
+        assert!(
+            std::fs::read_dir(&victim).unwrap().next().is_none(),
+            "persist must not touch the victim dir itself"
+        );
+
+        // a session run writes its WAL THROUGH the symlink into the victim dir
+        let paths = BridgePaths { state_root: state.clone() };
+        let o = run_bridge(&b, &paths, None).unwrap();
+        let wal_in_victim: Vec<_> = std::fs::read_dir(&victim)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            wal_in_victim.len(),
+            1,
+            "CURRENT behavior pinned: the WAL escaped into the symlink target: {wal_in_victim:?}"
+        );
+        let name = wal_in_victim[0].file_name().to_string_lossy().to_string();
+        assert_eq!(name, format!("{}.jsonl", o.run_id));
+        // the state-root wal path is still the symlink (never a real dir)
+        assert!(
+            std::fs::symlink_metadata(state.join("bridges/wsym/wal"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
 }
 
 #[test]

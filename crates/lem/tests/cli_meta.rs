@@ -841,3 +841,149 @@ fn cli_strips_utf8_bom_when_reading_user_config_files() {
         String::from_utf8_lossy(&after)
     );
 }
+
+/// T4 hardening (mutation-gap closure): the AGENTS.md BOM rule on the desired.toml READ
+/// path (read_user_str → strip_utf8_bom → TOML parse) at the BOUNDARY shapes the main BOM
+/// drill does not cover: BOM+CRLF body, BOM-only, empty, and CRLF-without-BOM. Door:
+/// `bridge set` (reads + rewrites desired.toml); every shape must parse, apply the mutation,
+/// and be rewritten BOM-free. A CRLF body must SURVIVE the parse (its keys land in the
+/// rewrite) — proof the content was read, not silently dropped.
+#[test]
+fn cli_desired_toml_bom_crlf_bom_only_and_empty_read_paths() {
+    let tmp = TempDir::new("t4-bom-boundaries");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap().to_string();
+
+    // minimal definition (id + one schema env) + bridge new
+    let def_src = tmp.path().join("bom-boundary-def-src");
+    std::fs::create_dir_all(&def_src).unwrap();
+    std::fs::write(
+        def_src.join("definition.toml"),
+        "[id]\nname = \"bom-boundary-def\"\nversion = 1\n\n[[schema.env]]\nname = \"K\"\ntype = \"string\"\n",
+    )
+    .unwrap();
+    std::fs::write(def_src.join("extract.toml"), "[level.default]\nregex = 'x'\n").unwrap();
+    let seed = run(&[
+        "definition", "commit",
+        "--store", &store_s,
+        "--from", def_src.to_str().unwrap(),
+        "--reason", "bom boundary seed",
+    ]);
+    assert!(
+        seed.status.success(),
+        "definition commit failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let created = run(&[
+        "bridge", "new",
+        "--store", &store_s,
+        "--bridge", "bom-bound",
+        "--definition", "bom-boundary-def",
+        "--model", "none",
+        "--exe", "/bin/sh",
+        "--cwd", "/",
+        "--argv", "-c",
+        "--argv", "true",
+        "--env", "K=v",
+        "--heartbeat", "3.0",
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let desired_rel = "bridges/bom-bound/desired.toml";
+    let desired_path = store.join(desired_rel);
+
+    // phase 1: BOM + CRLF body — BOM stripped, CRLF parsed, K survives, KX added
+    let phase1 = "\u{feff}bridge = \"bom-bound\"\r\n[env]\r\nK = \"v\"\r\n";
+    std::fs::write(&desired_path, phase1.as_bytes()).unwrap();
+    git_raw(&store, &["add", "-A"]);
+    git_raw(&store, &["commit", "-m", "inject BOM+CRLF desired.toml (boundary fixture)"]);
+    let set1 = run(&[
+        "bridge", "set", "--store", &store_s, "--bridge", "bom-bound",
+        "--env", "KX=v1", "--reason", "boundary p1",
+    ]);
+    assert!(
+        set1.status.success(),
+        "BOM+CRLF desired.toml must parse: {}",
+        String::from_utf8_lossy(&set1.stderr)
+    );
+    let after1 = std::fs::read(&desired_path).unwrap();
+    assert!(
+        !after1.starts_with(&[0xef, 0xbb, 0xbf]),
+        "the rewrite must be BOM-free"
+    );
+    let txt1 = String::from_utf8_lossy(&after1).to_string();
+    assert!(
+        txt1.contains("KX") && txt1.contains("K"),
+        "the CRLF body must survive the parse (K kept, KX added): {txt1:?}"
+    );
+
+    // phase 2: BOM-only — strips to the empty table; set adds the key
+    std::fs::write(&desired_path, "\u{feff}".as_bytes()).unwrap();
+    git_raw(&store, &["add", "-A"]);
+    git_raw(&store, &["commit", "-m", "inject BOM-only desired.toml (boundary fixture)"]);
+    let set2 = run(&[
+        "bridge", "set", "--store", &store_s, "--bridge", "bom-bound",
+        "--env", "KY=v2", "--reason", "boundary p2",
+    ]);
+    assert!(
+        set2.status.success(),
+        "BOM-only desired.toml must read as the empty table: {}",
+        String::from_utf8_lossy(&set2.stderr)
+    );
+    let after2 = std::fs::read(&desired_path).unwrap();
+    assert!(!after2.starts_with(&[0xef, 0xbb, 0xbf]), "the rewrite must be BOM-free");
+    assert!(
+        String::from_utf8_lossy(&after2).contains("KY"),
+        "set must have applied: {:?}",
+        String::from_utf8_lossy(&after2)
+    );
+
+    // phase 3: empty file — same door
+    std::fs::write(&desired_path, b"").unwrap();
+    git_raw(&store, &["add", "-A"]);
+    git_raw(&store, &["commit", "-m", "inject empty desired.toml (boundary fixture)"]);
+    let set3 = run(&[
+        "bridge", "set", "--store", &store_s, "--bridge", "bom-bound",
+        "--env", "KZ=v3", "--reason", "boundary p3",
+    ]);
+    assert!(
+        set3.status.success(),
+        "empty desired.toml must read as the empty table: {}",
+        String::from_utf8_lossy(&set3.stderr)
+    );
+    let after3 = std::fs::read(&desired_path).unwrap();
+    assert!(!after3.starts_with(&[0xef, 0xbb, 0xbf]), "the rewrite must be BOM-free");
+    assert!(
+        String::from_utf8_lossy(&after3).contains("KZ"),
+        "set must have applied: {:?}",
+        String::from_utf8_lossy(&after3)
+    );
+
+    // phase 4: CRLF WITHOUT BOM — the strip is a no-op; TOML handles CRLF natively
+    std::fs::write(
+        &desired_path,
+        "bridge = \"bom-bound\"\r\n[env]\r\nK = \"v\"\r\n",
+    )
+    .unwrap();
+    git_raw(&store, &["add", "-A"]);
+    git_raw(&store, &["commit", "-m", "inject CRLF desired.toml (boundary fixture)"]);
+    let set4 = run(&[
+        "bridge", "set", "--store", &store_s, "--bridge", "bom-bound",
+        "--env", "KW=v4", "--reason", "boundary p4",
+    ]);
+    assert!(
+        set4.status.success(),
+        "CRLF desired.toml must parse: {}",
+        String::from_utf8_lossy(&set4.stderr)
+    );
+    let after4 = std::fs::read(&desired_path).unwrap();
+    let txt4 = String::from_utf8_lossy(&after4).to_string();
+    assert!(
+        txt4.contains("KW") && txt4.contains("K"),
+        "the CRLF body must survive: {txt4:?}"
+    );
+}

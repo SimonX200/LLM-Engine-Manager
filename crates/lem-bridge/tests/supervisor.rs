@@ -12,7 +12,8 @@
 //! failure is fatal and orphans no engine · S10 SIGKILL releases the lock + stale
 //! engine.pid removal · crash-classification boundary pins (T4 hardening wave).
 
-use lem_proto::{ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
+use lem_bridge::{run_bridge, BridgePaths};
+use lem_proto::{ApplyPolicy, BridgeState, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -1020,6 +1021,202 @@ fn s10_sigkill_releases_the_lock_and_a_stale_engine_pid_is_removed() {
     assert!(!dir.join("engine.pid").exists());
     assert!(!dir.join("supervisor.pid").exists());
     assert!(!pid_alive(new_pid), "B's engine must be gone after the drain");
+}
+
+// ---------------------------------------------------------------- S11 status-shape cross-check
+
+/// T4 hardening (status-shape cross-check): `waiting_for_secret` is written by TWO doors —
+/// the one-shot `run_bridge` (state.rs `write_waiting_for_secret`: minimal {state, missing,
+/// at}) and the supervisor's `StatusWriter` (full identity block + `missing`). The §4.4
+/// contract both must honour: the SAME `BridgeState` wire name and the SAME unified prefixed
+/// `missing` list (review E5). The document shapes differ BY DESIGN (state.rs: "The
+/// supervisor has its own richer StatusWriter ... deliberately NOT touched here") — pinned
+/// here so any future drift in EITHER direction is loud.
+#[test]
+fn s11_waiting_for_secret_status_shape_cross_check() {
+    let tmp = TempDir::new("s11");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s11";
+    let script = engine_script("exit 0", "echo s11-up", 40);
+    let mut b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    // two missing refs — secret + env_file — so the unified list shape is cross-checked,
+    // not trivially one entry
+    b.schema["env"].as_array_mut().unwrap().push(serde_json::json!({"name": "API_KEY", "type": "string"}));
+    b.schema["env"].as_array_mut().unwrap().push(serde_json::json!({"name": "ENV_FILE_REF", "type": "string"}));
+    b.desired["env"].as_object_mut().unwrap().insert("API_KEY".into(), serde_json::json!("secret:s11_key"));
+    b.desired["env"].as_object_mut().unwrap().insert("ENV_FILE_REF".into(), serde_json::json!("env_file:s11_absent.env"));
+    persist(&state, &b);
+
+    // path 1: the one-shot door (in-process run_bridge — the CLI's `bridge run`)
+    let paths = BridgePaths { state_root: state.clone() };
+    let e = run_bridge(&b, &paths, None).unwrap_err().to_string();
+    assert!(e.starts_with("missing_secret: "), "{e}");
+    let status_path = state.join("bridges").join(bridge).join("status.json");
+    let st_one: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+
+    // path 2: the supervisor door (real binary) — same bundle, same missing refs. Remove
+    // the one-shot's status.json first: the supervisor writes Starting BEFORE the wait,
+    // and a stale waiting document would make the cross-check read the same file twice.
+    std::fs::remove_file(&status_path).unwrap();
+    let log = tmp.path().join("s11-sup.stderr");
+    let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
+    let st_sup = wait_until(Duration::from_secs(10), || {
+        matches!(&read_status(&state, bridge),
+            Some(s) if s["state"] == serde_json::json!("waiting_for_secret"))
+    })
+    .then(|| read_status(&state, bridge).unwrap())
+    .unwrap_or_else(|| panic!("supervisor never reached waiting_for_secret; stderr: {}", stderr_text(&log)));
+
+    // THE CROSS-CHECK: both doors agree on the §4.4 contract ...
+    let enum_wire = serde_json::to_value(BridgeState::WaitingForSecret).unwrap();
+    assert_eq!(enum_wire, serde_json::json!("waiting_for_secret"));
+    assert_eq!(st_one["state"], enum_wire, "one-shot state must be the enum wire name: {st_one}");
+    assert_eq!(
+        st_sup["state"], st_one["state"],
+        "state wire name must match across both doors"
+    );
+    assert_eq!(
+        st_one["missing"],
+        serde_json::json!(["env_file:s11_absent.env", "secret:s11_key"]),
+        "one-shot unified missing shape: {st_one}"
+    );
+    assert_eq!(
+        st_sup["missing"], st_one["missing"],
+        "unified missing list must match across both doors"
+    );
+    // ... while the DOCUMENT shapes differ BY DESIGN (pinned so drift is loud):
+    // one-shot = minimal {state, missing, at}; supervisor = identity superset.
+    let mut one_keys: Vec<&String> = st_one.as_object().unwrap().keys().collect();
+    one_keys.sort();
+    assert_eq!(
+        one_keys,
+        vec!["at", "missing", "state"],
+        "one-shot status.json is the minimal {{state, missing, at}} shape: {st_one}"
+    );
+    for key in ["at", "bridge", "bundle_sha256", "degraded", "generation", "missing", "pid", "run_id", "state"] {
+        assert!(
+            st_sup.as_object().unwrap().contains_key(key),
+            "supervisor status.json must carry the identity-block key {key}: {st_sup}"
+        );
+    }
+    assert_eq!(st_sup["generation"], serde_json::json!(0), "waiting is not a session: {st_sup}");
+    assert!(st_sup["pid"].is_null(), "no engine while waiting: {st_sup}");
+    assert!(
+        !state.join("bridges").join(bridge).join("engine.pid").exists(),
+        "no engine.pid while waiting"
+    );
+
+    // cleanup: stop the supervisor (clean drain stop from the wait state)
+    let stop_out = stop_supervisor(&state, bridge);
+    assert_eq!(stop_out.status.code(), Some(0));
+    let exit = sup
+        .wait(Duration::from_secs(10))
+        .expect("supervisor did not exit after stop");
+    assert_eq!(exit.code(), Some(0), "stderr: {}", stderr_text(&log));
+}
+
+// ---------------------------------------------------------------- S12 status/stop doors
+
+/// T4 hardening (status/stop subcommand hygiene): with nothing running, `status` and `stop`
+/// must be precondition refusals (3) with the documented messages — never a crash, never a
+/// signal to a stranger (a stale supervisor.pid left by a SIGKILLed supervisor names a dead
+/// pid → "not running"). And `stop` while the supervisor sits in `waiting_for_secret` (no
+/// engine ever spawned) must drain it cleanly: exit 0, status "stopped", pid files reaped.
+#[test]
+fn s12_status_and_stop_subcommand_doors() {
+    let tmp = TempDir::new("s12");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s12";
+    let state_s = state.display().to_string();
+    let dir = state.join("bridges").join(bridge);
+
+    // status with nothing on disk: precondition 3 + the documented message, empty stdout
+    let st_out = Command::new(BIN)
+        .args(["status", "--state", &state_s, "--bridge", bridge])
+        .output()
+        .unwrap();
+    assert_eq!(st_out.status.code(), Some(3), "status without state must be precondition 3");
+    let st_err = String::from_utf8_lossy(&st_out.stderr).to_string();
+    assert!(st_err.contains("no status.json"), "{st_err}");
+    assert!(st_out.stdout.is_empty(), "status must print nothing without a document");
+
+    // stop with no supervisor.pid: precondition 3 + "not running"
+    let sp_out = Command::new(BIN)
+        .args(["stop", "--state", &state_s, "--bridge", bridge])
+        .output()
+        .unwrap();
+    assert_eq!(sp_out.status.code(), Some(3));
+    let sp_err = String::from_utf8_lossy(&sp_out.stderr).to_string();
+    assert!(sp_err.contains("no supervisor.pid") && sp_err.contains("not running"), "{sp_err}");
+
+    // stop with a STALE supervisor.pid (dead pid — a SIGKILLed supervisor leaves it):
+    // precondition 3, "not running" — never signal a stranger
+    let mut dead = Command::new("/bin/true").stdin(Stdio::null()).spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("supervisor.pid"), format!("{dead_pid}\n")).unwrap();
+    let sp_out2 = Command::new(BIN)
+        .args(["stop", "--state", &state_s, "--bridge", bridge])
+        .output()
+        .unwrap();
+    assert_eq!(sp_out2.status.code(), Some(3));
+    let sp_err2 = String::from_utf8_lossy(&sp_out2.stderr).to_string();
+    assert!(sp_err2.contains("is not running"), "{sp_err2}");
+
+    // waiting_for_secret stop: the supervisor IS running (no engine ever spawned) —
+    // stop → TERM → clean exit 0 + status stopped + pid files reaped.
+    let script = engine_script("exit 0", "echo s12-up", 40);
+    let mut b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    b.schema["env"].as_array_mut().unwrap().push(serde_json::json!({"name": "API_KEY", "type": "string"}));
+    b.desired["env"].as_object_mut().unwrap().insert("API_KEY".into(), serde_json::json!("secret:s12_key"));
+    persist(&state, &b);
+    let log = tmp.path().join("s12-sup.stderr");
+    let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
+    wait_until(Duration::from_secs(10), || {
+        matches!(&read_status(&state, bridge),
+            Some(s) if s["state"] == serde_json::json!("waiting_for_secret"))
+    })
+    .then(|| ())
+    .unwrap_or_else(|| panic!("supervisor never reached waiting_for_secret; stderr: {}", stderr_text(&log)));
+    assert!(
+        !dir.join("engine.pid").exists(),
+        "the wait state must never spawn an engine"
+    );
+
+    let stop_out = stop_supervisor(&state, bridge);
+    assert_eq!(
+        stop_out.status.code(),
+        Some(0),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stopping: serde_json::Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stopping["stopping"], serde_json::json!(sup.pid()), "{stopping}");
+    assert_eq!(stopping["bridge"], serde_json::json!(bridge), "{stopping}");
+    let exit = sup
+        .wait(Duration::from_secs(10))
+        .expect("supervisor did not exit after stop");
+    assert_eq!(exit.code(), Some(0), "a stopped wait is a clean stop, not a crash; stderr: {}", stderr_text(&log));
+    let st = read_status(&state, bridge).expect("status.json after stop");
+    assert_eq!(st["state"], serde_json::json!("stopped"), "{st}");
+    let detail = st["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("stopped while waiting_for_secret"),
+        "the wait-stop detail must name the state: {detail}"
+    );
+    assert!(!dir.join("engine.pid").exists());
+    assert!(!dir.join("supervisor.pid").exists(), "clean exit removes supervisor.pid");
+
+    // the status door now prints the stopped document verbatim, exit 0
+    let st2 = Command::new(BIN)
+        .args(["status", "--state", &state_s, "--bridge", bridge])
+        .output()
+        .unwrap();
+    assert_eq!(st2.status.code(), Some(0));
+    let printed: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
+    assert_eq!(printed["state"], serde_json::json!("stopped"), "{printed}");
 }
 
 // ---------------------------------------------------------------- crash-classification boundary

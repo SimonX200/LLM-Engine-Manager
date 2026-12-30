@@ -484,3 +484,42 @@ fn missing_refs_dedup_repeated_references() {
     assert_eq!(e.missing.len(), 2, "error refs deduped: {:?}", e.missing);
     assert_eq!(e.message, "env_file:absent.env,secret:absent_key");
 }
+
+/// T4 hardening (mutation-gap closure, review M13 follow-up): a referenced secret whose
+/// `..data/<name>` target is MISSING (dangling symlink — the projected-volume dir was never
+/// populated) must be the ERROR class (`secret_escape` at canonicalization), NEVER a
+/// missing/waiting ref (§4.4: only a genuinely ABSENT file waits). Pinned at both doors:
+/// the fail-closed dir scan at open, and resolve-time containment for a symlink planted
+/// AFTER a clean open.
+#[test]
+fn k8s_broken_data_symlink_is_error_class_never_missing() {
+    let tmp = TempDir::new("sec-k8s-broken");
+    let dir = tmp.path().join("secrets");
+    fs::create_dir_all(&dir).unwrap();
+    // api_key -> ..data/api_key with ..data ABSENT (dangling)
+    symlink(&dir.join("..data/api_key"), dir.join("api_key")).unwrap();
+
+    // open with the declared name: the scan canonicalizes the non-dot entry → dangling →
+    // secret_escape (NOT missing_secret)
+    let e = secret_err(SecretResolver::open(&dir, Some("api_key")).unwrap_err());
+    assert_eq!(e.code(), "secret_escape", "{e}");
+    assert_ne!(e.code(), "missing_secret", "a dangling ref must never wait");
+    // open without a declared name: the dir scan hits the same dangling entry
+    let e2 = secret_err(SecretResolver::open(&dir, None).unwrap_err());
+    assert_eq!(e2.code(), "secret_escape", "{e2}");
+
+    // and a dangling ref PLANTED AFTER a clean open: resolve-time containment catches it —
+    // still the error class, never the missing/waiting channel
+    let dir2 = tmp.path().join("secrets2");
+    fs::create_dir_all(&dir2).unwrap();
+    let mut r = SecretResolver::open(&dir2, None).unwrap();
+    symlink(&dir2.join("..data/api_key"), dir2.join("api_key")).unwrap();
+    let e3 = r
+        .resolve_env(&env_map(&[("API_KEY", "secret:api_key")]))
+        .unwrap_err();
+    assert_eq!(e3.code(), "secret_escape", "{e3}");
+    assert!(
+        !e3.message.contains("missing"),
+        "the escape error must not ride the missing channel: {e3:?}"
+    );
+}

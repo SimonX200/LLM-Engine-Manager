@@ -444,3 +444,37 @@ fn env_secretish_key_refused_and_value_never_read() {
         "render.env_key_forbidden"
     );
 }
+
+/// T4 hardening (mutation-gap closure): the M9 secretish-env-key guard
+/// (`is_secretish_env_key`) upper-cases BEFORE the marker match — pin that it cannot be
+/// bypassed by case (the round-2 CRITICAL-4 test only covered UPPER-case keys), including
+/// the refusal-before-lookup property, and the trade-off in reverse: a lower-case
+/// NON-secretish key still renders (the guard is marker-based, not a blanket ban).
+#[test]
+fn forbidden_env_key_guard_is_case_insensitive() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for key in ["api_token", "Api_Token", "service_credential", "dB_PASSWORD"] {
+        let reads = AtomicUsize::new(0);
+        let b = negative_bundle(|b| b.launch.args = vec![format!("--x={{{{ env.{key} }}}}").into()]);
+        let e = render_launch_with_env(&b, |k| {
+            let _ = k;
+            reads.fetch_add(1, Ordering::SeqCst);
+            Some("SHOULD-NEVER-BE-READ".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(e.code(), "render.env_key_forbidden", "{key}: {e}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "{key}: the value was read before refusal"
+        );
+    }
+    // a lower-case NON-secretish key renders (no blanket ban)
+    let b = negative_bundle(|b| b.launch.args = vec!["--x={{ env.log_level }}".into()]);
+    let r = render_launch_with_env(&b, |_| Some("info".into())).unwrap();
+    assert!(
+        r.args.iter().any(|a| a == "--x=info"),
+        "log_level must render: {:?}",
+        r.args
+    );
+}

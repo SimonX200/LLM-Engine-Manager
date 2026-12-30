@@ -606,3 +606,70 @@ fn mixed_section_65_extraction_rules_refused_boundary_64_ok() {
         "refusal must name the cap: {reps:?}"
     );
 }
+
+/// T4 hardening (mutation-gap closure): the ceiling/floor BOUNDARIES that the absurd-value
+/// drill does not pin — max_log_bytes (64 GiB ceiling inclusive, 1 MiB floor inclusive),
+/// the STRICT heartbeat floor (exactly 0.2 refused, 0.2000001 accepted), and
+/// crash_loop_limit (0 refused; u32::MAX accepted — boundary note: there is no upper bound,
+/// and consecutive_quick is a saturating u32, so a u32::MAX limit effectively never parks;
+/// pinned as ACCEPTED so the trade-off is documented, not a silent refusal).
+#[test]
+fn policy_ceiling_and_floor_boundaries_pinned() {
+    // max_log_bytes: ceiling 64 GiB inclusive, +1 refused
+    let over = negative_bundle(|b| b.policy.max_log_bytes = (64 * 1024 * 1024 * 1024) + 1);
+    let reps = reports_of(&over);
+    assert!(
+        has_report(&reps, "policy.max_log_bytes", "policy.max_log_bytes"),
+        "64 GiB + 1 must be refused: {reps:?}"
+    );
+    assert!(
+        reps.iter()
+            .any(|r| r.path == "policy.max_log_bytes" && r.message.contains("..=")),
+        "the inclusive ceiling range must be named: {reps:?}"
+    );
+    let at = negative_bundle(|b| b.policy.max_log_bytes = 64 * 1024 * 1024 * 1024);
+    assert!(
+        validate_bundle(&at, PolicyLimits::default()).is_ok(),
+        "at-ceiling 64 GiB must validate"
+    );
+    // floor: 1 MiB inclusive, -1 refused
+    let under = negative_bundle(|b| b.policy.max_log_bytes = (1 * 1024 * 1024) - 1);
+    assert!(
+        has_report(&reports_of(&under), "policy.max_log_bytes", "policy.max_log_bytes"),
+        "1 MiB - 1 must be refused"
+    );
+    let at_floor = negative_bundle(|b| b.policy.max_log_bytes = 1 * 1024 * 1024);
+    assert!(
+        validate_bundle(&at_floor, PolicyLimits::default()).is_ok(),
+        "at-floor 1 MiB must validate"
+    );
+
+    // heartbeat floor is STRICT >: exactly 0.2 refused, 0.2000001 accepted
+    let h02 = negative_bundle(|b| b.policy.heartbeat_s = 0.2);
+    let reps = reports_of(&h02);
+    assert!(
+        has_report(&reps, "policy.heartbeat_s", "policy.heartbeat_s"),
+        "exactly 0.2 must be refused (the floor is strict >): {reps:?}"
+    );
+    let h02p = negative_bundle(|b| b.policy.heartbeat_s = 0.2000001);
+    assert!(
+        validate_bundle(&h02p, PolicyLimits::default()).is_ok(),
+        "0.2000001 must validate (just over the strict floor)"
+    );
+
+    // crash_loop_limit: 0 refused; u32::MAX accepted (no upper bound — see the note above)
+    let cl0 = negative_bundle(|b| b.policy.restart_backoff.crash_loop_limit = 0);
+    assert!(
+        has_report(
+            &reports_of(&cl0),
+            "policy.restart_backoff.crash_loop_limit",
+            "policy.backoff"
+        ),
+        "crash_loop_limit 0 must be refused"
+    );
+    let clmax = negative_bundle(|b| b.policy.restart_backoff.crash_loop_limit = u32::MAX);
+    assert!(
+        validate_bundle(&clmax, PolicyLimits::default()).is_ok(),
+        "crash_loop_limit u32::MAX is accepted (>= 1 is the only bound)"
+    );
+}
