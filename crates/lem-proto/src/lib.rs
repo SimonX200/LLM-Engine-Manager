@@ -1,38 +1,298 @@
 //! lem-proto — shared wire types, zero logic (§19). The only thing bridge and server share.
+//!
+//! ## Canonical definition revision (P2/T1 decision record — PLAN §5.1/§5.2/§5.3)
+//!
+//! `definition_rev` := first 16 hex chars of sha256 over the definition UNIT bytes:
+//! **definition.toml file bytes followed by extract.toml file bytes, in that order**.
+//! One unit identity: re-rendering a run needs both the schema/launch and the extraction rules,
+//! so both files hash as one revision. `[id].version` (u32) is display metadata only — it may
+//! stay in definition.toml but is never used as a revision. The hash is computed server-side in
+//! `lem-store` (`Store::definition_unit_rev` for working-tree reads; staged blobs for commit
+//! trailers); bundles carry the hash, and bridges never compute a revision from git.
+//!
+//! ## Dedup key (P2/T1 decision record — PLAN §4.4/§6.1)
+//!
+//! Log replay dedups by `(run_id, seq, update_idx)`: `seq` alone cannot key `\r`-update records
+//! that share it (§6.1). `update_idx` is 0 for a physical line's first record and n for its n-th
+//! `\r` update; it is omitted on the wire when 0.
+//!
+//! ## Zero logic (§19)
+//!
+//! This crate is serde types, enum wire strings, `sha256_hex`, `content_sha256`, `now_utc` and
+//! tiny helpers only. Rendering/validation/supervision/transport live in later waves (T2/T4/T8).
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The unit that travels server → bridge (§4.4). In M0 it is written straight to the bridge's
-/// state dir by the dev harness — that is the whole point of the spike: bridge behaviour is
-/// determined by this file alone, not by the store or a live server.
+/// Raw launch template (§4.3, §11 single grammar): all strings are RAW templates
+/// (`{{ cfg.* }}`, `{{ env.* }}`, `{{ value }}`, `{{ req.* }}`, `{{ each * }}`). Rendering is
+/// bridge-side (T2) — the proto layer renders nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Bundle {
-    /// the operator-chosen bridge name — identity and address (§4.5)
-    pub bridge: String,
-    pub definition: String,
-    pub definition_rev: u32,
-    /// revision id of the desired config this bundle was rendered from (§5)
-    pub config_rev: String,
-    pub model: String,
-    pub model_sha256: String,
-    /// fully rendered launch (§4.3): template substitution already done by the harness;
-    /// secret VALUES never appear — only `secret:<name>` references (§4.4)
+pub struct LaunchTemplate {
     pub exe: String,
     pub args: Vec<String>,
     pub cwd: String,
-    pub env: std::collections::BTreeMap<String, String>,
-    /// the extraction spec, carried inline so the bridge never needs the store (§4.2)
-    pub extraction_spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub ulimits: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_match: Option<String>,
+}
+
+/// Model reference carried in the bundle (§4.4). `path` is optional in v1 (Q4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelRef {
+    pub name: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// §4.4 update policy: `hot` (reload call), `on_restart`, or `manual` (park + badge).
+/// Wire strings are the all-lowercase names §4.4 uses: "hot", "on_restart", "manual".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyPolicy {
+    Hot,
+    OnRestart,
+    Manual,
+}
+
+/// Restart-with-backoff policy (§4.2/§4.4): initial delay, max delay, growth factor and the
+/// crash-loop threshold (consecutive crashes before the `crash_loop` state parks the engine).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RestartBackoff {
+    pub initial_s: f64,
+    pub max_s: f64,
+    pub factor: f64,
+    pub crash_loop_limit: u32,
+}
+
+/// §4.4 bridge policy: boot delay, heartbeat gap window, line/log caps, drain timeout,
+/// restart backoff and apply policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Policy {
     pub start_delay_s: f64,
     pub heartbeat_s: f64,
     pub max_line_bytes: usize,
+    pub max_log_bytes: u64,
+    pub drain_timeout_s: f64,
+    pub restart_backoff: RestartBackoff,
+    pub apply: ApplyPolicy,
+}
+
+/// transitional: spike CLI stores concrete argv/env_refs here; T2 replaces with bridge-side
+/// render of launch templates
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RenderedLaunch {
+    pub exe: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env_refs: std::collections::BTreeMap<String, String>,
+}
+
+/// The unit that travels server → bridge (§4.4), wire model v2. Bridge behaviour is determined
+/// by this object alone: raw launch templates, validated schema, desired config, extraction
+/// spec, model refs, policy, capabilities, optional actions/probe specs, expected rendered
+/// argv/env references for drift compare (§10), and the P10 grant placeholder. Secret VALUES
+/// never appear — only `secret:<name>` / `env_file:<path>` references (§4.4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Bundle {
+    /// the operator-chosen bridge name — identity and address (§4.5); slug validation in T2
+    pub bridge: String,
+    pub definition: String,
+    /// canonical definition unit revision: sha256(definition.toml ++ extract.toml)[:16]
+    pub definition_rev: String,
+    /// revision id of the desired config this bundle was rendered from (§5)
+    pub config_rev: String,
+    /// raw launch templates (§4.3) — rendered bridge-side in T2
+    pub launch: LaunchTemplate,
+    /// transitional: spike CLI stores concrete argv/env_refs here; T2 replaces with bridge-side
+    /// render of launch templates
+    pub pre_rendered: RenderedLaunch,
+    /// validated config schema (§4.3) — opaque JSON value until the schema model lands
+    pub schema: serde_json::Value,
+    /// desired config (serialized TOML, opaque JSON value)
+    pub desired: serde_json::Value,
+    /// extract.toml raw text, carried inline so the bridge never needs the store (§4.2)
+    pub extraction_spec: String,
+    pub model: ModelRef,
+    pub policy: Policy,
+    /// definition capability flags (§4.3) — opaque JSON value
+    pub capabilities: serde_json::Value,
+    /// raw actions.toml when the definition ships one (§4.3)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions_toml: Option<String>,
+    /// raw probe.toml when the definition ships one (§4.3)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_toml: Option<String>,
+    /// expected argv/env as REFERENCES for drift compare (§4.4/§10) — never secret values
+    pub expected_rendered: serde_json::Value,
+    /// P10 placeholder: cached grant carried in the bundle (§15 ledger continuity)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<serde_json::Value>,
 }
 
 impl Bundle {
-    /// content hash reported in every status frame (§4.4 "integrity")
+    /// content hash reported in every status frame (§4.4 "integrity"), covering every field
+    /// deterministically (serde field order fixed; JSON maps canonical `BTreeMap` order).
     pub fn content_sha256(&self) -> String {
         sha256_hex(&serde_json::to_vec(self).unwrap_or_default())
     }
+}
+
+// ---------------------------------------------------------------- transport frames (JSONL)
+//
+// Frame kinds serialize as lowercase snake kind strings in the internal `type` tag (§15
+// "M2–M3 test transport" — the dev-only loopback harness speaks these JSONL frames; T8 owns
+// the transport, this crate only defines the wire model).
+
+/// Protocol handshake presented on connect (§4.5 bridge name, §10 registration).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Hello {
+    pub bridge: String,
+    pub proto_version: u32,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthOk {
+    pub epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthErr {
+    pub reason: String,
+}
+
+/// Pull-on-connect bundle request, presenting the bridge name (§4.4/§4.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PullReq {
+    pub bridge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BundleOffer {
+    pub bundle: Bundle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BundleAck {
+    pub bundle_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BundleReject {
+    pub bundle_sha256: String,
+    pub reason: String,
+}
+
+/// §4.4 bridge state wire strings — all-lowercase snake names; `waiting_for_secret` is the
+/// §4.4 state name verbatim (a missing secret waits, never crash-loops), `crash_loop` parks
+/// after backoff exhaustion. Matches the P4 badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeState {
+    Stopped,
+    Starting,
+    Ready,
+    Draining,
+    CrashLoop,
+    WaitingForSecret,
+    Unloaded,
+}
+
+/// §10 drift: a field name plus expected/actual REFERENCES (never secret values).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DriftReport {
+    pub field: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+/// §4.2 bridge-side telemetry: own CPU time, RSS, VRAM held + its source. Device-wide
+/// counters deliberately live in the arbiter only (§9.3, P11).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TelemetrySample {
+    pub own_cpu_s: f64,
+    pub rss_bytes: u64,
+    pub vram_held_mib: Option<f64>,
+    pub vram_source: Option<String>,
+}
+
+/// Every status frame carries the running bundle hash + revisions (§4.4 integrity).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatusFrame {
+    pub bridge: String,
+    pub bundle_sha256: String,
+    pub config_rev: String,
+    pub definition_rev: String,
+    pub state: BridgeState,
+    pub drift: Option<DriftReport>,
+    pub telemetry: TelemetrySample,
+    pub grant: Option<serde_json::Value>,
+    pub ts: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogBatch {
+    pub records: Vec<LogRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogAck {
+    pub run_id: String,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Command {
+    pub name: String,
+    pub args: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommandResult {
+    pub ok: bool,
+    pub detail: serde_json::Value,
+}
+
+/// §4.4 reconciliation states: wire strings `bridge_behind`, `bridge_ahead`, `in_sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeSync {
+    BridgeBehind,
+    BridgeAhead,
+    InSync,
+}
+
+/// Reconciliation report carried in a frame; `bridge` holds the sync state of that bridge
+/// (§4.4 `bridge_behind` / `bridge_ahead` / `in_sync` per engine).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Reconcile {
+    pub bridge: BridgeSync,
+}
+
+/// JSONL frame envelope (serde internally tagged `type`), covering every frame kind. T8's
+/// transport encodes/decodes through this envelope; there is no logic here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Frame {
+    Hello(Hello),
+    AuthOk(AuthOk),
+    AuthErr(AuthErr),
+    PullReq(PullReq),
+    BundleOffer(BundleOffer),
+    BundleAck(BundleAck),
+    BundleReject(BundleReject),
+    StatusFrame(StatusFrame),
+    LogBatch(LogBatch),
+    LogAck(LogAck),
+    Command(Command),
+    CommandResult(CommandResult),
+    Reconcile(Reconcile),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,15 +313,26 @@ pub enum TsSource {
     Ingest,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// One ingested log record (§6). `raw` is never rewritten; everything else is derived.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `definition_rev` is the canonical definition unit hash16 (see crate docs / P2/T1
+/// decision). `update_idx` completes the §4.4 dedup key `(run_id, seq, update_idx)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogRecord {
     pub run_id: String,
     /// = the bridge name (§4.5)
     pub engine_id: String,
     pub config_rev: String,
-    pub definition_rev: u32,
+    /// canonical definition unit revision: sha256(definition.toml ++ extract.toml)[:16]
+    pub definition_rev: String,
     pub seq: u64,
+    /// 0 for a physical line's first record; n for its n-th `\r` update sharing the same seq
+    /// (§6.1). Dedup key is `(run_id, seq, update_idx)` (§4.4); omitted on the wire when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub update_idx: u32,
     /// UTC RFC 3339, ms — assigned at ingest, never trusted alone for ordering (§6.2)
     pub ingest_ts: String,
     pub mono_ns: u64,
@@ -89,7 +360,8 @@ pub struct RunOpen {
     pub run_id: String,
     pub engine_id: String,
     pub config_rev: String,
-    pub definition_rev: u32,
+    /// canonical definition unit revision: sha256(definition.toml ++ extract.toml)[:16]
+    pub definition_rev: String,
     pub model_sha256: String,
     pub started_at: String,
     /// sha256 of the engine binary the bundle launched (path here in M0; sha is P2's job)
@@ -268,29 +540,109 @@ mod tests {
         );
     }
 
+    const TEST_DEF_REV: &str = "0123456789abcdef";
+
+    fn sample_policy() -> Policy {
+        Policy {
+            start_delay_s: 0.0,
+            heartbeat_s: 1.5,
+            max_line_bytes: 4096,
+            max_log_bytes: 64 * 1024 * 1024,
+            drain_timeout_s: 30.0,
+            restart_backoff: RestartBackoff {
+                initial_s: 1.0,
+                max_s: 60.0,
+                factor: 2.0,
+                crash_loop_limit: 5,
+            },
+            apply: ApplyPolicy::OnRestart,
+        }
+    }
+
     fn sample_bundle() -> Bundle {
         let mut env = std::collections::BTreeMap::new();
         env.insert("MODE".into(), "safe".into());
         Bundle {
             bridge: "unit-bridge".into(),
             definition: "unit-def".into(),
-            definition_rev: 1,
+            definition_rev: TEST_DEF_REV.into(),
             config_rev: "0123456789abcdef".into(),
-            model: "unit-model".into(),
-            model_sha256: "deadbeef".into(),
-            exe: "/bin/true".into(),
-            args: vec!["a".into(), "b".into()],
-            cwd: "/tmp".into(),
-            env,
+            launch: LaunchTemplate {
+                exe: "{{ cfg.exe }}".into(),
+                args: vec!["--serve".into(), "{{ each args }}".into()],
+                cwd: "{{ cfg.cwd }}".into(),
+                env_file: Some("{{ cfg.env_file }}".into()),
+                user: Some("{{ cfg.user }}".into()),
+                ulimits: vec![("nofile".into(), "65536".into())],
+                pid_match: Some("unit-engine --serve".into()),
+            },
+            pre_rendered: RenderedLaunch {
+                exe: "/bin/true".into(),
+                args: vec!["a".into(), "b".into()],
+                cwd: "/tmp".into(),
+                env_refs: env.clone(),
+            },
+            schema: json!({"args": [{"name": "--max-context", "type": "int"}]}),
+            desired: json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "b"]}}),
             extraction_spec: "[level.default]\nregex = 'x'\n".into(),
-            start_delay_s: 0.0,
-            heartbeat_s: 1.5,
-            max_line_bytes: 4096,
+            model: ModelRef {
+                name: "unit-model".into(),
+                sha256: "deadbeef".into(),
+                path: None,
+            },
+            policy: sample_policy(),
+            capabilities: json!({"supports_load": true}),
+            actions_toml: None,
+            probe_toml: None,
+            expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": env}),
+            grant: None,
+        }
+    }
+
+    /// Second, independent construction (every field written literally, not cloned) with the
+    /// same content as `sample_bundle` — proves serialization field order is stable.
+    fn independently_constructed_bundle() -> Bundle {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("MODE".into(), "safe".into());
+        Bundle {
+            bridge: "unit-bridge".into(),
+            definition: "unit-def".into(),
+            definition_rev: TEST_DEF_REV.into(),
+            config_rev: "0123456789abcdef".into(),
+            launch: LaunchTemplate {
+                exe: "{{ cfg.exe }}".into(),
+                args: vec!["--serve".into(), "{{ each args }}".into()],
+                cwd: "{{ cfg.cwd }}".into(),
+                env_file: Some("{{ cfg.env_file }}".into()),
+                user: Some("{{ cfg.user }}".into()),
+                ulimits: vec![("nofile".into(), "65536".into())],
+                pid_match: Some("unit-engine --serve".into()),
+            },
+            pre_rendered: RenderedLaunch {
+                exe: "/bin/true".into(),
+                args: vec!["a".into(), "b".into()],
+                cwd: "/tmp".into(),
+                env_refs: env.clone(),
+            },
+            schema: json!({"args": [{"name": "--max-context", "type": "int"}]}),
+            desired: json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "b"]}}),
+            extraction_spec: "[level.default]\nregex = 'x'\n".into(),
+            model: ModelRef {
+                name: "unit-model".into(),
+                sha256: "deadbeef".into(),
+                path: None,
+            },
+            policy: sample_policy(),
+            capabilities: json!({"supports_load": true}),
+            actions_toml: None,
+            probe_toml: None,
+            expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": env}),
+            grant: None,
         }
     }
 
     #[test]
-    fn bundle_content_sha256_stable_and_sensitive_to_env_and_spec() {
+    fn bundle_content_sha256_stable_and_sensitive_to_launch_desired_and_spec() {
         let b = sample_bundle();
         let base = b.content_sha256();
         assert_eq!(base.len(), 64);
@@ -298,20 +650,51 @@ mod tests {
         // identical content ⇒ identical hash
         assert_eq!(b.clone().content_sha256(), base);
 
-        // env mutation changes the content hash
-        let mut env_changed = b.clone();
-        env_changed.env.insert("SECRET_REF".into(), "secret:unit_key".into());
-        assert_ne!(env_changed.content_sha256(), base);
+        // launch template mutation (exe template)
+        let mut launch_changed = b.clone();
+        launch_changed.launch.exe = "{{ cfg.other }}".into();
+        assert_ne!(launch_changed.content_sha256(), base);
+        // launch args template mutation
+        let mut args_changed = b.clone();
+        args_changed.launch.args.push("{{ each extra }}".into());
+        assert_ne!(args_changed.content_sha256(), base);
+
+        // desired config mutation changes the content hash
+        let mut desired_changed = b.clone();
+        desired_changed.desired = json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "c"]}});
+        assert_ne!(desired_changed.content_sha256(), base);
 
         // extraction spec mutation changes the content hash
         let mut spec_changed = b.clone();
         spec_changed.extraction_spec.push_str("\n# changed rule\n");
         assert_ne!(spec_changed.content_sha256(), base);
 
-        // changing an env VALUE (same key) also changes it
-        let mut env_value_changed = b.clone();
-        env_value_changed.env.insert("MODE".into(), "fast".into());
-        assert_ne!(env_value_changed.content_sha256(), base);
+        // policy mutation also participates
+        let mut policy_changed = b.clone();
+        policy_changed.policy.heartbeat_s = 2.5;
+        assert_ne!(policy_changed.content_sha256(), base);
+
+        // pre_rendered env reference mutation participates
+        let mut rendered_changed = b.clone();
+        rendered_changed
+            .pre_rendered
+            .env_refs
+            .insert("SECRET_REF".into(), "secret:unit_key".into());
+        assert_ne!(rendered_changed.content_sha256(), base);
+    }
+
+    #[test]
+    fn bundle_content_sha256_field_order_stable_two_constructions() {
+        let a = sample_bundle();
+        let b = independently_constructed_bundle();
+        assert_eq!(a, b, "two constructions must carry identical content");
+        assert_eq!(
+            serde_json::to_vec(&a).unwrap(),
+            serde_json::to_vec(&b).unwrap(),
+            "serialized bytes / field order must be identical across constructions"
+        );
+        assert_eq!(a.content_sha256(), b.content_sha256());
+        assert_eq!(a.content_sha256(), a.clone().content_sha256());
     }
 
     fn base_record() -> LogRecord {
@@ -319,8 +702,9 @@ mod tests {
             run_id: "unit-run".into(),
             engine_id: "unit-bridge".into(),
             config_rev: "0123456789abcdef".into(),
-            definition_rev: 1,
+            definition_rev: TEST_DEF_REV.into(),
             seq: 1,
+            update_idx: 0,
             ingest_ts: "2026-12-29T00:00:00.000Z".into(),
             mono_ns: 1,
             kind: RecordKind::Line,
@@ -342,8 +726,11 @@ mod tests {
         assert!(!obj.contains_key("event"), "omitted Option leaked: {v}");
         assert!(!obj.contains_key("idle_s"), "omitted Option leaked: {v}");
         assert!(!obj.contains_key("fields"), "empty fields leaked: {v}");
+        assert!(!obj.contains_key("update_idx"), "update_idx 0 leaked: {v}");
         assert_eq!(obj["kind"], json!("line"));
         assert_eq!(obj["ts_source"], json!("ingest"));
+        assert_eq!(obj["definition_rev"], json!(TEST_DEF_REV));
+        assert!(obj["definition_rev"].is_string(), "definition_rev must be a hash16 string: {v}");
 
         for (kind, expected) in [
             (RecordKind::Line, "line"),
@@ -378,10 +765,190 @@ mod tests {
         assert_eq!(back.event.as_deref(), Some("oom"));
         assert_eq!(back.idle_s, Some(1.2));
         assert_eq!(back.fields["seconds"], json!(1.8));
+        assert_eq!(back.definition_rev, TEST_DEF_REV);
         // omitted options deserialize back to None (not required keys)
         let sparse = serde_json::to_string(&base_record()).unwrap();
         let back_sparse: LogRecord = serde_json::from_str(&sparse).unwrap();
         assert!(back_sparse.ts_native.is_none() && back_sparse.event.is_none() && back_sparse.idle_s.is_none());
         assert!(back_sparse.fields.is_empty());
+        assert_eq!(back_sparse.update_idx, 0, "missing update_idx defaults to 0");
+    }
+
+    #[test]
+    fn log_record_update_idx_omitted_at_zero_and_roundtrips_when_nonzero() {
+        let first = base_record();
+        let v = serde_json::to_value(&first).unwrap();
+        assert!(!v.as_object().unwrap().contains_key("update_idx"), "{v}");
+
+        let mut update = base_record();
+        update.kind = RecordKind::Update;
+        update.seq = 7;
+        update.update_idx = 2;
+        let s = serde_json::to_string(&update).unwrap();
+        assert!(s.contains("\"update_idx\":2"), "{s}");
+        let back: LogRecord = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.update_idx, 2);
+        assert_eq!(back.seq, 7);
+        assert_eq!(back.kind, RecordKind::Update);
+        assert_eq!(back.definition_rev, TEST_DEF_REV);
+        // two constructions of the same record serialize identically (field order stable)
+        assert_eq!(s, serde_json::to_string(&update.clone()).unwrap());
+    }
+
+    #[test]
+    fn wire_enums_use_plan_4_4_lowercase_names() {
+        for (state, wire) in [
+            (BridgeState::Stopped, "stopped"),
+            (BridgeState::Starting, "starting"),
+            (BridgeState::Ready, "ready"),
+            (BridgeState::Draining, "draining"),
+            (BridgeState::CrashLoop, "crash_loop"),
+            (BridgeState::WaitingForSecret, "waiting_for_secret"),
+            (BridgeState::Unloaded, "unloaded"),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), format!("\"{wire}\""));
+            let back: BridgeState = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(back, state);
+        }
+        for (policy, wire) in [
+            (ApplyPolicy::Hot, "hot"),
+            (ApplyPolicy::OnRestart, "on_restart"),
+            (ApplyPolicy::Manual, "manual"),
+        ] {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), format!("\"{wire}\""));
+            let back: ApplyPolicy = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(back, policy);
+        }
+        for (sync, wire) in [
+            (BridgeSync::BridgeBehind, "bridge_behind"),
+            (BridgeSync::BridgeAhead, "bridge_ahead"),
+            (BridgeSync::InSync, "in_sync"),
+        ] {
+            assert_eq!(serde_json::to_string(&sync).unwrap(), format!("\"{wire}\""));
+            let back: BridgeSync = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(back, sync);
+        }
+    }
+
+    fn sample_record(seq: u64, update_idx: u32) -> LogRecord {
+        let mut r = base_record();
+        r.seq = seq;
+        r.update_idx = update_idx;
+        r
+    }
+
+    #[test]
+    fn frame_envelopes_roundtrip_every_kind_with_lowercase_type_tag() {
+        let frames: Vec<(Frame, &str)> = vec![
+            (
+                Frame::Hello(Hello {
+                    bridge: "unit-bridge".into(),
+                    proto_version: 2,
+                    token: "tok".into(),
+                }),
+                "hello",
+            ),
+            (Frame::AuthOk(AuthOk { epoch: Some(7) }), "auth_ok"),
+            (Frame::AuthOk(AuthOk { epoch: None }), "auth_ok"),
+            (
+                Frame::AuthErr(AuthErr {
+                    reason: "bad token".into(),
+                }),
+                "auth_err",
+            ),
+            (
+                Frame::PullReq(PullReq {
+                    bridge: "unit-bridge".into(),
+                }),
+                "pull_req",
+            ),
+            (
+                Frame::BundleOffer(BundleOffer {
+                    bundle: sample_bundle(),
+                }),
+                "bundle_offer",
+            ),
+            (
+                Frame::BundleAck(BundleAck {
+                    bundle_sha256: "abc".into(),
+                }),
+                "bundle_ack",
+            ),
+            (
+                Frame::BundleReject(BundleReject {
+                    bundle_sha256: "abc".into(),
+                    reason: "bad schema".into(),
+                }),
+                "bundle_reject",
+            ),
+            (
+                Frame::StatusFrame(StatusFrame {
+                    bridge: "unit-bridge".into(),
+                    bundle_sha256: "abc".into(),
+                    config_rev: "0123456789abcdef".into(),
+                    definition_rev: TEST_DEF_REV.into(),
+                    state: BridgeState::WaitingForSecret,
+                    drift: Some(DriftReport {
+                        field: "launch.args".into(),
+                        expected: "{{ cfg.args }}".into(),
+                        actual: "secret:unit_key".into(),
+                    }),
+                    telemetry: TelemetrySample {
+                        own_cpu_s: 1.5,
+                        rss_bytes: 1024,
+                        vram_held_mib: Some(512.0),
+                        vram_source: Some("nvml".into()),
+                    },
+                    grant: Some(json!({"gpu": 0})),
+                    ts: "2026-12-29T00:00:00.000Z".into(),
+                }),
+                "status_frame",
+            ),
+            (
+                Frame::LogBatch(LogBatch {
+                    records: vec![sample_record(1, 0), sample_record(1, 1)],
+                }),
+                "log_batch",
+            ),
+            (
+                Frame::LogAck(LogAck {
+                    run_id: "unit-run".into(),
+                    last_seq: 1,
+                }),
+                "log_ack",
+            ),
+            (
+                Frame::Command(Command {
+                    name: "load".into(),
+                    args: json!({"force": true}),
+                }),
+                "command",
+            ),
+            (
+                Frame::CommandResult(CommandResult {
+                    ok: true,
+                    detail: json!({"applied": true}),
+                }),
+                "command_result",
+            ),
+            (
+                Frame::Reconcile(Reconcile {
+                    bridge: BridgeSync::BridgeBehind,
+                }),
+                "reconcile",
+            ),
+        ];
+        for (frame, tag) in frames {
+            let json_str = serde_json::to_string(&frame).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(v["type"], json!(tag), "frame type tag: {json_str}");
+            assert!(
+                tag.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "type tag must be a lowercase kind string: {tag}"
+            );
+            let back: Frame = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(back, frame, "roundtrip mismatch for {tag}: {json_str}");
+            assert_eq!(serde_json::to_string(&back).unwrap(), json_str);
+        }
     }
 }

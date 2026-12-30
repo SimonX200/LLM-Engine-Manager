@@ -1,7 +1,10 @@
 mod mcp;
 
 use lem_bridge::{run_bridge, BridgePaths};
-use lem_proto::{now_utc, Bundle, RunClose, RunOpen};
+use lem_proto::{
+    now_utc, ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy, RenderedLaunch, RestartBackoff,
+    RunClose, RunOpen,
+};
 use lem_store::{put_artifact, validate_commit_meta, validate_definition_name, Store, UsageError};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -498,8 +501,56 @@ fn c_bridge_set(a: &[String]) -> R<()> {
     Ok(())
 }
 
-/// server-side render: desired + definition → the bundle (§4.4). In M0 the CLI plays the
+// P2 policy defaults for fields desired.toml does not yet carry (desired may override each).
+const DEFAULT_MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_DRAIN_TIMEOUT_S: f64 = 30.0;
+const DEFAULT_BACKOFF_INITIAL_S: f64 = 1.0;
+const DEFAULT_BACKOFF_MAX_S: f64 = 60.0;
+const DEFAULT_BACKOFF_FACTOR: f64 = 2.0;
+const DEFAULT_CRASH_LOOP_LIMIT: u32 = 5;
+
+fn toml_scalar_string(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn toml_to_json(v: Option<&toml::Value>) -> serde_json::Value {
+    match v {
+        Some(x) => serde_json::to_value(x).unwrap_or_else(|_| serde_json::json!({})),
+        None => serde_json::json!({}),
+    }
+}
+
+/// `ulimits` template pairs: either a TOML table `{ name = "value" }` or an array of
+/// `[name, value]` pairs — carried as `Vec<(String, String)>` raw template strings.
+fn toml_ulimit_pairs(v: Option<&toml::Value>) -> Vec<(String, String)> {
+    match v {
+        Some(toml::Value::Table(t)) => t
+            .iter()
+            .map(|(k, val)| (k.clone(), toml_scalar_string(val)))
+            .collect(),
+        Some(toml::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| {
+                x.as_array().and_then(|p| match (p.first(), p.get(1)) {
+                    (Some(a), Some(b)) => Some((toml_scalar_string(a), toml_scalar_string(b))),
+                    _ => None,
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// server-side render: desired + definition → bundle v2 (§4.4). In M0 the CLI plays the
 /// server: this fn is the only writer of the bridge's bundle.json.
+///
+/// Launch templates stay RAW (`{{ cfg.* }}` etc. are carried verbatim; rendering is bridge-side
+/// T2). Because the seed definition carries no `[launch]` yet, template values fall back to the
+/// concrete desired launch values as literal templates. Until T2 renders templates, the bundle
+/// also carries the transitional `pre_rendered` concrete argv/env_refs the spike consumes.
 fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     let drel = format!("bridges/{bridge}/desired.toml");
     let d: toml::Value = store.read_str(&drel)?.parse()?;
@@ -508,63 +559,143 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
         for p in path {
             cur = cur.get(p)?;
         }
-        Some(match cur {
-            toml::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
+        Some(toml_scalar_string(cur))
     };
     let def_name = g(&["definition", "name"]).ok_or("definition.name missing")?;
     let drel_def = format!("definitions/{def_name}/definition.toml");
     let def_v: toml::Value = store.read_str(&drel_def)?.parse()?;
-    let definition_rev = def_v
-        .get("id")
-        .and_then(|i| i.get("version"))
-        .and_then(|v| v.as_integer())
-        .unwrap_or(1) as u32;
+    // P2/T1 canonical definition revision: sha256(definition.toml ++ extract.toml)[:16], read
+    // from the store working tree by lem-store. `[id].version` is display metadata only; the
+    // bridge receives the hash inside the bundle and never computes a revision from git.
+    let definition_rev = store.definition_unit_rev(&def_name)?;
     let extraction_spec = store.read_str(&format!("definitions/{def_name}/extract.toml"))?;
-    let argv: Vec<String> = d
+
+    // concrete desired launch (spike shape) → transitional pre_rendered + expected references
+    let concrete_exe = g(&["launch", "exe"]).ok_or("launch.exe missing")?;
+    let concrete_cwd = g(&["launch", "cwd"]).unwrap_or_else(|| ".".into());
+    let concrete_args: Vec<String> = d
         .get("launch")
         .and_then(|l| l.get("argv"))
         .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|x| match x {
-                    toml::Value::String(s) => s.clone(),
-                    o => o.to_string(),
-                })
-                .collect()
-        })
+        .map(|arr| arr.iter().map(toml_scalar_string).collect())
         .unwrap_or_default();
-    let mut env = BTreeMap::new();
+    let mut concrete_env = BTreeMap::new();
     if let Some(e) = d.get("env").and_then(|e| e.as_table()) {
         for (k, val) in e {
-            env.insert(
-                k.clone(),
-                match val {
-                    toml::Value::String(s) => s.clone(),
-                    o => o.to_string(),
-                },
-            );
+            concrete_env.insert(k.clone(), toml_scalar_string(val));
         }
     }
+
+    // raw launch template from definition `[launch]` when present; fallback to desired concrete
+    // values as literal templates (seed definitions have no [launch] until T2).
+    let dl = def_v.get("launch");
+    let dl_str = |k: &str| -> Option<String> {
+        dl.and_then(|l| l.get(k))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+    };
+    let dl_args: Option<Vec<String>> = dl
+        .and_then(|l| l.get("args"))
+        .and_then(|a| a.as_array())
+        .map(|arr| arr.iter().map(toml_scalar_string).collect());
+    let launch = LaunchTemplate {
+        exe: dl_str("exe").unwrap_or_else(|| concrete_exe.clone()),
+        args: dl_args.unwrap_or_else(|| concrete_args.clone()),
+        cwd: dl_str("cwd").unwrap_or_else(|| concrete_cwd.clone()),
+        env_file: dl_str("env_file"),
+        user: dl_str("user"),
+        ulimits: toml_ulimit_pairs(dl.and_then(|l| l.get("ulimits"))),
+        pid_match: dl_str("pid_match"),
+    };
+    let pre_rendered = RenderedLaunch {
+        exe: concrete_exe.clone(),
+        args: concrete_args.clone(),
+        cwd: concrete_cwd.clone(),
+        env_refs: concrete_env.clone(),
+    };
+    // expected argv/env as REFERENCES only (secret:<name> / env_file:<path>) for §4.4 drift.
+    let expected_rendered = serde_json::json!({
+        "exe": concrete_exe,
+        "args": concrete_args,
+        "cwd": concrete_cwd,
+        "env": concrete_env,
+    });
+
     let f = |path: &[&str], dflt: f64| -> f64 {
         g(path).and_then(|s| s.trim().parse().ok()).unwrap_or(dflt)
     };
-    Ok(Bundle {
-        bridge: bridge.into(),
-        definition_rev,
-        config_rev: store.revision_of(&drel)?,
-        definition: def_name,
-        model: g(&["model", "name"]).unwrap_or_else(|| "unknown".into()),
-        model_sha256: g(&["model", "sha256"]).unwrap_or_else(|| "unknown".into()),
-        exe: g(&["launch", "exe"]).ok_or("launch.exe missing")?,
-        args: argv,
-        cwd: g(&["launch", "cwd"]).unwrap_or_else(|| ".".into()),
-        env,
-        extraction_spec,
+    let apply = match g(&["policy", "apply"]) {
+        None => ApplyPolicy::OnRestart,
+        Some(s) => match s.as_str() {
+            "hot" => ApplyPolicy::Hot,
+            "on_restart" => ApplyPolicy::OnRestart,
+            "manual" => ApplyPolicy::Manual,
+            other => {
+                return Err(format!(
+                    "unknown apply policy {other:?} (expected hot|on_restart|manual)"
+                )
+                .into())
+            }
+        },
+    };
+    let crash_loop_limit = g(&["policy", "restart_backoff", "crash_loop_limit"])
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_CRASH_LOOP_LIMIT);
+    let max_log_bytes = g(&["policy", "max_log_bytes"])
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_LOG_BYTES);
+    let policy = Policy {
         start_delay_s: f(&["policy", "start_delay_s"], 0.0),
         heartbeat_s: f(&["policy", "heartbeat_s"], 30.0),
         max_line_bytes: f(&["policy", "max_line_bytes"], 4096.0) as usize,
+        max_log_bytes,
+        drain_timeout_s: f(&["policy", "drain_timeout_s"], DEFAULT_DRAIN_TIMEOUT_S),
+        restart_backoff: RestartBackoff {
+            initial_s: f(
+                &["policy", "restart_backoff", "initial_s"],
+                DEFAULT_BACKOFF_INITIAL_S,
+            ),
+            max_s: f(&["policy", "restart_backoff", "max_s"], DEFAULT_BACKOFF_MAX_S),
+            factor: f(
+                &["policy", "restart_backoff", "factor"],
+                DEFAULT_BACKOFF_FACTOR,
+            ),
+            crash_loop_limit,
+        },
+        apply,
+    };
+
+    // actions.toml / probe.toml ship with definitions optionally (§4.3); carry raw when present.
+    let actions_toml = {
+        let rel = format!("definitions/{def_name}/actions.toml");
+        store.exists(&rel).then(|| store.read_str(&rel)).transpose()?
+    };
+    let probe_toml = {
+        let rel = format!("definitions/{def_name}/probe.toml");
+        store.exists(&rel).then(|| store.read_str(&rel)).transpose()?
+    };
+
+    Ok(Bundle {
+        bridge: bridge.into(),
+        definition: def_name,
+        definition_rev,
+        config_rev: store.revision_of(&drel)?,
+        launch,
+        pre_rendered,
+        schema: toml_to_json(def_v.get("schema")),
+        desired: toml_to_json(Some(&d)),
+        extraction_spec,
+        model: ModelRef {
+            name: g(&["model", "name"]).unwrap_or_else(|| "unknown".into()),
+            sha256: g(&["model", "sha256"]).unwrap_or_else(|| "unknown".into()),
+            path: g(&["model", "path"]),
+        },
+        policy,
+        capabilities: toml_to_json(def_v.get("capabilities")),
+        actions_toml,
+        probe_toml,
+        expected_rendered,
+        grant: None,
     })
 }
 
@@ -632,10 +763,10 @@ fn c_bridge_run(a: &[String]) -> R<()> {
             run_id: outcome.run_id.clone(),
             engine_id: bridge.clone(),
             config_rev: bundle.config_rev.clone(),
-            definition_rev: bundle.definition_rev,
-            model_sha256: bundle.model_sha256.clone(),
+            definition_rev: bundle.definition_rev.clone(),
+            model_sha256: bundle.model.sha256.clone(),
             started_at: started_at.clone(),
-            engine_path: bundle.exe.clone(),
+            engine_path: bundle.pre_rendered.exe.clone(),
         };
         let close = RunClose {
             kind: "close",

@@ -19,6 +19,18 @@ impl std::fmt::Display for UsageError {
 }
 impl std::error::Error for UsageError {}
 
+/// Canonical definition revision (P2/T1 decision record, PLAN §5.1/§5.2/§5.3): first 16 hex
+/// chars of sha256 over the definition UNIT bytes — `definition.toml` file bytes followed by
+/// `extract.toml` file bytes, in that order. One unit identity: re-rendering a run needs both
+/// the schema/launch and the extraction rules, so both files hash as one revision.
+/// `[id].version` (u32) stays display metadata only and is never used as a revision.
+pub fn definition_unit_rev_bytes(definition_toml: &[u8], extract_toml: &[u8]) -> String {
+    let mut unit = Vec::with_capacity(definition_toml.len() + extract_toml.len());
+    unit.extend_from_slice(definition_toml);
+    unit.extend_from_slice(extract_toml);
+    sha256_hex(&unit)[..16].to_string()
+}
+
 pub struct Store {
     pub path: PathBuf,
 }
@@ -143,9 +155,11 @@ impl Store {
             if let Some(name) = &def_name {
                 let drel = format!("definitions/{name}/definition.toml");
                 if staged_blob_exists(&self.path, &drel)? {
+                    // P2/T1: the trailer carries the canonical UNIT revision (definition.toml
+                    // ++ extract.toml staged bytes), the same hash bundles and run records use.
                     full.push_str(&format!(
                         "\nLem-Definition: {name}@{}",
-                        self.staged_revision_of(&drel)?
+                        self.staged_definition_unit_rev(name)?
                     ));
                 }
             }
@@ -165,7 +179,9 @@ impl Store {
     }
 
     /// Revision id of the staged blob, or `None` when the index holds no blob for `rel` (a
-    /// staged deletion/rename source, §5.1): such paths carry no `Lem-Revision` trailer.
+    /// staged deletion/rename source, §5.1): such paths carry no `Lem-Revision` trailer. Note
+    /// `Lem-Definition` uses the canonical UNIT revision of definition.toml + extract.toml
+    /// (`staged_definition_unit_rev`), not this single-file revision.
     /// Fail-closed on git errors (corrupt index/repo ⇒ Err, never silently None).
     fn staged_revision_if_blob(&self, rel: &str) -> R<Option<String>> {
         if !staged_blob_exists(&self.path, rel)? {
@@ -180,6 +196,32 @@ impl Store {
     pub fn staged_revision_of(&self, rel: &str) -> R<String> {
         let bytes = git_bytes(&self.path, &["cat-file", "blob", &format!(":{rel}")])?;
         Ok(sha256_hex(&bytes)[..16].to_string())
+    }
+
+    /// Unit revision over the staged blobs of definition.toml + extract.toml (§5.1 trailer
+    /// integrity: staged bytes, never the mutable working tree). An absent staged extract
+    /// blob contributes empty bytes so definition-only commits stay deterministic.
+    fn staged_definition_unit_rev(&self, name: &str) -> R<String> {
+        let drel = format!("definitions/{name}/definition.toml");
+        let erel = format!("definitions/{name}/extract.toml");
+        let def = git_bytes(&self.path, &["cat-file", "blob", &format!(":{drel}")])?;
+        let ext = if staged_blob_exists(&self.path, &erel)? {
+            git_bytes(&self.path, &["cat-file", "blob", &format!(":{erel}")])?
+        } else {
+            Vec::new()
+        };
+        Ok(definition_unit_rev_bytes(&def, &ext))
+    }
+
+    /// Canonical definition unit revision from the working tree (P2/T1 decision record):
+    /// sha256(`definitions/<name>/definition.toml` bytes ++ `definitions/<name>/extract.toml`
+    /// bytes)[:16] — definition.toml bytes first, extract.toml bytes second. Read paths
+    /// (bundle build, status) use this so the revision names the bytes they just read; commit
+    /// trailers use `staged_definition_unit_rev` to name committed bytes instead.
+    pub fn definition_unit_rev(&self, name: &str) -> R<String> {
+        let def = self.read(&format!("definitions/{name}/definition.toml"))?;
+        let ext = self.read(&format!("definitions/{name}/extract.toml"))?;
+        Ok(definition_unit_rev_bytes(&def, &ext))
     }
 
     /// revision id of a file's content (§5: `Lem-Revision: <16 hex>`) — content-addressed so it
@@ -476,8 +518,10 @@ mod tests {
         let s = Store::init(tmp.path()).unwrap();
         let def = "definitions/demo/definition.toml";
         let ext = "definitions/demo/extract.toml";
-        s.write_uncommitted(def, b"[id]\nname = \"demo\"\nversion = 1\n").unwrap();
-        s.write_uncommitted(ext, b"[level.default]\nregex = 'x'\n").unwrap();
+        let def_bytes = b"[id]\nname = \"demo\"\nversion = 1\n";
+        let ext_bytes = b"[level.default]\nregex = 'x'\n";
+        s.write_uncommitted(def, def_bytes).unwrap();
+        s.write_uncommitted(ext, ext_bytes).unwrap();
         s.commit_files(
             &[def, ext],
             "definition: demo updated",
@@ -488,10 +532,66 @@ mod tests {
         let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
         let def_rev = s.revision_of(def).unwrap();
         let ext_rev = s.revision_of(ext).unwrap();
+        // P2/T1 canonical unit rev: sha256(definition.toml ++ extract.toml)[:16]
+        let mut unit_bytes = def_bytes.to_vec();
+        unit_bytes.extend_from_slice(ext_bytes);
+        let unit_rev = sha256_hex(&unit_bytes)[..16].to_string();
+        assert_eq!(unit_rev.len(), 16);
+        assert_eq!(s.definition_unit_rev("demo").unwrap(), unit_rev);
+        assert_eq!(definition_unit_rev_bytes(def_bytes, ext_bytes), unit_rev);
         assert!(body.contains(&format!("Lem-Revision: {def_rev}")), "{body}");
         assert!(body.contains(&format!("Lem-Revision: {ext_rev}")), "{body}");
-        assert!(body.contains(&format!("Lem-Definition: demo@{def_rev}")), "{body}");
+        assert!(body.contains(&format!("Lem-Definition: demo@{unit_rev}")), "{body}");
+        assert_ne!(unit_rev, def_rev, "unit rev covers both files, not definition.toml alone");
+        assert!(
+            !body.contains(&format!("Lem-Definition: demo@{def_rev}")),
+            "Lem-Definition trailer must name the unit revision, not definition.toml-only bytes: {body}"
+        );
         assert!(body.contains("actor: tester") && body.contains("reason: seed definition"));
+    }
+
+    #[test]
+    fn definition_unit_rev_orders_def_then_ext_bytes_and_tracks_each_file() {
+        let tmp = TempDir::new("unitrev");
+        let s = Store::init(tmp.path()).unwrap();
+        let def = "definitions/demo/definition.toml";
+        let ext = "definitions/demo/extract.toml";
+        let def_bytes = b"[id]\nname = \"demo\"\nversion = 1\n";
+        let ext_bytes = b"[level.default]\nregex = 'x'\n";
+        s.write_uncommitted(def, def_bytes).unwrap();
+        s.write_uncommitted(ext, ext_bytes).unwrap();
+        let c1 = s
+            .commit_files(&[def, ext], "definition: demo updated", "tester", "seed")
+            .unwrap();
+        let unit1 = s.definition_unit_rev("demo").unwrap();
+        let mut expected1 = def_bytes.to_vec();
+        expected1.extend_from_slice(ext_bytes);
+        assert_eq!(unit1, sha256_hex(&expected1)[..16].to_string());
+        assert_eq!(unit1.len(), 16);
+        assert!(unit1.chars().all(|c| c.is_ascii_hexdigit()));
+        // Order is part of the contract: definition.toml bytes first, then extract.toml bytes.
+        assert_ne!(
+            definition_unit_rev_bytes(ext_bytes, def_bytes),
+            unit1,
+            "unit bytes must be definition.toml followed by extract.toml"
+        );
+
+        // extract-only edit changes the unit revision; definition.toml bytes are untouched.
+        let def_rev_before = s.revision_of(def).unwrap();
+        let ext2 = b"[level.default]\nregex = 'y'\n";
+        s.write_uncommitted(ext, ext2).unwrap();
+        let c2 = s
+            .commit_files(&[ext], "extract: append rule to demo", "tester", "rule edit")
+            .unwrap();
+        let unit2 = s.definition_unit_rev("demo").unwrap();
+        let mut expected2 = def_bytes.to_vec();
+        expected2.extend_from_slice(ext2);
+        assert_eq!(unit2, sha256_hex(&expected2)[..16].to_string());
+        assert_ne!(unit2, unit1, "an extract edit must change the unit revision");
+        assert_eq!(s.revision_of(def).unwrap(), def_rev_before, "definition.toml bytes untouched");
+        let body = git(&s.path, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains(&format!("Lem-Definition: demo@{unit2}")), "{body}");
+        assert_ne!(c1, c2);
     }
 
     #[test]

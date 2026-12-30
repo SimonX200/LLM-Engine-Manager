@@ -2,7 +2,7 @@
 //! extraction (§7 subset), spawn/supervise (§4.2). Depends on NO server crate — only lem-proto
 //! (§4.6/§19). All engine behaviour comes from the bundle; there is no engine knowledge here
 //! (§10/§11): grep this file for engine names and find none.
-use lem_proto::{now_utc, sha256_hex, Bundle, LogRecord, RecordKind, TsSource};
+use lem_proto::{now_utc, sha256_hex, BridgeState, Bundle, LogRecord, RecordKind, TsSource};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -401,26 +401,31 @@ pub fn run_bridge(
         &sha256_hex(format!("{:?}", std::time::SystemTime::now()).as_bytes())[..10]
     );
 
-    // rendered argv + redaction of secret references (§4.4: references, never values)
+    // v2 bundle: launch templates are raw (rendering is bridge-side T2); until then the spike
+    // consumes the transitional `pre_rendered` concrete argv/env_refs. Rendered argv + redaction
+    // of secret references (§4.4: references, never values).
+    let launch = &b.pre_rendered;
     let rendered = paths.rendered(&b.bridge);
     std::fs::create_dir_all(rendered.parent().unwrap())?;
     std::fs::write(
         &rendered,
         serde_json::to_vec_pretty(&serde_json::json!({
-            "run_id": run_id, "exe": b.exe, "args": b.args, "cwd": b.cwd, "env": b.env,
-            "bundle_sha256": b.content_sha256(),
+            "run_id": run_id, "exe": launch.exe, "args": launch.args, "cwd": launch.cwd,
+            "env": launch.env_refs, "bundle_sha256": b.content_sha256(),
         }))?,
     )?;
 
-    let env = match resolve_env(&b.env, secrets_dir) {
+    let env = match resolve_env(&launch.env_refs, secrets_dir) {
         Ok(e) => e,
         Err(missing) => {
-            // waiting_for_secret, not a crash loop (§4.4)
+            // waiting_for_secret, not a crash loop (§4.4); wire string from BridgeState
             let status = paths.dir(&b.bridge).join("status.json");
             std::fs::write(
                 &status,
                 serde_json::to_vec_pretty(&serde_json::json!({
-                    "state": "waiting_for_secret", "missing": missing, "at": now_utc()
+                    "state": serde_json::to_value(BridgeState::WaitingForSecret)?,
+                    "missing": missing,
+                    "at": now_utc()
                 }))?,
             )?;
             return Err(format!("missing_secret: {}", missing.join(",")).into());
@@ -429,21 +434,21 @@ pub fn run_bridge(
     // §4.4: resolved secret VALUES are scrubbed from every log record by the bridge itself,
     // independent of the definition's [redact.*] rules. Only reference-derived env entries
     // count (never the whole env map).
-    let secret_values = resolved_secret_values(&b.env, &env);
+    let secret_values = resolved_secret_values(&launch.env_refs, &env);
 
-    if b.start_delay_s > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(b.start_delay_s));
+    if b.policy.start_delay_s > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(b.policy.start_delay_s));
     }
-    let mut child: Child = Command::new(&b.exe)
-        .args(&b.args)
-        .current_dir(&b.cwd)
+    let mut child: Child = Command::new(&launch.exe)
+        .args(&launch.args)
+        .current_dir(&launch.cwd)
         .env_clear()
         .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("spawn {} failed: {e}", b.exe))?;
+        .map_err(|e| format!("spawn {} failed: {e}", launch.exe))?;
 
     // reader thread: physical lines (bytes, lossy) to the main loop (§6.1)
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -485,9 +490,9 @@ pub fn run_bridge(
     let mut seq: u64 = 0;
     let mut records: u64 = 0;
     let mut last_emit = Instant::now();
-    let hb = Duration::from_secs_f64(b.heartbeat_s.max(0.2));
+    let hb = Duration::from_secs_f64(b.policy.heartbeat_s.max(0.2));
 
-    let mut emit = |bytes: &[u8], kind: RecordKind, seq_v: u64, idle_s: Option<f64>| {
+    let mut emit = |bytes: &[u8], kind: RecordKind, seq_v: u64, update_idx: u32, idle_s: Option<f64>| {
         let (raw, ts_native, ts_source, level, event, fields): (
             String,
             Option<String>,
@@ -512,7 +517,7 @@ pub fn run_bridge(
             // point covering WAL, artifact and any future forwarding. Scrubbing before cap_line
             // also prevents a hidden secret from leaking as a truncated prefix.
             let raw_full = scrub_secrets(&String::from_utf8_lossy(bytes), &secret_values);
-            let (truncated, capped) = cap_line(&raw_full, b.max_line_bytes);
+            let (truncated, capped) = cap_line(&raw_full, b.policy.max_line_bytes);
             let raw = capped.strip_suffix('\n').unwrap_or(&capped).to_string();
             let (ts_native, ts_source, level, event, mut fields) = spec.ingest(&raw, &run_date);
             let ts_native = ts_native.map(|s| scrub_secrets(&s, &secret_values));
@@ -529,8 +534,9 @@ pub fn run_bridge(
             run_id: run_id.clone(),
             engine_id: b.bridge.clone(),
             config_rev: b.config_rev.clone(),
-            definition_rev: b.definition_rev,
+            definition_rev: b.definition_rev.clone(),
             seq: seq_v,
+            update_idx,
             ingest_ts: now_utc(),
             mono_ns: run_start.elapsed().as_nanos() as u64,
             kind,
@@ -558,22 +564,25 @@ pub fn run_bridge(
             }
             seq += 1;
             let seq_now = seq;
-            let mut first = true;
             if s.contains(&b'\r') {
+                // update_idx 0 for the first record of the physical line; n for its n-th \r
+                // update sharing the seq (§6.1) — dedup key (run_id, seq, update_idx) (§4.4).
+                let mut idx: u32 = 0;
                 for p in s.split(|x| *x == b'\r') {
                     if p.is_empty() {
                         continue; // trailing \r or "a\r\n" — no empty record (§6.1)
                     }
                     emit(
                         p,
-                        if first { RecordKind::Line } else { RecordKind::Update },
+                        if idx == 0 { RecordKind::Line } else { RecordKind::Update },
                         seq_now,
+                        idx,
                         None,
                     );
-                    first = false;
+                    idx += 1;
                 }
             } else {
-                emit(s, RecordKind::Line, seq_now, None);
+                emit(s, RecordKind::Line, seq_now, 0, None);
             }
             last_emit = Instant::now();
         }};
@@ -584,9 +593,9 @@ pub fn run_bridge(
             Ok(buf) => handle_physical!(buf),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let idle = last_emit.elapsed().as_secs_f64();
-                if idle >= b.heartbeat_s {
+                if idle >= b.policy.heartbeat_s {
                     seq += 1;
-                    emit(b"", RecordKind::Gap, seq, Some((idle * 10.0).round() / 10.0));
+                    emit(b"", RecordKind::Gap, seq, 0, Some((idle * 10.0).round() / 10.0));
                     last_emit = Instant::now();
                 }
             }
@@ -626,6 +635,7 @@ pub fn run_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lem_proto::{ApplyPolicy, LaunchTemplate, ModelRef, Policy, RenderedLaunch, RestartBackoff};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
@@ -798,24 +808,65 @@ mod tests {
         assert_eq!(f["decode_toks_per_s"], serde_json::json!(50.0));
     }
 
+    /// Bundle v2 fixture for bridge unit tests: raw launch templates stay untouched and the
+    /// transitional `pre_rendered` concrete argv/env_refs drive the spike's spawn path.
     fn test_bundle(exe: &str, args: Vec<String>, tag: &str) -> (Bundle, BridgePaths, TempDir) {
         let tmp = TempDir::new(tag);
         let state_root = tmp.path().join("state");
+        let env_refs: BTreeMap<String, String> = BTreeMap::new();
+        let expected_rendered = serde_json::json!({
+            "exe": exe,
+            "args": args.clone(),
+            "cwd": "/",
+            "env": env_refs.clone(),
+        });
         let b = Bundle {
             bridge: "unit-test".into(),
             definition: "unit-def".into(),
-            definition_rev: 1,
+            definition_rev: "0123456789abcdef".into(),
             config_rev: "deadbeefdeadbeef".into(),
-            model: "test".into(),
-            model_sha256: "0".into(),
-            exe: exe.into(),
-            args,
-            cwd: "/".into(),
-            env: BTreeMap::new(),
+            launch: LaunchTemplate {
+                exe: exe.into(),
+                args: args.clone(),
+                cwd: "/".into(),
+                env_file: None,
+                user: None,
+                ulimits: vec![],
+                pid_match: None,
+            },
+            pre_rendered: RenderedLaunch {
+                exe: exe.into(),
+                args,
+                cwd: "/".into(),
+                env_refs: env_refs.clone(),
+            },
+            schema: serde_json::json!({}),
+            desired: serde_json::json!({"bridge": "unit-test"}),
             extraction_spec: spec_toml(),
-            start_delay_s: 0.0,
-            heartbeat_s: 0.3,
-            max_line_bytes: 4096,
+            model: ModelRef {
+                name: "test".into(),
+                sha256: "0".into(),
+                path: None,
+            },
+            policy: Policy {
+                start_delay_s: 0.0,
+                heartbeat_s: 0.3,
+                max_line_bytes: 4096,
+                max_log_bytes: 64 * 1024 * 1024,
+                drain_timeout_s: 30.0,
+                restart_backoff: RestartBackoff {
+                    initial_s: 1.0,
+                    max_s: 60.0,
+                    factor: 2.0,
+                    crash_loop_limit: 5,
+                },
+                apply: ApplyPolicy::OnRestart,
+            },
+            capabilities: serde_json::json!({}),
+            actions_toml: None,
+            probe_toml: None,
+            expected_rendered,
+            grant: None,
         };
         (b, BridgePaths { state_root }, tmp)
     }
@@ -841,6 +892,16 @@ mod tests {
         assert_eq!(lines[0].kind, RecordKind::Line);
         assert_eq!(lines[1].kind, RecordKind::Update);
         assert_eq!(lines[2].kind, RecordKind::Update);
+        // §4.4/§6.1 dedup key (run_id, seq, update_idx): 0 for the physical line's first
+        // record, n for its n-th `\r` update sharing the same seq.
+        assert_eq!(
+            lines.iter().map(|r| r.update_idx).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            lines.iter().map(|r| r.definition_rev.as_str()).collect::<Vec<_>>(),
+            vec!["0123456789abcdef", "0123456789abcdef", "0123456789abcdef"]
+        );
     }
 
     #[test]
@@ -871,7 +932,7 @@ mod tests {
             assert_eq!(g.raw, "", "gap marker has no raw line");
             assert!(g.ts_native.is_none(), "gap marker must not carry ts_native");
             let idle = g.idle_s.expect("gap record must carry idle_s");
-            assert!(idle >= b.heartbeat_s, "idle_s {idle} < heartbeat {}", b.heartbeat_s);
+            assert!(idle >= b.policy.heartbeat_s, "idle_s {idle} < heartbeat {}", b.policy.heartbeat_s);
             gap_seqs.push(g.seq);
         }
         // gap seqs are distinct from each other and from the line seqs
@@ -939,7 +1000,7 @@ name = "ghost_metric"
             "trunc",
         );
         b.bridge = "trunc-test".into();
-        b.max_line_bytes = 100;
+        b.policy.max_line_bytes = 100;
         let o = run_bridge(&b, &paths, None).unwrap();
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
         let rec: LogRecord = serde_json::from_str(txt.lines().next().unwrap()).unwrap();
@@ -984,8 +1045,8 @@ name = "ghost_metric"
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret");
         b.bridge = "secret-test".into();
         let marker = tmp.path().join("engine-spawn-marker");
-        b.args = vec!["-c".into(), format!("touch {}", marker.display())];
-        b.env.insert("API_KEY".into(), "secret:absent_key".into());
+        b.pre_rendered.args = vec!["-c".into(), format!("touch {}", marker.display())];
+        b.pre_rendered.env_refs.insert("API_KEY".into(), "secret:absent_key".into());
         let e = run_bridge(&b, &paths, None).unwrap_err().to_string();
         assert!(e.contains("missing_secret: absent_key"), "{e}");
 
@@ -1042,13 +1103,13 @@ name = "ghost_metric"
     fn resolved_secret_reaches_engine_and_state_keeps_only_reference() {
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-ok");
         b.bridge = "secret-ok-test".into();
-        b.env.insert("API_KEY".into(), "secret:demo_key".into());
+        b.pre_rendered.env_refs.insert("API_KEY".into(), "secret:demo_key".into());
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
         std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
         let received = tmp.path().join("engine-received.txt");
-        b.args = vec![
+        b.pre_rendered.args = vec![
             "-c".into(),
             format!("printf '%s' \"$API_KEY\" > {}; echo delivered", received.display()),
         ];
@@ -1069,7 +1130,11 @@ name = "ghost_metric"
             &std::fs::read(paths.bundle("secret-ok-test")).unwrap(),
         )
         .unwrap();
-        assert_eq!(bundle["env"]["API_KEY"], "secret:demo_key");
+        assert_eq!(
+            bundle["pre_rendered"]["env_refs"]["API_KEY"],
+            "secret:demo_key",
+            "v2 bundle keeps the reference in pre_rendered.env_refs"
+        );
         let leaked = state_files_containing(&paths.state_root, secret_value);
         assert!(leaked.is_empty(), "plaintext secret leaked into state files: {leaked:?}");
 
@@ -1092,8 +1157,8 @@ name = "ghost_metric"
     fn resolved_secret_printed_to_stdout_and_stderr_must_be_scrubbed_from_log_records() {
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-leak");
         b.bridge = "secret-leak-test".into();
-        b.heartbeat_s = 3.0; // no gap: the sleeps below stay well under the heartbeat
-        b.env.insert("API_KEY".into(), "secret:demo_key".into());
+        b.policy.heartbeat_s = 3.0; // no gap: the sleeps below stay well under the heartbeat
+        b.pre_rendered.env_refs.insert("API_KEY".into(), "secret:demo_key".into());
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
@@ -1101,7 +1166,7 @@ name = "ghost_metric"
         // 3 physical lines: stdout secret line, stderr secret line, plain tail line. The short
         // sleeps make the stdout/stderr interleave deterministic: both channels are read by
         // the bridge and must be scrubbed identically, in order, never dropped.
-        b.args = vec![
+        b.pre_rendered.args = vec![
             "-c".into(),
             "echo \"STDOUT_KEY=$API_KEY\"; sleep 0.2; echo \"STDERR_KEY=$API_KEY\" 1>&2; sleep 0.2; echo \"tail ok\"".into(),
         ];
@@ -1120,7 +1185,11 @@ name = "ghost_metric"
             &std::fs::read(paths.bundle("secret-leak-test")).unwrap(),
         )
         .unwrap();
-        assert_eq!(bundle["env"]["API_KEY"], "secret:demo_key");
+        assert_eq!(
+            bundle["pre_rendered"]["env_refs"]["API_KEY"],
+            "secret:demo_key",
+            "v2 bundle keeps the reference in pre_rendered.env_refs"
+        );
 
         // §4.4 requires the bridge itself to scrub values from log records
         let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
@@ -1148,16 +1217,16 @@ name = "ghost_metric"
     fn secret_cut_by_line_cap_leaks_no_prefix_and_keeps_markers() {
         let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "secret-cap");
         b.bridge = "secret-cap-test".into();
-        b.heartbeat_s = 3.0;
-        b.max_line_bytes = 16;
-        b.env.insert("API_KEY".into(), "secret:demo_key".into());
+        b.policy.heartbeat_s = 3.0;
+        b.policy.max_line_bytes = 16;
+        b.pre_rendered.env_refs.insert("API_KEY".into(), "secret:demo_key".into());
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
         std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
         // raw line: pre-<secret>-post + 24 A's = 4 + secret + 5 + 24; cap 16 lands inside the
         // secret's original span. After scrub it is 43 bytes -> cut at 16, 27 bytes removed.
-        b.args = vec![
+        b.pre_rendered.args = vec![
             "-c".into(),
             "printf 'pre-%s-post%s\\n' \"$API_KEY\" AAAAAAAAAAAAAAAAAAAAAAAA".into(),
         ];
@@ -1221,7 +1290,9 @@ name = "ghost_metric"
         paths.persist_bundle(&b).unwrap();
         let first_bytes = std::fs::read(paths.bundle("persist-test")).unwrap();
 
-        b.env.insert("LEM_UNIT_KEEPALIVE".into(), "1".into());
+        b.pre_rendered
+            .env_refs
+            .insert("LEM_UNIT_KEEPALIVE".into(), "1".into());
         paths.persist_bundle(&b).unwrap();
         let current_bytes = std::fs::read(paths.bundle("persist-test")).unwrap();
         assert_ne!(current_bytes, first_bytes, "second bundle must differ from the first");
@@ -1231,7 +1302,7 @@ name = "ghost_metric"
             "bundle.prev.json must be byte-identical to the previous bundle.json"
         );
         let loaded = paths.load_bundle("persist-test").unwrap().unwrap();
-        assert_eq!(loaded.env["LEM_UNIT_KEEPALIVE"], "1");
+        assert_eq!(loaded.pre_rendered.env_refs["LEM_UNIT_KEEPALIVE"], "1");
         assert_eq!(loaded, b, "persisted bundle roundtrips exactly");
         assert_eq!(paths.load_bundle("ghost").unwrap().map(|_| ()), None);
 

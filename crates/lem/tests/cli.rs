@@ -1009,3 +1009,249 @@ fn tools_render_commit_with_out_is_bad_args_record_exit_2() {
     );
     assert!(!out_path.exists(), "--commit + --out must not write --out either");
 }
+
+/// P2/T1 canonical definition_rev + Bundle v2 construction through the real binary:
+/// `definition_rev` is independently recomputed with `sha256sum` over the exact unit bytes
+/// (definition.toml bytes followed by extract.toml bytes) and must appear verbatim in the
+/// push output, persisted bundle, run-record open/meta, artifact record and history index.
+#[test]
+fn online_run_record_definition_rev_matches_unit_hash_and_bundle_is_v2() {
+    let tmp = TempDir::new("run-defrev");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+
+    // definition with a raw launch template, schema, capabilities + extraction spec
+    let def_src = tmp.path().join("unit-def-src");
+    std::fs::create_dir_all(&def_src).unwrap();
+    std::fs::write(
+        def_src.join("definition.toml"),
+        r#"[id]
+name = "demo-def"
+version = 1
+
+[launch]
+exe = "{{ cfg.exe }}"
+args = ["--serve", "{{ each args }}"]
+cwd = "{{ cfg.cwd }}"
+env_file = "{{ cfg.env_file }}"
+user = "{{ cfg.user }}"
+pid_match = "demo-def --serve"
+ulimits = { nofile = "65536" }
+
+[[schema.args]]
+name = "--max-context"
+type = "int"
+
+[capabilities]
+supports_load = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(def_src.join("extract.toml"), "[level.default]\nregex = 'x'\n").unwrap();
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        store_s,
+        "--from",
+        def_src.to_str().unwrap(),
+        "--reason",
+        "seed definition",
+    ]);
+    assert!(
+        seed.status.success(),
+        "seed definition failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    let created = run(&[
+        "bridge",
+        "new",
+        "--store",
+        store_s,
+        "--bridge",
+        "demo-run",
+        "--definition",
+        "demo-def",
+        "--model",
+        "demo-model",
+        "--model-sha",
+        "sha-unit",
+        "--exe",
+        "/bin/sh",
+        "--cwd",
+        "/",
+        "--argv",
+        "-c",
+        "--argv",
+        "echo hello",
+        "--heartbeat",
+        "3.0",
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new demo-run failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let state = tmp.path().join("state");
+    let artifacts = tmp.path().join("artifacts");
+    let pushed = run(&[
+        "bridge",
+        "push",
+        "--store",
+        store_s,
+        "--state",
+        state.to_str().unwrap(),
+        "--bridge",
+        "demo-run",
+    ]);
+    assert!(
+        pushed.status.success(),
+        "bridge push failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    let push_rec = parse_single_record(&pushed.stdout);
+
+    let ran = run(&[
+        "bridge",
+        "run",
+        "--store",
+        store_s,
+        "--state",
+        state.to_str().unwrap(),
+        "--artifacts",
+        artifacts.to_str().unwrap(),
+        "--bridge",
+        "demo-run",
+        "--online",
+        "--reason",
+        "unit run",
+    ]);
+    assert!(
+        ran.status.success(),
+        "bridge run failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let run_rec = parse_single_record(&ran.stdout);
+    assert_eq!(run_rec["online"], json!(true));
+    let run_id = run_rec["run_id"].as_str().unwrap().to_string();
+
+    // Independently recompute sha256 over the unit bytes with `sha256sum` (not our helper).
+    let def_bytes = std::fs::read(store.join("definitions/demo-def/definition.toml")).unwrap();
+    let ext_bytes = std::fs::read(store.join("definitions/demo-def/extract.toml")).unwrap();
+    let mut unit = def_bytes.clone();
+    unit.extend_from_slice(&ext_bytes);
+    let concat_path = tmp.path().join("unit-bytes.bin");
+    std::fs::write(&concat_path, &unit).unwrap();
+    let sum_out = Command::new("sha256sum")
+        .arg(&concat_path)
+        .output()
+        .expect("spawn sha256sum");
+    assert!(sum_out.status.success(), "sha256sum failed");
+    let sum_text = String::from_utf8(sum_out.stdout).unwrap();
+    let full_hex = sum_text.split_whitespace().next().unwrap();
+    assert_eq!(full_hex.len(), 64);
+    let want_rev = full_hex[..16].to_string();
+    assert_eq!(want_rev.len(), 16);
+    assert!(want_rev.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // push output carries the canonical unit hash (definition.toml ++ extract.toml)[:16]
+    assert_eq!(push_rec["definition_rev"], json!(want_rev));
+    assert_eq!(push_rec["definition_rev"].as_str().unwrap().len(), 16);
+    assert_ne!(push_rec["definition_rev"], json!("1"), "[id].version is display metadata only");
+
+    // run record open/close, meta.json and history index all bind the unit hash
+    let idx_text = std::fs::read_to_string(store.join("bridges/demo-run/history/index.jsonl"))
+        .expect("history/index.jsonl");
+    let lines: Vec<serde_json::Value> = idx_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let open = lines
+        .iter()
+        .find(|l| l["kind"] == json!("open"))
+        .expect("open record");
+    let close = lines
+        .iter()
+        .find(|l| l["kind"] == json!("close"))
+        .expect("close record");
+    assert_eq!(open["run_id"], json!(run_id));
+    assert_eq!(open["definition_rev"], json!(want_rev));
+    assert_eq!(open["engine_path"], json!("/bin/sh"));
+    assert_eq!(open["model_sha256"], json!("sha-unit"));
+
+    let meta_path = store.join(format!("bridges/demo-run/history/runs/{run_id}/meta.json"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["open"]["definition_rev"], json!(want_rev));
+    assert_eq!(meta["close"], *close);
+
+    let art_sha = close["artifact_sha256"].as_str().unwrap();
+    let art_path = artifacts.join(&art_sha[..2]).join(format!("{art_sha}.jsonl"));
+    let recs: Vec<serde_json::Value> = std::fs::read_to_string(&art_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 1, "one delivered line: {recs:?}");
+    assert_eq!(recs[0]["raw"], json!("hello"));
+    assert_eq!(recs[0]["definition_rev"], json!(want_rev));
+    assert!(
+        recs[0].get("update_idx").is_none(),
+        "first record of a physical line omits update_idx 0: {}",
+        recs[0]
+    );
+
+    // persisted bundle.json is Bundle v2 with raw templates + transitional pre_rendered
+    let bundle_path = state.join("bridges/demo-run/bundle.json");
+    let bundle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    assert_eq!(bundle["bridge"], json!("demo-run"));
+    assert_eq!(bundle["definition"], json!("demo-def"));
+    assert_eq!(bundle["definition_rev"], json!(want_rev));
+    assert_eq!(bundle["config_rev"], push_rec["config_rev"]);
+    assert_eq!(bundle["launch"]["exe"], json!("{{ cfg.exe }}"));
+    assert_eq!(bundle["launch"]["args"], json!(["--serve", "{{ each args }}"]));
+    assert_eq!(bundle["launch"]["cwd"], json!("{{ cfg.cwd }}"));
+    assert_eq!(bundle["launch"]["env_file"], json!("{{ cfg.env_file }}"));
+    assert_eq!(bundle["launch"]["user"], json!("{{ cfg.user }}"));
+    assert_eq!(bundle["launch"]["pid_match"], json!("demo-def --serve"));
+    assert_eq!(bundle["launch"]["ulimits"], json!([["nofile", "65536"]]));
+    assert_eq!(bundle["pre_rendered"]["exe"], json!("/bin/sh"));
+    assert_eq!(bundle["pre_rendered"]["args"], json!(["-c", "echo hello"]));
+    assert_eq!(bundle["pre_rendered"]["cwd"], json!("/"));
+    assert_eq!(bundle["pre_rendered"]["env_refs"], json!({}));
+    assert_eq!(bundle["schema"]["args"][0]["name"], json!("--max-context"));
+    assert_eq!(bundle["desired"]["bridge"], json!("demo-run"));
+    assert_eq!(bundle["extraction_spec"], json!("[level.default]\nregex = 'x'\n"));
+    assert_eq!(bundle["model"]["name"], json!("demo-model"));
+    assert_eq!(bundle["model"]["sha256"], json!("sha-unit"));
+    assert_eq!(bundle["policy"]["start_delay_s"], json!(0.0));
+    assert_eq!(bundle["policy"]["heartbeat_s"], json!(3.0));
+    assert_eq!(bundle["policy"]["max_line_bytes"], json!(4096));
+    assert_eq!(bundle["policy"]["max_log_bytes"], json!(64 * 1024 * 1024));
+    assert_eq!(bundle["policy"]["drain_timeout_s"], json!(30.0));
+    assert_eq!(bundle["policy"]["restart_backoff"]["initial_s"], json!(1.0));
+    assert_eq!(bundle["policy"]["restart_backoff"]["max_s"], json!(60.0));
+    assert_eq!(bundle["policy"]["restart_backoff"]["factor"], json!(2.0));
+    assert_eq!(bundle["policy"]["restart_backoff"]["crash_loop_limit"], json!(5));
+    assert_eq!(bundle["policy"]["apply"], json!("on_restart"));
+    assert_eq!(bundle["capabilities"]["supports_load"], json!(true));
+    assert_eq!(
+        bundle["expected_rendered"],
+        json!({"exe": "/bin/sh", "args": ["-c", "echo hello"], "cwd": "/", "env": {}})
+    );
+    assert!(bundle.get("actions_toml").is_none());
+    assert!(bundle.get("probe_toml").is_none());
+    assert!(bundle.get("grant").is_none());
+
+    // run commit carries §5.1 trailers; store clean afterwards
+    let body = git_text(&store, &["log", "-1", "--format=%B"]);
+    assert!(body.contains(&format!("reason: unit run")), "{body}");
+    assert!(body.contains("Lem-Actor: cli:operator"), "{body}");
+    lem_date_trailer(&body);
+    assert!(!body.contains("Lem-Definition:"), "run commit is not a definition edit: {body}");
+    assert_store_clean(&store);
+}

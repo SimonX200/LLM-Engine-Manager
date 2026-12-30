@@ -65,12 +65,12 @@ assert not bad, f"failing test harnesses: {bad}"
 # 4 Doc-tests rows). Update when adding tests deliberately; drift fails loudly naming the harness.
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
-    "cli": 10,          # crates/lem/tests/cli.rs
+    "cli": 11,          # crates/lem/tests/cli.rs
     "mcp": 6,           # crates/lem/tests/mcp.rs
     "lem_bridge": 14,   # crates/lem-bridge/src/lib.rs
-    "lem_proto": 5,     # crates/lem-proto/src/lib.rs
+    "lem_proto": 9,     # crates/lem-proto/src/lib.rs
     "lem_registry": 9,  # crates/lem-registry/src/lib.rs
-    "lem_store": 10,    # crates/lem-store/src/lib.rs
+    "lem_store": 11,    # crates/lem-store/src/lib.rs
     "Doc-tests lem_bridge": 0,
     "Doc-tests lem_proto": 0,
     "Doc-tests lem_registry": 0,
@@ -105,7 +105,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored)")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 57 passed), 0 failed, 0 ignored"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 63 passed), 0 failed, 0 ignored"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
@@ -142,9 +142,15 @@ for rel in ("definitions/strata/definition.toml", "definitions/strata/extract.to
     rev = hashlib.sha256(blob).hexdigest()[:16]
     assert f"Lem-Revision: {rev}" in msg, f"missing Lem-Revision {rev} for {rel}"
 def_blob = subprocess.check_output(["git", "-C", store, "show", "HEAD:definitions/strata/definition.toml"])
-drev = hashlib.sha256(def_blob).hexdigest()[:16]
+ext_blob = subprocess.check_output(["git", "-C", store, "show", "HEAD:definitions/strata/extract.toml"])
+# P2/T1 canonical definition unit rev: sha256(definition.toml bytes ++ extract.toml bytes)[:16]
+drev = hashlib.sha256(def_blob + ext_blob).hexdigest()[:16]
+assert len(drev) == 16 and all(c in "0123456789abcdef" for c in drev)
 assert f"Lem-Definition: strata@{drev}" in msg, msg
-print("definition commit: subject + actor/reason/Lem-Actor/Lem-Date/Lem-Revision/Lem-Definition exact")
+assert f"Lem-Definition: strata@{hashlib.sha256(def_blob).hexdigest()[:16]}" not in msg, (
+    "Lem-Definition trailer must name the unit revision (definition.toml + extract.toml), not definition.toml alone"
+)
+print("definition commit: subject + actor/reason/Lem-Actor/Lem-Date/Lem-Revision/Lem-Definition (unit hash16) exact")
 EOF
 then die "definition commit metadata/trailers"; fi
 ok "git store init + definition commit (subject + §5.1 trailers exact)"
@@ -361,7 +367,10 @@ for sha, (subj, reason) in zip(commits, expected):
         defblob = subprocess.check_output(
             ["git", "-C", store, "show", f"{sha}:definitions/strata/definition.toml"]
         )
-        drev = hashlib.sha256(defblob).hexdigest()[:16]
+        extblob = subprocess.check_output(
+            ["git", "-C", store, "show", f"{sha}:definitions/strata/extract.toml"]
+        )
+        drev = hashlib.sha256(defblob + extblob).hexdigest()[:16]
         assert re.search(rf"^Lem-Definition: strata@{drev}$", msg, re.M), f"{sha}: missing Lem-Definition strata@{drev}\n{msg}"
     else:
         assert "Lem-Definition:" not in msg, f"{sha}: bridge commit carries Lem-Definition\n{msg}"
@@ -424,9 +433,10 @@ ok "content-addressed artifacts (sha256(file)==name), 5 distinct runs, no a/b co
 
 # V5: exact record assertions for the mixed+no-timestamps fixture run (qwen4-eval-a).
 if ! python3 - "$F_A" store/bridges/qwen4-eval-a/desired.toml store/definitions/strata/definition.toml \
+    store/definitions/strata/extract.toml \
     tests/fixtures/strata-mixed.log tests/fixtures/no-timestamps.log <<'EOF'
 import datetime, hashlib, json, re, sys, time
-F_A, desired_path, def_path, strata_fixture, nots_fixture = sys.argv[1:6]
+F_A, desired_path, def_path, ext_path, strata_fixture, nots_fixture = sys.argv[1:7]
 recs = [json.loads(l) for l in open(F_A, encoding="utf-8") if l.strip()]
 assert len(recs) == 24, f"expected 24 records (20 mixed + 4 no-timestamp), got {len(recs)}"
 assert all(r.get("kind") == "line" for r in recs), "non-line record in a plain fixture run"
@@ -469,21 +479,20 @@ assert all(isinstance(x, int) for x in monos)
 assert all(a < b for a, b in zip(monos, monos[1:])), "mono_ns not strictly increasing"
 
 desired_rev = hashlib.sha256(open(desired_path, "rb").read()).hexdigest()[:16]
-def_txt = open(def_path, encoding="utf-8").read()
-section = None
-dver = None
-for line in def_txt.splitlines():
-    s = line.strip()
-    if s.startswith("[") and s.endswith("]"):
-        section = s
-    elif section == "[id]":
-        m = re.match(r"version\s*=\s*(\d+)", s)
-        if m:
-            dver = int(m.group(1))
-assert dver is not None, "definition.toml [id].version missing"
+def_bytes = open(def_path, "rb").read()
+ext_bytes = open(ext_path, "rb").read()
+# P2/T1 canonical definition revision: sha256(definition.toml bytes ++ extract.toml bytes)[:16]
+definition_rev = hashlib.sha256(def_bytes + ext_bytes).hexdigest()[:16]
+assert len(definition_rev) == 16 and all(c in "0123456789abcdef" for c in definition_rev)
+assert definition_rev != hashlib.sha256(def_bytes).hexdigest()[:16], (
+    "definition_rev must cover the unit (definition.toml + extract.toml), not definition.toml alone"
+)
 assert all(r["engine_id"] == "qwen4-eval-a" for r in recs)
 assert all(r["config_rev"] == desired_rev for r in recs), "config_rev mismatch"
-assert all(r["definition_rev"] == dver for r in recs), "definition_rev mismatch"
+assert all(r["definition_rev"] == definition_rev for r in recs), (
+    "definition_rev mismatch vs sha256(definition.toml ++ extract.toml)[:16]"
+)
+assert all("update_idx" not in r for r in recs), "plain line records must omit update_idx 0"
 run_ids = {r["run_id"] for r in recs}
 assert len(run_ids) == 1 and all(run_ids), f"run_id set: {run_ids}"
 
@@ -558,7 +567,7 @@ assert recs[2]["raw"] == "" and recs[2]["level"] == "info"
 print("records", len(recs), "exact: seq 1..24, raws == 20 mixed + 4 no-ts fixture lines, ingest_ts ranges in 2026 + ±120s, native=3, ingest=21, tok/s", tps, "vram", vram)
 EOF
 then die "record assertions"; fi
-ok "M0: 24 records exact — seq 1..24, raws EQUAL /bin/cat fixture content line-for-line (20 mixed + 4 no-ts), ingest_ts month/day/hour/min/sec ranges + within ±120s of now, mono_ns increasing, native ts values, ingest no ts_native, tok/s [50.0,81.4,52.5,50.0], WARNING→warn, vram {20.68,19.61}, traps level=info"
+ok "M0: 24 records exact — seq 1..24, raws EQUAL /bin/cat fixture content line-for-line (20 mixed + 4 no-ts), definition_rev == sha256(definition.toml++extract.toml)[:16], plain lines omit update_idx 0, ingest_ts month/day/hour/min/sec ranges + within ±120s of now, mono_ns increasing, native ts values, ingest no ts_native, tok/s [50.0,81.4,52.5,50.0], WARNING→warn, vram {20.68,19.61}, traps level=info"
 
 # §6.1: cr file → ONE seq (=1), many update events; raws line-for-line from fixture.
 if ! python3 - "$F_B" tests/fixtures/cr-progress.log <<'EOF'
@@ -572,10 +581,16 @@ assert len(recs) == len(parts), f"expected {len(parts)} records, got {len(recs)}
 assert all(r["seq"] == 1 for r in recs), "all \\r rewrites must share seq == 1"
 assert [r["kind"] for r in recs] == ["line"] + ["update"] * (len(parts) - 1)
 assert [r["raw"] for r in recs] == parts, "raw updates do not match fixture order"
-print("cr records", len(recs), "one seq=1, 1 line +", len(parts) - 1, "update events")
+# P2/T1 update_idx: 0 omitted on the physical line's first record; n for the n-th \r update.
+assert "update_idx" not in recs[0], "first record of the physical line must omit update_idx 0"
+assert [r["update_idx"] for r in recs[1:]] == list(range(1, len(parts))), "n-th \\r update must carry update_idx n"
+assert all(
+    isinstance(r["definition_rev"], str) and len(r["definition_rev"]) == 16 for r in recs
+), "definition_rev must be a 16-char hash string on every record"
+print("cr records", len(recs), "one seq=1, 1 line +", len(parts) - 1, "update events; update_idx 0 omitted then 1..N-1")
 EOF
 then die "cr assertions"; fi
-ok "M0: 400 \\r updates on one line = one seq (==1), 1 line + 399 update events, raws match fixture (§6.1)"
+ok "M0: 400 \\r updates on one line = one seq (==1), 1 line + 399 update events, raws match fixture; update_idx 0 omitted then 1..399 (dedup key §4.4) (§6.1)"
 
 # §6 gap marker (gap-c): ≥1 contiguous Gap between Line* ... Line*, raw=="", idle_s >= heartbeat_s,
 # distinct contiguous seqs, level=gap, ts_source=ingest, no event/ts_native/fields. The gap is
@@ -664,9 +679,10 @@ ok "M0 §7: [error.oom] any_of+unless trap genuinely excused (level=info, no eve
 
 # V4: run record exact cross-links (log ↔ config_rev ↔ definition_rev ↔ artifact sha ↔ run_id).
 if ! python3 - "$F_A" store/bridges/qwen4-eval-a/history/index.jsonl \
-    store/bridges/qwen4-eval-a/desired.toml store/definitions/strata/definition.toml store <<'EOF'
+    store/bridges/qwen4-eval-a/desired.toml store/definitions/strata/definition.toml \
+    store/definitions/strata/extract.toml store <<'EOF'
 import hashlib, json, re, subprocess, sys
-F_A, idx_path, desired_path, def_path, store = sys.argv[1:6]
+F_A, idx_path, desired_path, def_path, ext_path, store = sys.argv[1:7]
 def check_lem_date(msg, label):
     ts_lines = re.findall(r"^Lem-Date: (.*)$", msg, re.M)
     assert len(ts_lines) == 1, f"{label}: expected exactly one Lem-Date trailer, got {len(ts_lines)}\n{msg}"
@@ -695,19 +711,16 @@ assert o["engine_id"] == c["engine_id"] == recs[0]["engine_id"] == "qwen4-eval-a
 desired_bytes = open(desired_path, "rb").read()
 desired_rev = hashlib.sha256(desired_bytes).hexdigest()[:16]
 assert o["config_rev"] == desired_rev, f"config_rev {o['config_rev']} != sha256(desired.toml)[:16] {desired_rev}"
-def_txt = open(def_path, encoding="utf-8").read()
-section = None
-dver = None
-for line in def_txt.splitlines():
-    s = line.strip()
-    if s.startswith("[") and s.endswith("]"):
-        section = s
-    elif section == "[id]":
-        m = re.match(r"version\s*=\s*(\d+)", s)
-        if m:
-            dver = int(m.group(1))
-assert dver is not None, "definition [id].version missing"
-assert o["definition_rev"] == dver, f"definition_rev {o['definition_rev']} != definition revision {dver}"
+def_bytes = open(def_path, "rb").read()
+ext_bytes = open(ext_path, "rb").read()
+# P2/T1 canonical definition rev: sha256(definition.toml bytes ++ extract.toml bytes)[:16]
+unit_rev = hashlib.sha256(def_bytes + ext_bytes).hexdigest()[:16]
+assert len(unit_rev) == 16 and all(c in "0123456789abcdef" for c in unit_rev)
+assert unit_rev != hashlib.sha256(def_bytes).hexdigest()[:16], "unit rev must cover both files"
+assert isinstance(o["definition_rev"], str) and o["definition_rev"] == unit_rev, (
+    f"definition_rev {o['definition_rev']} != sha256(definition.toml ++ extract.toml)[:16] {unit_rev}"
+)
+assert recs[0]["definition_rev"] == unit_rev, "log record definition_rev disagrees with run open"
 
 artifact_bytes = open(F_A, "rb").read()
 artifact_sha = hashlib.sha256(artifact_bytes).hexdigest()
@@ -746,7 +759,7 @@ assert "Lem-Definition:" not in msg, "run commit must not claim definition edit"
 print(f"run record bound: run_id={run_id} config_rev={o['config_rev']} def_rev={o['definition_rev']} artifact={artifact_sha[:16]}… records={c['records']}")
 EOF
 then die "run record binding"; fi
-ok "M0: run record exact cross-links — open config_rev/definition_rev, close artifact_sha256/records/run_id/engine_id, meta + commit trailers"
+ok "M0: run record exact cross-links — open config_rev/definition_rev (sha256(definition.toml++extract.toml)[:16]), close artifact_sha256/records/run_id/engine_id, meta + commit trailers"
 
 # §4.5 multiplicity depth: the duplicate bridge qwen4-eval-b gets the SAME run-record
 # cross-link checks as a, plus proof that the two identical (definition, model) bridges have
@@ -778,19 +791,13 @@ def index(bridge):
     lines = [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()]
     return [l for l in lines if l["kind"] == "open"], [l for l in lines if l["kind"] == "close"]
 
-def def_version():
-    txt = open(f"{store}/definitions/strata/definition.toml", encoding="utf-8").read()
-    section, ver = None, None
-    for line in txt.splitlines():
-        s = line.strip()
-        if s.startswith("[") and s.endswith("]"):
-            section = s
-        elif section == "[id]":
-            m = re.match(r"version\s*=\s*(\d+)", s)
-            if m:
-                ver = int(m.group(1))
-    assert ver is not None, "definition [id].version missing"
-    return ver
+def def_unit_rev():
+    # P2/T1 canonical definition revision: sha256(definition.toml bytes ++ extract.toml bytes)[:16]
+    def_b = open(f"{store}/definitions/strata/definition.toml", "rb").read()
+    ext_b = open(f"{store}/definitions/strata/extract.toml", "rb").read()
+    rev = hashlib.sha256(def_b + ext_b).hexdigest()[:16]
+    assert len(rev) == 16 and all(c in "0123456789abcdef" for c in rev)
+    return rev
 
 def check_run(bridge, f_artifact, opens, closes, reason_text):
     assert len(opens) == 1 and len(closes) == 1, f"{bridge}: expected one open/close, got {len(opens)}/{len(closes)}"
@@ -802,7 +809,10 @@ def check_run(bridge, f_artifact, opens, closes, reason_text):
     desired = f"{store}/bridges/{bridge}/desired.toml"
     desired_rev = hashlib.sha256(open(desired, "rb").read()).hexdigest()[:16]
     assert o["config_rev"] == desired_rev, f"{bridge}: config_rev {o['config_rev']} != {desired_rev}"
-    assert o["definition_rev"] == def_version(), f"{bridge}: definition_rev mismatch"
+    assert o["definition_rev"] == def_unit_rev(), (
+        f"{bridge}: definition_rev {o['definition_rev']} != sha256(definition.toml ++ extract.toml)[:16] {def_unit_rev()}"
+    )
+    assert recs[0]["definition_rev"] == o["definition_rev"], f"{bridge}: record definition_rev mismatch"
     assert o["model_sha256"] == "sha-demo" and o["engine_path"] == "/bin/cat", o
     art_bytes = open(f_artifact, "rb").read()
     art_sha = hashlib.sha256(art_bytes).hexdigest()
@@ -836,7 +846,10 @@ a_o, a_c, a_recs = check_run("qwen4-eval-a", F_A, a_opens, a_closes, "M0 run a")
 b_o, b_c, b_recs = check_run("qwen4-eval-b", F_B, b_opens, b_closes, "M0 run b")
 
 # Same definition + same model, distinct config revisions + distinct artifacts + distinct configs.
-assert a_o["definition_rev"] == b_o["definition_rev"], f"definition_rev differs: {a_o['definition_rev']} vs {b_o['definition_rev']}"
+unit_rev = def_unit_rev()
+assert a_o["definition_rev"] == b_o["definition_rev"] == unit_rev, (
+    f"definition_rev differs: a {a_o['definition_rev']} vs b {b_o['definition_rev']} vs unit {unit_rev}"
+)
 assert a_o["model_sha256"] == b_o["model_sha256"] == "sha-demo", "model sha must be equal for a/b"
 assert a_o["engine_path"] == b_o["engine_path"] == "/bin/cat"
 assert a_o["config_rev"] != b_o["config_rev"], "a/b config_rev must differ (argv/env edits on a)"
@@ -858,7 +871,10 @@ assert rendered_a["bundle_sha256"] == push_a["bundle_sha256"], "a rendered bundl
 assert rendered_b["bundle_sha256"] == push_b["bundle_sha256"], "b rendered bundle sha != push"
 assert rendered_a["env"]["LEM_TOKEN"] == "secret:demo_token", "rendered argv must carry secret reference only"
 assert "lem-demo-value" not in json.dumps(rendered_a), "rendered argv leaked secret value"
-assert push_a["config_rev"] != push_b["config_rev"] and push_a["definition_rev"] == push_b["definition_rev"]
+assert push_a["config_rev"] != push_b["config_rev"], "a/b config_rev must differ"
+assert push_a["definition_rev"] == push_b["definition_rev"] == unit_rev, (
+    f"push definition_rev mismatch: a {push_a['definition_rev']} b {push_b['definition_rev']} unit {unit_rev}"
+)
 
 wal_a_dir, wal_b_dir = dir_a + "/wal", dir_b + "/wal"
 assert os.path.isdir(wal_a_dir) and os.path.isdir(wal_b_dir) and wal_a_dir != wal_b_dir
@@ -1413,14 +1429,14 @@ store = sys.argv[1]
 def_txt = open(store + "/definitions/strata/definition.toml", encoding="utf-8").read()
 id_block = def_txt.split("[id]", 1)[1]
 m = re.search(r"^version\s*=\s*(\d+)\s*$", id_block, re.M)
-assert m and int(m.group(1)) == 1, f"definition revision after revert should be 1: {def_txt[:120]}"
+assert m and int(m.group(1)) == 1, f"definition display version after revert should be 1: {def_txt[:120]}"
 ext_txt = open(store + "/definitions/strata/extract.toml", encoding="utf-8").read()
 assert not any(line.strip() == "[error.oom]" for line in ext_txt.splitlines()), "error.oom table still present after revert"
 files = subprocess.check_output(["git", "-C", store, "show", "--name-only", "--format=", "HEAD"]).decode().split()
 assert set(files) == {"definitions/strata/definition.toml", "definitions/strata/extract.toml"}, files
 subj = subprocess.check_output(["git", "-C", store, "log", "-1", "--format=%s", "HEAD"]).decode().strip()
 assert subj == 'Revert "extract: append rule to strata"', subj
-print("revert commit:", subj, "| files:", sorted(files), "| definition rev 1, error.oom table gone")
+print("revert commit:", subj, "| files:", sorted(files), "| definition display version 1, error.oom table gone")
 EOF
 then die "rollback definition/change-set state"; fi
 if ! $LEM bridge push --store store --state bridge-state --bridge qwen4-eval-a > "$WORK/push-a-revert.json"; then
@@ -1436,9 +1452,10 @@ test -f "$F_R" || die "rollback artifact missing"
 [ "$(sha256sum "$F_R" | awk '{print $1}')" = "$ART_R" ] || die "rollback artifact sha mismatch"
 [ "$ART_R" != "$ART_A" ] || die "rollback artifact did not change (oom rule still active)"
 if ! python3 - "$ART_A" "$F_A" "$ART_R" "$F_R" store \
-    "$WORK/push-a-revert.json" "$WORK/run-a-revert.json" "$WORK/push-qwen4-eval-a.json" <<'EOF'
-import hashlib, json, os, sys
-art_a, f_a, art_r, f_r, store, push_r, run_r, push_orig = sys.argv[1:9]
+    "$WORK/push-a-revert.json" "$WORK/run-a-revert.json" "$WORK/push-qwen4-eval-a.json" \
+    "$EXTRACT_COMMIT" <<'EOF'
+import hashlib, json, os, subprocess, sys
+art_a, f_a, art_r, f_r, store, push_r, run_r, push_orig, extract_commit = sys.argv[1:10]
 orig_recs = [json.loads(l) for l in open(f_a, encoding="utf-8") if l.strip()]
 assert any(r.get("event") == "oom" for r in orig_recs), "original artifact must carry the oom event"
 recs = [json.loads(l) for l in open(f_r, encoding="utf-8") if l.strip()]
@@ -1451,22 +1468,52 @@ assert oom_line, "out-of-memory raw line disappeared (raw bytes are never rewrit
 assert all(r["level"] == "info" and r.get("event") != "oom" for r in oom_line), oom_line
 assert oom_line[0]["ts_source"] == "ingest", oom_line[0]
 assert all(r["config_rev"] == oom_line[0]["config_rev"] for r in recs)
-assert all(r["definition_rev"] == 1 for r in recs), "re-run records must carry reverted definition_rev=1"
+# P2/T1 canonical definition_rev: sha256(definition.toml bytes ++ extract.toml bytes)[:16].
+# Unit files after revert (worktree = revert commit) must hash back to the ORIGINAL seed hash;
+# the edited extract-rule commit's unit files hash to a different revision (so the probe bites).
+orig_def = open(store + "/definitions/strata/definition.toml", "rb").read()
+orig_ext = open(store + "/definitions/strata/extract.toml", "rb").read()
+orig_rev = hashlib.sha256(orig_def + orig_ext).hexdigest()[:16]
+pre_def = subprocess.check_output(
+    ["git", "-C", store, "show", f"{extract_commit}:definitions/strata/definition.toml"]
+)
+pre_ext = subprocess.check_output(
+    ["git", "-C", store, "show", f"{extract_commit}:definitions/strata/extract.toml"]
+)
+pre_rev = hashlib.sha256(pre_def + pre_ext).hexdigest()[:16]
+assert len(orig_rev) == 16 and len(pre_rev) == 16
+assert pre_rev != orig_rev, "the extract edit must change the unit hash before revert"
+seed_commit = subprocess.check_output(
+    ["git", "-C", store, "log", "--reverse", "--format=%H"]
+).decode().splitlines()[0]
+seed_def = subprocess.check_output(
+    ["git", "-C", store, "show", f"{seed_commit}:definitions/strata/definition.toml"]
+)
+seed_ext = subprocess.check_output(
+    ["git", "-C", store, "show", f"{seed_commit}:definitions/strata/extract.toml"]
+)
+seed_rev = hashlib.sha256(seed_def + seed_ext).hexdigest()[:16]
+assert orig_rev == seed_rev, (
+    f"definition_rev after revert must RETURN to the original seed unit hash: {orig_rev} != {seed_rev}"
+)
+assert orig_recs[0]["definition_rev"] == pre_rev, "original run artifact must carry the edited unit hash"
+assert all(r["definition_rev"] == orig_rev for r in recs), "re-run records must carry reverted definition_rev (unit hash16)"
+assert all(isinstance(r["definition_rev"], str) for r in recs)
 
 desired_path = store + "/bridges/qwen4-eval-a/desired.toml"
 desired_rev = hashlib.sha256(open(desired_path, "rb").read()).hexdigest()[:16]
 push_o = json.load(open(push_orig, encoding="utf-8"))
 push_n = json.load(open(push_r, encoding="utf-8"))
 run_n = json.load(open(run_r, encoding="utf-8"))
-assert push_o["definition_rev"] == 2, push_o
-assert push_n["definition_rev"] == 1, push_n
+assert push_o["definition_rev"] == pre_rev, push_o
+assert push_n["definition_rev"] == orig_rev, push_n
 assert push_o["config_rev"] == desired_rev == push_n["config_rev"], "desired config revision changed unexpectedly"
 assert run_n["bundle_sha256"] == push_n["bundle_sha256"], "re-run bundle sha != re-pushed bundle sha"
 assert push_n["bundle_sha256"] != push_o["bundle_sha256"], "bundle sha unchanged after rule revert"
 assert run_n["records"] == len(recs)
 
 bundle = json.load(open("bridge-state/bridges/qwen4-eval-a/bundle.json", encoding="utf-8"))
-assert bundle["definition_rev"] == 1, bundle["definition_rev"]
+assert bundle["definition_rev"] == orig_rev, bundle["definition_rev"]
 assert not any(line.strip() == "[error.oom]" for line in bundle["extraction_spec"].splitlines()), (
     "bundled extraction spec still carries [error.oom]"
 )
@@ -1475,7 +1522,7 @@ idx = [json.loads(l) for l in open(store + "/bridges/qwen4-eval-a/history/index.
 opens = [l for l in idx if l["kind"] == "open"]
 closes = [l for l in idx if l["kind"] == "close"]
 assert len(opens) == 2 and len(closes) == 2, f"opens {len(opens)} closes {len(closes)}"
-assert [o["definition_rev"] for o in opens] == [2, 1], opens
+assert [o["definition_rev"] for o in opens] == [pre_rev, orig_rev], opens
 assert all(o["config_rev"] == desired_rev for o in opens), "config_rev changed across revert"
 assert closes[0]["artifact_sha256"] == art_a and closes[1]["artifact_sha256"] == art_r
 assert closes[0]["records"] == len(orig_recs) and closes[1]["records"] == len(recs)
@@ -1483,10 +1530,10 @@ assert closes[1]["run_id"] == run_n["run_id"], (closes[1]["run_id"], run_n["run_
 # original artifact + original run record survive in the content-addressed store
 assert os.path.isfile(f_a) and hashlib.sha256(open(f_a, "rb").read()).hexdigest() == art_a
 assert any(c["artifact_sha256"] == art_a for c in closes), "original run record lost from index"
-print(f"rollback re-run: {len(recs)} records, oom gone, definition_rev 1, bundle sha {push_n['bundle_sha256'][:16]}… (was {push_o['bundle_sha256'][:16]}…), old artifact {art_a[:16]}… kept")
+print(f"rollback re-run: {len(recs)} records, oom gone, definition_rev changed {pre_rev[:16]}… -> returned to seed unit hash {orig_rev[:16]}…, bundle sha {push_n['bundle_sha256'][:16]}… (was {push_o['bundle_sha256'][:16]}…), old artifact {art_a[:16]}… kept")
 EOF
 then die "rollback re-run behavior assertions"; fi
-ok "rollback drill (§5.1-sanctioned raw git revert; git-generated subject, documented trailer exemption until P6/P8 config.revert): revert removes oom rule — re-run artifact has no oom event (level=info), definition_rev back to 1, change set consistent, original commits/artifacts preserved"
+ok "rollback drill (§5.1-sanctioned raw git revert; git-generated subject, documented trailer exemption until P6/P8 config.revert): revert removes oom rule — re-run artifact has no oom event (level=info), definition_rev (unit hash16) CHANGED pre/post edit and RETURNED to the original seed hash after revert, change set consistent, original commits/artifacts preserved"
 
 # §11 purity gate (hard gate, not a counted check): no engine names anywhere in crates/.
 # Fail-closed grep: rc 1 (no match) passes; rc 0 (match) dies; rc >= 2 (scan error) dies.
