@@ -67,7 +67,7 @@ EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli": 16,          # crates/lem/tests/cli.rs (13 T2 + 3 T3: push/load degraded, secret mode/env_file, escape refusals)
     "mcp": 6,           # crates/lem/tests/mcp.rs
-    "lem_bridge": 55,   # crates/lem-bridge/src/lib.rs (15 base incl 1 T3 env_file run + 11 render T2 + 11 validate T2 + 7 bundle_store T3 + 11 secrets T3)
+    "lem_bridge": 60,   # crates/lem-bridge/src/lib.rs (15 base + 11 render T2 + 11 validate T2 + 12 bundle_store (7 T3 + 5 S+I hardening) + 11 secrets T3)
     "lem_proto": 14,    # crates/lem-proto/src/lib.rs (15th test is the deliberate W1 ignored probe)
     "lem_registry": 9,  # crates/lem-registry/src/lib.rs
     "lem_store": 14,    # crates/lem-store/src/lib.rs
@@ -115,7 +115,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 117 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 122 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi

@@ -9,4 +9,5 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 regex.workspace = true
+rustix.workspace = true
 lem-proto.workspace = true
