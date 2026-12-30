@@ -99,6 +99,19 @@ pub enum WalError {
         seq: u64,
         reason: String,
     },
+    /// Two COMPLETE lines carry the SAME dedup key `(run_id, seq, update_idx)`
+    /// (§4.4/§6.1) but DIFFERENT `raw` payloads — raised by the replay driver
+    /// (`crate::replay`), never by [`WalReader`] itself (the reader does not
+    /// dedup). Provenance says one key = one line, so which write is canonical is
+    /// undecidable from the data alone: a hard error. The raws are display-truncated
+    /// (`crate::replay::RAW_PREVIEW_MAX`); the coordinates, not the bytes, identify
+    /// the fault.
+    DedupConflict {
+        seq: u64,
+        update_idx: u32,
+        first_raw: String,
+        second_raw: String,
+    },
 }
 
 impl fmt::Display for WalError {
@@ -115,6 +128,16 @@ impl fmt::Display for WalError {
             WalError::Integrity { part, line, seq, reason } => write!(
                 f,
                 "WAL integrity violation (part {part}, line {line}, seq {seq}): {reason}"
+            ),
+            WalError::DedupConflict {
+                seq,
+                update_idx,
+                first_raw,
+                second_raw,
+            } => write!(
+                f,
+                "WAL dedup conflict (seq {seq}, update_idx {update_idx}): same dedup key, \
+                 different payload — first {first_raw:?}, second {second_raw:?}"
             ),
         }
     }

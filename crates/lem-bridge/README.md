@@ -22,6 +22,9 @@ write the local WAL so logs survive a server outage.
   status transitions
 - `wal.rs` — the per-run WAL reader (P2/T5): torn-tail recovery, seq/run integrity gates,
   rotation-part reassembly, run listing — the replay/transport foundation
+- `replay.rs` — the WAL replay driver (P2/T6): deduplicated `(run_id, seq, update_idx)`
+  record stream per run (first-wins, same-key payload conflict = hard error), multi-run
+  replay in caller order, `ReplayStats` for the transport and the M2 replay drill
 - `main.rs` — the `lem-bridge` binary: thin composition root (`run` / `status` / `stop`)
 
 ## Hard boundaries (§19)

@@ -30,6 +30,10 @@ pub mod test_fixtures;
 pub mod state;
 pub mod supervisor;
 pub mod validate;
+// P2/T6: the WAL replay driver — the deduplicated `(run_id, seq, update_idx)` view of
+// one run's WAL (first-wins, payload-conflict hard error). Layers on `wal` (the physical
+// reader); see the module docs for the dedup contract and its PIN rationale.
+pub mod replay;
 // P2/T5: the per-run WAL reader — replay/transport foundation (torn-tail recovery,
 // seq/run integrity, rotation-part reassembly, run listing). See the module docs for
 // the durability scope and the PIN-DECISION on the part layout.
@@ -42,6 +46,7 @@ pub use run::{run_bridge, RunOutcome};
 pub use spec::{
     CompiledSpec, ExtractSpec, MAX_RULES_PER_SPEC, MAX_SPEC_BYTES, RULE_COMPILED_SIZE_LIMIT,
 };
+pub use replay::{replay, replay_runs, Replay, ReplayStats};
 pub use wal::{WalError, WalReader};
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
