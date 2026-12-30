@@ -1,17 +1,22 @@
-//! lem-bridge — bundle persistence (§4.4), validate-before-apply (§4.4), §11 template render
-//! (`render.rs`), line reader with ingest ordering (§6), declarative extraction (§7 subset),
-//! spawn/supervise (§4.2). Depends on NO server crate — only lem-proto (§4.6/§19). All engine
-//! behaviour comes from the bundle; there is no engine knowledge here (§10/§11): grep this file
-//! for engine names and find none.
+//! lem-bridge — bundle persistence (§4.4: `bundle_store.rs`, atomic write + fsync + prev
+//! rotation + degraded boot load), §4.4 secrets (`secrets.rs`: contained `secret:`/`env_file:`
+//! resolution, mode gate, conservative scrub set, `waiting_for_secret` refs), validate-before-
+//! apply (§4.4: `validate.rs`), §11 template render (`render.rs`), line reader with ingest
+//! ordering (§6), declarative extraction (§7 subset), spawn (§4.2). Depends on NO server crate
+//! — only lem-proto (§4.6/§19). All engine behaviour comes from the bundle; there is no engine
+//! knowledge here (§10/§11): grep this file for engine names and find none.
+pub mod bundle_store;
 pub mod render;
+pub mod secrets;
 #[cfg(test)]
 pub mod test_fixtures;
 pub mod validate;
 
+use crate::secrets::{scrub_json_text, scrub_secrets};
 use lem_proto::{now_utc, sha256_hex, BridgeState, Bundle, LogRecord, RecordKind, TsSource};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -238,79 +243,17 @@ fn cap_line(raw_full: &str, max_line_bytes: usize) -> (bool, String) {
     (true, format!("{cut} [truncated {n} bytes]"))
 }
 
-// ---------------------------------------------------------------- secret scrubbing (§4.4)
-
-/// §4.4: replace every occurrence of a resolved secret value with `[redacted]` — the same
-/// marker as the §7 redact contract. Single left-to-right pass, longest secret first, so a
-/// shorter secret can neither partially rewrite a longer one nor re-scan an inserted marker.
-/// Empty/whitespace-only secrets never enter the set (see `resolved_secret_values`).
-fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    if secrets.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < text.len() {
-        let rest = &text[i..];
-        if let Some(s) = secrets.iter().find(|s| rest.starts_with(s.as_str())) {
-            out.push_str("[redacted]");
-            i += s.len();
-        } else {
-            let ch = rest.chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// Scrub derived text values (`fields` strings, nested containers if any) in place.
-fn scrub_json_text(v: &mut serde_json::Value, secrets: &[String]) {
-    match v {
-        serde_json::Value::String(s) => *s = scrub_secrets(s, secrets),
-        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| scrub_json_text(x, secrets)),
-        serde_json::Value::Object(m) => m.values_mut().for_each(|x| scrub_json_text(x, secrets)),
-        _ => {}
-    }
-}
-
-/// §4.4: the set of resolved SECRET values — only env entries whose bundle value was a
-/// `secret:<name>` reference (or an `env_file:` reference that was actually resolved into a
-/// value), never the whole env map. Empty/whitespace-only values are ignored: scrubbing on an
-/// empty needle would corrupt every line. Sorted longest-first and deduplicated for a
-/// deterministic, single-pass scrub.
-fn resolved_secret_values(
-    bundle_env: &BTreeMap<String, String>,
-    resolved_env: &BTreeMap<String, String>,
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for (key, original) in bundle_env {
-        let is_secret_ref = original.strip_prefix("secret:").is_some();
-        let is_env_file_ref = original.strip_prefix("env_file:").is_some();
-        if !is_secret_ref && !is_env_file_ref {
-            continue;
-        }
-        let Some(value) = resolved_env.get(key) else {
-            continue;
-        };
-        // The spike's resolve_env resolves `secret:` only (env_file is P2); an unresolved
-        // env_file reference passes through literally and is not a secret value.
-        if is_env_file_ref && !is_secret_ref && value == original {
-            continue;
-        }
-        if value.trim().is_empty() {
-            continue;
-        }
-        if !out.contains(value) {
-            out.push(value.clone());
-        }
-    }
-    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    out
-}
-
 // ---------------------------------------------------------------- bundle persistence (§4.4)
 
+/// Path view of a bridge's runtime state. The persistence/load logic lives in `bundle_store`
+/// (single source: atomic tmp + fsync + dir-fsync + rotation + degraded prev fallback);
+/// `persist_bundle`/`load_bundle` here are thin delegations kept for callers (CLI push, boot
+/// path) and the existing unit surface.
+///
+/// Transitional asymmetry (T3): the CLI's `bridge push` plays the server and calls
+/// `persist_bundle` here directly; the authoritative reader is `load_bundle` in `bundle_store`.
+/// T8's push-over-transport delivers bundles to the bridge process itself, retiring the CLI's
+/// direct write.
 pub struct BridgePaths {
     pub state_root: PathBuf,
 }
@@ -319,10 +262,10 @@ impl BridgePaths {
         self.state_root.join("bridges").join(name)
     }
     pub fn bundle(&self, name: &str) -> PathBuf {
-        self.dir(name).join("bundle.json")
+        self.dir(name).join(bundle_store::BUNDLE_FILE)
     }
     pub fn bundle_prev(&self, name: &str) -> PathBuf {
-        self.dir(name).join("bundle.prev.json")
+        self.dir(name).join(bundle_store::BUNDLE_PREV_FILE)
     }
     pub fn rendered(&self, name: &str) -> PathBuf {
         self.dir(name).join("rendered.argv.json")
@@ -331,33 +274,18 @@ impl BridgePaths {
         self.dir(name).join("wal")
     }
 
-    /// load the persisted bundle (boot path, §4.4 boot policy). None = never provisioned.
-    pub fn load_bundle(&self, name: &str) -> R<Option<Bundle>> {
-        let p = self.bundle(name);
-        if !p.exists() {
-            return Ok(None);
-        }
-        Ok(Some(serde_json::from_slice(&std::fs::read(p)?)?))
+    /// boot-policy load (§4.4) through the single authoritative loader in `bundle_store`:
+    /// reads `bundle.json` only; corrupt current falls back to `bundle.prev.json` with the
+    /// `degraded` marker; both corrupt ⇒ Err; missing ⇒ None.
+    pub fn load_bundle(&self, name: &str) -> R<Option<bundle_store::PersistedBundle>> {
+        bundle_store::load_bundle(&self.state_root, name)
     }
 
-    /// atomic write + rename; rotate the old copy to bundle.prev.json (§4.4)
+    /// atomic write + fsync + dir-fsync + single-level prev rotation (§4.4), delegated to
+    /// `bundle_store::persist_bundle` (same writer the CLI push uses today — transitional,
+    /// retired by T8 transport push).
     pub fn persist_bundle(&self, b: &Bundle) -> R<()> {
-        let d = self.dir(&b.bridge);
-        std::fs::create_dir_all(d.join("wal"))?;
-        let cur = self.bundle(&b.bridge);
-        if cur.exists() {
-            std::fs::copy(&cur, self.bundle_prev(&b.bridge))?;
-        }
-        let bytes = serde_json::to_vec_pretty(b)?;
-        let tmp = cur.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.flush()?;
-            f.sync_all()?; // fsync before rename (§4.4 atomic write)
-        }
-        std::fs::rename(&tmp, &cur)?;
-        Ok(())
+        bundle_store::persist_bundle(&self.state_root, b)
     }
 }
 
@@ -370,35 +298,6 @@ pub struct RunOutcome {
     pub exit_code: Option<i32>,
     pub crash_class: String,
     pub artifact_bytes: Vec<u8>,
-}
-
-/// Resolve env: `secret:<name>` references resolved ONLY from the read-only secrets dir (§4.4);
-/// a missing secret is a refusal, never an empty string.
-pub fn resolve_env(
-    env: &BTreeMap<String, String>,
-    secrets_dir: Option<&Path>,
-) -> std::result::Result<BTreeMap<String, String>, Vec<String>> {
-    let mut out = BTreeMap::new();
-    let mut missing = Vec::new();
-    for (k, v) in env {
-        if let Some(name) = v.strip_prefix("secret:") {
-            let p = secrets_dir.map(|d| d.join(name));
-            match p {
-                Some(p) if p.exists() => {
-                    let val = std::fs::read_to_string(p).unwrap_or_default();
-                    out.insert(k.clone(), val.trim_end().to_string());
-                }
-                _ => missing.push(name.to_string()),
-            }
-        } else {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    if missing.is_empty() {
-        Ok(out)
-    } else {
-        Err(missing)
-    }
 }
 
 pub fn run_bridge(
@@ -430,10 +329,15 @@ pub fn run_bridge(
         }))?,
     )?;
 
-    let env = match resolve_env(&rendered.env_refs, secrets_dir) {
-        Ok(e) => e,
-        Err(missing) => {
-            // waiting_for_secret, not a crash loop (§4.4); wire string from BridgeState
+    // §4.4 secrets single source (`secrets.rs`): resolve `secret:<name>` and `env_file:<path>`
+    // as written, enforce containment/mode/size gates, and collect the conservative scrub set
+    // (every resolved secret/env_file value; plain literals never).
+    let (env, secret_values) = match secrets::resolve_env(&rendered.env_refs, secrets_dir) {
+        Ok(pair) => pair,
+        Err(e) if e.code == "missing_secret" => {
+            // waiting_for_secret, not a crash loop (§4.4); wire string from BridgeState.
+            // `e.missing` keeps the legacy bare secret names + `env_file:<path>` entries.
+            let missing = e.missing.clone();
             let status = paths.dir(&b.bridge).join("status.json");
             std::fs::write(
                 &status,
@@ -445,11 +349,11 @@ pub fn run_bridge(
             )?;
             return Err(format!("missing_secret: {}", missing.join(",")).into());
         }
+        Err(e) => return Err(e.into()),
     };
-    // §4.4: resolved secret VALUES are scrubbed from every log record by the bridge itself,
-    // independent of the definition's [redact.*] rules. Only reference-derived env entries
-    // count (never the whole env map).
-    let secret_values = resolved_secret_values(&rendered.env_refs, &env);
+    // §4.4: resolved secret VALUES (secret: contents + EVERY env_file resolved value) are
+    // scrubbed from every log record by the bridge itself, independent of [redact.*] rules;
+    // plain literal env values never enter the set.
 
     if b.policy.start_delay_s > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(b.policy.start_delay_s));
@@ -651,6 +555,7 @@ pub fn run_bridge(
 mod tests {
     use super::*;
     use lem_proto::{ApplyPolicy, LaunchTemplate, ModelRef, Policy, RestartBackoff};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
@@ -678,6 +583,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// T3 mode gate (§4.4): secrets-dir entries must be owner-readable with group/other bits
+    /// clear (0400/0600 ok) or resolution fails closed `secret_mode`.
+    fn write_secret_file(path: &Path, content: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     /// The spec under test is data, not code (§11): the engine seed from `definitions/`
@@ -1170,7 +1083,7 @@ name = "ghost_metric"
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
-        std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
+        write_secret_file(&secrets.join("demo_key"), secret_value, 0o400);
         let received = tmp.path().join("engine-received.txt");
         b.launch.args = vec![
             "-c".into(),
@@ -1225,7 +1138,7 @@ name = "ghost_metric"
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
-        std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
+        write_secret_file(&secrets.join("demo_key"), secret_value, 0o400);
         // 3 physical lines: stdout secret line, stderr secret line, plain tail line. The short
         // sleeps make the stdout/stderr interleave deterministic: both channels are read by
         // the bridge and must be scrubbed identically, in order, never dropped.
@@ -1286,7 +1199,7 @@ name = "ghost_metric"
         let secret_value = "lem-resolved-secret-value";
         let secrets = tmp.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
-        std::fs::write(secrets.join("demo_key"), secret_value).unwrap();
+        write_secret_file(&secrets.join("demo_key"), secret_value, 0o400);
         // raw line: pre-<secret>-post + 24 A's = 4 + secret + 5 + 24; cap 16 lands inside the
         // secret's original span. After scrub it is 43 bytes -> cut at 16, 27 bytes removed.
         b.launch.args = vec![
@@ -1346,6 +1259,80 @@ name = "ghost_metric"
         out
     }
 
+    /// §4.4 T3 env_file model end-to-end through the run path: env_file keys merge into the
+    /// engine env (comment/blank skipped, first wins, trailing spaces kept verbatim), an
+    /// explicit secret: entry wins over the env_file value for the same key, and a value read
+    /// from env_file enters the conservative scrub set -> an engine-printed env_file value is
+    /// `[redacted]` in BOTH artifact and WAL with no literal anywhere in bridge state.
+    #[test]
+    fn env_file_values_resolved_into_engine_env_and_scrubbed_in_wal() {
+        let (mut b, paths, tmp) = test_bundle("/bin/sh", vec![], "envfile-leak");
+        b.bridge = "envfile-leak-test".into();
+        b.policy.heartbeat_s = 3.0;
+        set_env_ref(&mut b, "ENV_FILE_REF", "env_file:probe.env");
+        set_env_ref(&mut b, "API_KEY", "secret:demo_key");
+        let secret_value = "lem-resolved-secret-value";
+        let env_file_value = "lem-env-file-value-91c2";
+        let secrets = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        write_secret_file(&secrets.join("demo_key"), secret_value, 0o400);
+        write_secret_file(
+            &secrets.join("probe.env"),
+            "# comment skipped\n\nFILE_KEY=lem-env-file-value-91c2\nFILE_KEY=second-loses\nFILE_TRAIL=kept trailing  \nAPI_KEY=from-env-file\n",
+            0o600,
+        );
+        let received = tmp.path().join("engine-received.txt");
+        b.launch.args = vec![
+            "-c".into(),
+            format!(
+                "echo \"FILE_LINE=$FILE_KEY\"; echo \"API_LINE=$API_KEY\"; printf '%s|%s' \"$FILE_TRAIL\" \"$API_KEY\" > {}",
+                received.display()
+            ),
+        ];
+        paths.persist_bundle(&b).unwrap();
+        let o = run_bridge(&b, &paths, Some(&secrets)).unwrap();
+        assert_eq!(o.exit_code, Some(0));
+        assert_eq!(o.records, 2, "one file-secret line + one secret line");
+
+        // engine received merged env_file key, verbatim trailing spaces, first-wins, secret wins
+        let recv = std::fs::read_to_string(&received).unwrap();
+        assert_eq!(
+            recv,
+            format!("kept trailing  |{secret_value}"),
+            "env_file merge + secret-over-env_file precedence mismatch"
+        );
+        assert_eq!(b.desired["env"]["ENV_FILE_REF"], "env_file:probe.env");
+
+        // rendered argv and bundle keep references only; no state file leaks either value
+        let rendered: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.rendered("envfile-leak-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rendered["env"]["ENV_FILE_REF"], "env_file:probe.env");
+        assert_eq!(rendered["env"]["API_KEY"], "secret:demo_key");
+        let bundle: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.bundle("envfile-leak-test")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bundle["desired"]["env"]["ENV_FILE_REF"], "env_file:probe.env");
+        assert!(state_files_containing(&paths.state_root, secret_value).is_empty());
+        assert!(state_files_containing(&paths.state_root, env_file_value).is_empty());
+
+        let txt = String::from_utf8_lossy(&o.artifact_bytes).to_string();
+        let wal_file = paths.wal("envfile-leak-test").join(format!("{}.jsonl", o.run_id));
+        assert!(wal_file.exists(), "WAL file missing for env_file run");
+        let wal_txt = std::fs::read_to_string(&wal_file).unwrap();
+        for blob in [txt.as_str(), wal_txt.as_str()] {
+            assert!(!blob.contains(secret_value), "secret leaked: {blob}");
+            assert!(!blob.contains(env_file_value), "env_file value leaked: {blob}");
+        }
+        let expected = ["FILE_LINE=[redacted]", "API_LINE=[redacted]"];
+        let recs: Vec<LogRecord> = txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(), expected);
+        let wal_recs: Vec<LogRecord> = wal_txt.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wal_recs.iter().map(|r| r.raw.as_str()).collect::<Vec<_>>(), expected);
+    }
+
     #[test]
     fn bundle_persist_roundtrip_atomic_prev() {
         let (mut b, paths, tmp) = test_bundle("/bin/true", vec![], "persist");
@@ -1363,8 +1350,9 @@ name = "ghost_metric"
             "bundle.prev.json must be byte-identical to the previous bundle.json"
         );
         let loaded = paths.load_bundle("persist-test").unwrap().unwrap();
-        assert_eq!(loaded.desired["env"]["LEM_UNIT_KEEPALIVE"], serde_json::json!("1"));
-        assert_eq!(loaded, b, "persisted bundle roundtrips exactly");
+        assert!(!loaded.degraded && loaded.degraded_marker().is_none());
+        assert_eq!(loaded.bundle.desired["env"]["LEM_UNIT_KEEPALIVE"], serde_json::json!("1"));
+        assert_eq!(loaded.bundle, b, "persisted bundle roundtrips exactly");
         assert_eq!(paths.load_bundle("ghost").unwrap().map(|_| ()), None);
 
         // atomic rename leaves no .tmp residue anywhere under bridge-state

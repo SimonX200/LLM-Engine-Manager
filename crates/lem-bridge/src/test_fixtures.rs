@@ -8,6 +8,36 @@
 use crate::validate::{validate_bundle, PolicyLimits, ValidationReport};
 use lem_proto::{ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
 use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT_FIXTURE_TMP: AtomicU32 = AtomicU32::new(0);
+
+/// RAII temp-dir guard shared by the T3 unit modules (`bundle_store`, `secrets`). Never a git
+/// repo — runtime state directories are plain filesystem dirs (bridges never write git, §4.7).
+pub struct TempDir {
+    path: PathBuf,
+}
+impl TempDir {
+    pub fn new(tag: &str) -> Self {
+        let n = NEXT_FIXTURE_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lem-br-fixture-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir { path }
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 pub fn valid_bundle() -> Bundle {
     Bundle {

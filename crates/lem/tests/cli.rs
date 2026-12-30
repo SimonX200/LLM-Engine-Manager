@@ -1644,3 +1644,466 @@ fn slug_cases_fixture_cli_parity() {
     assert_eq!(accepts + rejects, text.lines().filter(|l| !l.trim().is_empty()).count());
     assert_store_clean(&store);
 }
+
+// ---------------------------------------------------------------------------------------------
+// P2/T3 integration: atomic bundle persistence + full §4.4 secret model through the real CLI
+// binary AND the bridge's authoritative bundle_store/secrets library surface.
+// ---------------------------------------------------------------------------------------------
+
+fn run_owned(args: &[String]) -> Output {
+    Command::new(lem_bin())
+        .args(args)
+        .output()
+        .expect("spawn lem binary")
+}
+
+fn seed_demo_store(tmp: &TempDir) -> (PathBuf, String) {
+    let store = init_store(tmp);
+    let store_s = store.to_str().unwrap().to_string();
+    let def_src = tmp.path().join("demo-def-src");
+    std::fs::create_dir_all(&def_src).unwrap();
+    std::fs::write(
+        def_src.join("definition.toml"),
+        "[id]\nname = \"demo-def\"\nversion = 1\n\n[capabilities]\nsupports_load = true\n",
+    )
+    .unwrap();
+    std::fs::write(def_src.join("extract.toml"), "[level.default]\nregex = 'x'\n").unwrap();
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        &store_s,
+        "--from",
+        def_src.to_str().unwrap(),
+        "--reason",
+        "seed definition",
+    ]);
+    assert!(
+        seed.status.success(),
+        "seed definition failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    (store, store_s)
+}
+
+fn cli_new_sh_bridge(
+    store_s: &str,
+    bridge: &str,
+    script: &str,
+    envs: &[(&str, &str)],
+) -> Output {
+    let mut args: Vec<String> = vec![
+        "bridge".into(),
+        "new".into(),
+        "--store".into(),
+        store_s.into(),
+        "--bridge".into(),
+        bridge.into(),
+        "--definition".into(),
+        "demo-def".into(),
+        "--model".into(),
+        "none".into(),
+        "--exe".into(),
+        "/bin/sh".into(),
+        "--cwd".into(),
+        "/".into(),
+        "--heartbeat".into(),
+        "3.0".into(),
+        "--argv".into(),
+        "-c".into(),
+        "--argv".into(),
+        script.into(),
+    ];
+    for (k, v) in envs {
+        args.push("--env".into());
+        args.push(format!("{k}={v}"));
+    }
+    run_owned(&args)
+}
+
+fn cli_push_bridge(store_s: &str, state_s: &str, bridge: &str) -> Output {
+    run(&[
+        "bridge",
+        "push",
+        "--store",
+        store_s,
+        "--state",
+        state_s,
+        "--bridge",
+        bridge,
+    ])
+}
+
+fn cli_run_bridge(state_s: &str, bridge: &str) -> Output {
+    run(&[
+        "bridge",
+        "run",
+        "--state",
+        state_s,
+        "--bridge",
+        bridge,
+    ])
+}
+
+fn write_mode_file(path: &Path, content: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn state_files_containing_excluding(dir: &Path, needle: &str, skip: &Path) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let skip_abs = skip.to_path_buf();
+    while let Some(d) = stack.pop() {
+        if d == skip_abs {
+            continue;
+        }
+        let rd = std::fs::read_dir(&d).unwrap_or_else(|e| panic!("read_dir {d:?}: {e}"));
+        for entry in rd {
+            let entry = entry.unwrap_or_else(|e| panic!("read_dir entry in {d:?}: {e}"));
+            let p = entry.path();
+            if p == skip_abs {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}"));
+                if String::from_utf8_lossy(&bytes).contains(needle) {
+                    hits.push(p);
+                }
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn cli_push_bundle_loads_via_bundle_store_and_corrupt_current_degrades_from_prev() {
+    let tmp = TempDir::new("t3-push-load");
+    let (_store, store_s) = seed_demo_store(&tmp);
+    let state = tmp.path().join("state");
+    let state_s = state.to_str().unwrap();
+
+    let created = cli_new_sh_bridge(&store_s, "push-load", "echo hello", &[]);
+    assert!(
+        created.status.success(),
+        "bridge new push-load failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let pushed1 = cli_push_bridge(&store_s, state_s, "push-load");
+    assert!(
+        pushed1.status.success(),
+        "bridge push 1 failed: {}",
+        String::from_utf8_lossy(&pushed1.stderr)
+    );
+    let rec1 = parse_single_record(&pushed1.stdout);
+    let sha1 = rec1["bundle_sha256"].as_str().unwrap().to_string();
+    let first_bundle_bytes =
+        std::fs::read(state.join("bridges/push-load/bundle.json")).unwrap();
+
+    // CLI-written bundle.json loads through the bridge's authoritative loader with equal sha
+    assert!(
+        !state.join(".git").exists(),
+        "CLI bridge push writes bridge-state plain dirs, never a git repo (§4.7)"
+    );
+    let loaded = lem_bridge::bundle_store::load_bundle(&state, "push-load")
+        .unwrap()
+        .expect("CLI push must produce a loadable bundle");
+    assert!(!loaded.degraded && loaded.degraded_marker().is_none());
+    assert_eq!(loaded.bundle.content_sha256(), sha1);
+    assert_eq!(rec1["bundle_sha256"], json!(loaded.bundle.content_sha256()));
+
+    // second push rotates the exact previous bytes into bundle.prev.json
+    let set_env = run(&[
+        "bridge",
+        "set",
+        "--store",
+        &store_s,
+        "--bridge",
+        "push-load",
+        "--env",
+        "UNIT_KEEPALIVE=1",
+        "--reason",
+        "T3 integration env edit",
+    ]);
+    assert!(
+        set_env.status.success(),
+        "bridge set failed: {}",
+        String::from_utf8_lossy(&set_env.stderr)
+    );
+    let pushed2 = cli_push_bridge(&store_s, state_s, "push-load");
+    assert!(
+        pushed2.status.success(),
+        "bridge push 2 failed: {}",
+        String::from_utf8_lossy(&pushed2.stderr)
+    );
+    let rec2 = parse_single_record(&pushed2.stdout);
+    let sha2 = rec2["bundle_sha256"].as_str().unwrap().to_string();
+    assert_ne!(sha1, sha2, "changed desired config must change the bundle sha");
+    assert_eq!(
+        std::fs::read(state.join("bridges/push-load/bundle.prev.json")).unwrap(),
+        first_bundle_bytes,
+        "prev rotation must preserve the previous bundle bytes exactly (incl. sha)"
+    );
+    let loaded2 = lem_bridge::bundle_store::load_bundle(&state, "push-load")
+        .unwrap()
+        .unwrap();
+    assert!(!loaded2.degraded);
+    assert_eq!(loaded2.bundle.content_sha256(), sha2);
+
+    // corrupt the canonical bundle.json: loader degrades to prev with the explicit marker
+    std::fs::write(
+        state.join("bridges/push-load/bundle.json"),
+        b"{\"bridge\": \"truncated half-write",
+    )
+    .unwrap();
+    let degraded = lem_bridge::bundle_store::load_bundle(&state, "push-load")
+        .unwrap()
+        .expect("corrupt current with valid prev must return degraded Some");
+    assert!(degraded.degraded, "degraded marker must be set");
+    assert_eq!(
+        degraded.degraded_marker(),
+        Some("degraded: using previous bundle")
+    );
+    assert_eq!(degraded.degraded_marker(), Some(lem_bridge::bundle_store::DEGRADED_MARKER));
+    assert_eq!(
+        degraded.bundle.content_sha256(),
+        sha1,
+        "degraded fallback bundle is the previous on-disk copy"
+    );
+
+    // the CLI boot path itself uses the degraded previous bundle and reports the marker
+    let ran = cli_run_bridge(state_s, "push-load");
+    assert!(
+        ran.status.success(),
+        "degraded CLI run failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let run_rec = parse_single_record(&ran.stdout);
+    assert_eq!(run_rec["bundle_degraded"], json!(true));
+    assert_eq!(
+        run_rec["bundle_degraded_marker"],
+        json!("degraded: using previous bundle")
+    );
+    assert_eq!(run_rec["bundle_sha256"], json!(sha1));
+    assert_eq!(run_rec["records"], json!(1));
+    let run_id = run_rec["run_id"].as_str().unwrap();
+    let wal_file = Path::new(run_rec["wal"].as_str().unwrap()).join(format!("{run_id}.jsonl"));
+    let recs: Vec<serde_json::Value> = std::fs::read_to_string(&wal_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs[0]["raw"], json!("hello"));
+    assert_eq!(recs[0]["definition_rev"], degraded.bundle.definition_rev);
+
+    // both copies corrupt => distinct Err naming both; missing bridge => None
+    std::fs::write(
+        state.join("bridges/push-load/bundle.prev.json"),
+        b"also not json",
+    )
+    .unwrap();
+    let err = lem_bridge::bundle_store::load_bundle(&state, "push-load")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bundle.json corrupt") && err.contains("bundle.prev.json also corrupt"),
+        "both-corrupt must be a distinct Err naming both copies: {err}"
+    );
+    assert!(lem_bridge::bundle_store::load_bundle(&state, "never-pushed")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn cli_bridge_run_enforces_secret_mode_and_resolves_env_file_with_precedence_and_scrub() {
+    let tmp = TempDir::new("t3-secrets-cli");
+    let (_store, store_s) = seed_demo_store(&tmp);
+    let state = tmp.path().join("state");
+    let state_s = state.to_str().unwrap();
+    let secrets = state.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+
+    let secret_value = "lem-cli-resolved-secret-value";
+    let env_file_value = "lem-cli-envfile-secret-value-77aa";
+    let marker = tmp.path().join("spawn-marker");
+    let received = tmp.path().join("received.txt");
+
+    // secret starts at 0644 -> the mode gate must fail closed with secret_mode and no spawn
+    write_mode_file(&secrets.join("demo_key"), secret_value, 0o644);
+    write_mode_file(
+        &secrets.join("probe.env"),
+        "# comment line ignored\n\nFILE_KEY=lem-cli-envfile-secret-value-77aa\nFILE_KEY=second-value-loses\nFILE_TRAIL=kept trailing  \nAPI_KEY=from-env-file\n",
+        0o600,
+    );
+    let script = format!(
+        "touch {}; printf 'API=[%s]\\nFILE=[%s]\\nTRAIL=[%s]\\nPLAIN=[%s]\\n' \"$API_KEY\" \"$FILE_KEY\" \"$FILE_TRAIL\" \"$PLAIN\" > {}; echo \"FILE_LINE=$FILE_KEY\"; echo \"API_LINE=$API_KEY\"; echo \"PLAIN_LINE=$PLAIN\"",
+        marker.display(),
+        received.display()
+    );
+    let created = cli_new_sh_bridge(
+        &store_s,
+        "sec-gate",
+        &script,
+        &[
+            ("API_KEY", "secret:demo_key"),
+            ("ENV_FILE_REF", "env_file:probe.env"),
+            ("PLAIN", "literal"),
+        ],
+    );
+    assert!(
+        created.status.success(),
+        "bridge new sec-gate failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let pushed = cli_push_bridge(&store_s, state_s, "sec-gate");
+    assert!(
+        pushed.status.success(),
+        "bridge push sec-gate failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+
+    let refused = cli_run_bridge(state_s, "sec-gate");
+    assert!(
+        !refused.status.success(),
+        "0644 secret file must be refused (secret_mode)"
+    );
+    assert_eq!(refused.status.code(), Some(1), "fail-closed internal exit");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("secret_mode"), "stderr must carry secret_mode: {stderr:?}");
+    assert!(stderr.contains("0644") || stderr.contains("mode"), "{stderr:?}");
+    assert!(!marker.exists(), "engine must never spawn when the secret mode gate fails");
+    assert!(
+        refused.stdout.is_empty(),
+        "no stdout ok record on refused run: {}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+
+    // 0400 (required-read only, group/other clear) passes; env_file resolves and merges keys
+    write_mode_file(&secrets.join("demo_key"), secret_value, 0o400);
+    let ran = cli_run_bridge(state_s, "sec-gate");
+    assert!(
+        ran.status.success(),
+        "valid-mode run failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let run_rec = parse_single_record(&ran.stdout);
+    assert_eq!(run_rec["exit_code"], json!(0));
+    assert_eq!(run_rec["records"], json!(3), "FILE_LINE + API_LINE + PLAIN_LINE");
+    assert_eq!(run_rec["bundle_degraded"], json!(false));
+    assert!(marker.exists(), "engine spawned only after the mode gate passed");
+
+    // engine env: env_file keys merged, first wins, trailing spaces preserved,
+    // explicit secret: wins over env_file API_KEY=from-env-file, plain literal passes through
+    let recv = std::fs::read_to_string(&received).unwrap();
+    assert_eq!(
+        recv,
+        format!(
+            "API=[{secret_value}]\nFILE=[{env_file_value}]\nTRAIL=[kept trailing  ]\nPLAIN=[literal]\n"
+        ),
+        "resolved engine env mismatch (precedence/verbatim rules)"
+    );
+
+    // rendered argv + bundle retain references only; no state file leaks either value
+    let bundle: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join("bridges/sec-gate/bundle.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bundle["desired"]["env"]["API_KEY"], json!("secret:demo_key"));
+    assert_eq!(bundle["desired"]["env"]["ENV_FILE_REF"], json!("env_file:probe.env"));
+    let rendered: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join("bridges/sec-gate/rendered.argv.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rendered["env"]["API_KEY"], json!("secret:demo_key"));
+    assert_eq!(rendered["env"]["ENV_FILE_REF"], json!("env_file:probe.env"));
+    for needle in [secret_value, env_file_value] {
+        let leaked = state_files_containing_excluding(&state, needle, &secrets);
+        assert!(
+            leaked.is_empty(),
+            "resolved secret/env_file value leaked into bridge state: {leaked:?}"
+        );
+    }
+
+    // conservative scrub set: env_file value printed by the engine is [redacted] in WAL;
+    // plain literal value stays verbatim (never in the scrub set)
+    let run_id = run_rec["run_id"].as_str().unwrap();
+    let wal_file = Path::new(run_rec["wal"].as_str().unwrap()).join(format!("{run_id}.jsonl"));
+    let wal_txt = std::fs::read_to_string(&wal_file).unwrap();
+    assert!(!wal_txt.contains(secret_value), "WAL leaked secret: {wal_txt}");
+    assert!(!wal_txt.contains(env_file_value), "WAL leaked env_file value: {wal_txt}");
+    let wal_recs: Vec<serde_json::Value> = wal_txt
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let expected = ["FILE_LINE=[redacted]", "API_LINE=[redacted]", "PLAIN_LINE=literal"];
+    assert_eq!(
+        wal_recs.iter().map(|r| r["raw"].as_str().unwrap()).collect::<Vec<_>>(),
+        expected,
+        "env_file value must be scrubbed; plain literal must remain unscrubbed"
+    );
+}
+
+#[test]
+fn cli_bridge_run_refuses_symlink_escape_dotdot_secret_and_env_file_traversal() {
+    let tmp = TempDir::new("t3-escape-cli");
+    let (_store, store_s) = seed_demo_store(&tmp);
+    let state = tmp.path().join("state");
+    let state_s = state.to_str().unwrap();
+    let secrets = state.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    write_mode_file(&secrets.join("ok_key"), "ok", 0o400);
+    let marker = tmp.path().join("escape-spawn-marker");
+
+    let script = format!("touch {}; echo escaped", marker.display());
+
+    // `..` secret reference refused with secret_escape before any spawn
+    let dot = cli_new_sh_bridge(
+        &store_s,
+        "escape-dot",
+        &script,
+        &[("S", "secret:../outside_secret")],
+    );
+    assert!(dot.status.success(), "{}", String::from_utf8_lossy(&dot.stderr));
+    assert!(cli_push_bridge(&store_s, state_s, "escape-dot").status.success());
+    let refused = cli_run_bridge(state_s, "escape-dot");
+    assert!(!refused.status.success(), "secret:../.. must be refused");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("secret_escape"), "expected secret_escape: {stderr:?}");
+    assert!(!marker.exists(), "engine spawned despite .. secret ref refusal");
+
+    // `..` env_file traversal refused with env_file_escape
+    let env_dot = cli_new_sh_bridge(
+        &store_s,
+        "escape-env",
+        &script,
+        &[("E", "env_file:../outside.env")],
+    );
+    assert!(env_dot.status.success(), "{}", String::from_utf8_lossy(&env_dot.stderr));
+    assert!(cli_push_bridge(&store_s, state_s, "escape-env").status.success());
+    let refused = cli_run_bridge(state_s, "escape-env");
+    assert!(!refused.status.success(), "env_file:../.. must be refused");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("env_file_escape"), "expected env_file_escape: {stderr:?}");
+    assert!(!marker.exists(), "engine spawned despite env_file traversal refusal");
+
+    // symlink escape (`ln -s /etc/passwd`) inside the secrets dir is refused
+    std::os::unix::fs::symlink("/etc/passwd", secrets.join("escape_link")).unwrap();
+    let link = cli_new_sh_bridge(
+        &store_s,
+        "escape-link",
+        &script,
+        &[("L", "secret:escape_link")],
+    );
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    assert!(cli_push_bridge(&store_s, state_s, "escape-link").status.success());
+    let refused = cli_run_bridge(state_s, "escape-link");
+    assert!(!refused.status.success(), "symlink-escape secret entry must be refused");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("secret_escape"), "expected secret_escape: {stderr:?}");
+    assert!(stderr.contains("escapes") || stderr.contains("symlink"), "{stderr:?}");
+    assert!(!marker.exists(), "engine spawned despite symlink escape refusal");
+}

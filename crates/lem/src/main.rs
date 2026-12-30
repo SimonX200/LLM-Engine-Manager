@@ -534,6 +534,13 @@ fn toml_ulimit_pairs(v: Option<&toml::Value>) -> Vec<(String, String)> {
 /// server-side build: desired + definition → bundle v2 (§4.4). In M0 the CLI plays the
 /// server: this fn is the only writer of the bridge's bundle.json.
 ///
+/// Transitional asymmetry (T3, mirrored in `crates/lem-bridge/src/bundle_store.rs`): `bridge
+/// push` writes the bridge-state cache directly through `BridgePaths::persist_bundle`, which
+/// delegates to the bridge's authoritative atomic writer (`lem_bridge::bundle_store::
+/// persist_bundle` — tmp + fsync + prev rotation + dir-fsync); the authoritative reader is the
+/// bridge's `bundle_store::load_bundle`. T8's push-over-transport delivers bundles to the bridge
+/// process itself and retires this CLI-side direct write; the on-disk shape stays identical.
+///
 /// Launch templates stay RAW (`{{ cfg.* }}` etc are carried verbatim; rendering is bridge-side
 /// `lem-bridge::render`). Because the seed definition carries no `[launch]` yet, template values
 /// fall back to the concrete desired launch values as literal templates. T2 retired the
@@ -697,6 +704,11 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     })
 }
 
+// Transitional CLI write (T3): `bridge push` plays the server and directly persists the
+// bridge-state cache via `BridgePaths::persist_bundle` (the same atomic writer + prev
+// rotation as `lem_bridge::bundle_store`). The bridge's boot loader tolerates the on-disk
+// file identically (`load_bundle` reads `bundle.json` only, degraded fallback to prev). T8's
+// push-over-transport moves delivery into the bridge process and removes this direct write.
 fn c_bridge_push(a: &[String]) -> R<()> {
     let store = open_store(a)?;
     let bridge = opt(a, "--bridge").ok_or_else(|| CliFail::new("usage", "usage: --bridge"))?;
@@ -721,12 +733,17 @@ fn c_bridge_run(a: &[String]) -> R<()> {
     let paths = BridgePaths {
         state_root: state.clone(),
     };
-    // BOOT PATH (§4.4): load the PERSISTED bundle — never the store — so an offline bridge
-    // starts its engine exactly like an online one. `--online` adds the server half
-    // (artifact publish + run-record commit).
-    let bundle = paths
+    // BOOT PATH (§4.4): load the PERSISTED bundle through the single authoritative loader
+    // (`lem_bridge::bundle_store::load_bundle`) — never the store — so an offline bridge starts
+    // its engine exactly like an online one. Corrupt current + valid prev degrades explicitly
+    // with the "degraded: using previous bundle" marker; both corrupt ⇒ Err; missing ⇒ None.
+    // `--online` adds the server half (artifact publish + run-record commit).
+    let loaded = paths
         .load_bundle(&bridge)?
         .ok_or("no persisted bundle: `lem bridge push` first (§4.4)")?;
+    let bundle_degraded = loaded.degraded;
+    let degraded_marker = loaded.degraded_marker().map(str::to_string);
+    let bundle = loaded.bundle;
     let secrets = opt(a, "--secrets")
         .map(PathBuf::from)
         .unwrap_or_else(|| state.join("secrets"));
@@ -748,7 +765,11 @@ fn c_bridge_run(a: &[String]) -> R<()> {
         "exit_code": outcome.exit_code, "crash_class": outcome.crash_class,
         "online": online, "wal": paths.wal(&bridge).display().to_string(),
         "bundle_sha256": bundle.content_sha256(),
+        "bundle_degraded": bundle_degraded,
     });
+    if let Some(marker) = degraded_marker {
+        out["bundle_degraded_marker"] = serde_json::Value::String(marker);
+    }
     if online {
         let msg = format!(
             "run {}: exit {:?} ({} records)",

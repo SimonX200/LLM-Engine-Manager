@@ -65,9 +65,9 @@ assert not bad, f"failing test harnesses: {bad}"
 # 4 Doc-tests rows). Update when adding tests deliberately; drift fails loudly naming the harness.
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
-    "cli": 13,          # crates/lem/tests/cli.rs (+1 T2 slug-cases fixture parity)
+    "cli": 16,          # crates/lem/tests/cli.rs (13 T2 + 3 T3: push/load degraded, secret mode/env_file, escape refusals)
     "mcp": 6,           # crates/lem/tests/mcp.rs
-    "lem_bridge": 36,   # crates/lem-bridge/src/lib.rs (14 base + 11 render T2 + 11 validate T2)
+    "lem_bridge": 55,   # crates/lem-bridge/src/lib.rs (15 base incl 1 T3 env_file run + 11 render T2 + 11 validate T2 + 7 bundle_store T3 + 11 secrets T3)
     "lem_proto": 14,    # crates/lem-proto/src/lib.rs (15th test is the deliberate W1 ignored probe)
     "lem_registry": 9,  # crates/lem-registry/src/lib.rs
     "lem_store": 14,    # crates/lem-store/src/lib.rs
@@ -115,7 +115,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 95 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 117 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
@@ -948,6 +948,7 @@ ok "M0 §4.5 multiplicity + §5.3: qwen4-eval-b own open/close/engine_id/meta/tr
 
 echo "== 5b. §4.4 secret values printed by the engine (stdout+stderr) are scrubbed by the bridge itself =="
 PLANTED_SECRET='lem-planted-secret-probe-7f3a'
+PLANTED_FILE_SECRET='lem-envfile-secret-probe-5d8a'
 # Snapshot repo-root file CONTENT (sha256 digest, not mtime/size) outside runtime roots BEFORE
 # the secret checks: anything created or content-modified under the engine's cwd (repo root)
 # during the check is scanned for the planted secret afterwards; unchanged source files (which
@@ -960,13 +961,22 @@ fi
 if ! mkdir -p bridge-state/secrets; then die "mkdir bridge-state/secrets"; fi
 if ! printf '%s' "$PLANTED_SECRET" > bridge-state/secrets/print_probe_key; then die "write secrets/print_probe_key"; fi
 if ! chmod 400 bridge-state/secrets/print_probe_key; then die "chmod secrets/print_probe_key"; fi
+# env_file source (§4.4): read-only 0600 file in the secrets root; comment line + one planted
+# KEY=VALUE merged into the engine env. Its value is DISTINCT from the secret: value so the
+# [redacted] assertion proves env_file-derived values independently enter the conservative
+# scrub set (not merely because the same literal was already a secret).
+if ! printf '# env_file probe comment (ignored)\nPRINT_EXTRA_ENV=%s\n' "$PLANTED_FILE_SECRET" > bridge-state/secrets/print_probe_env; then
+  die "write secrets/print_probe_env"
+fi
+if ! chmod 600 bridge-state/secrets/print_probe_env; then die "chmod secrets/print_probe_env"; fi
 
-# secret-print-f: known 3-line script exercising BOTH channels: stdout secret, stderr secret,
-# plain tail. Short sleeps keep stdout/stderr interleave deterministic and below heartbeat 3.0.
+# secret-print-f: known 4-line script exercising BOTH channels plus the env_file-merged key:
+# stdout secret, stderr secret, env_file value, plain tail. Short sleeps keep stdout/stderr
+# interleave deterministic and below heartbeat 3.0.
 if ! $LEM bridge new --store store --bridge secret-print-f --definition strata --model none \
       --exe /bin/sh --cwd "$PWD" \
-      --argv -c --argv 'echo "STDOUT_KEY=$API_KEY"; sleep 0.2; echo "STDERR_KEY=$API_KEY" 1>&2; sleep 0.2; echo "tail ok"' \
-      --env API_KEY=secret:print_probe_key --heartbeat 3.0 >/dev/null; then
+      --argv -c --argv 'echo "STDOUT_KEY=$API_KEY"; sleep 0.2; echo "STDERR_KEY=$API_KEY" 1>&2; sleep 0.2; echo "FILE_KEY=$PRINT_EXTRA_ENV"; sleep 0.2; echo "tail ok"' \
+      --env API_KEY=secret:print_probe_key --env ENV_FILE_REF=env_file:print_probe_env --heartbeat 3.0 >/dev/null; then
   die "secret-print bridge new"
 fi
 if ! $LEM bridge push --store store --state bridge-state --bridge secret-print-f >/dev/null; then
@@ -1006,31 +1016,44 @@ ROOT_AFTER="$WORK/root-after.sha256"
 if ! find . -path ./.git -prune -o -path ./target -prune -o -path ./store -prune -o -path ./artifacts -prune -o -path ./bridge-state -prune -o -type f -exec sha256sum {} + | sort > "$ROOT_AFTER"; then
   die "sha256 manifest of repo root file contents after secret check"
 fi
-if ! python3 - "$PLANTED_SECRET" "$WORK/run-secret.json" "$F_SP" \
+if ! python3 - "$PLANTED_SECRET" "$PLANTED_FILE_SECRET" "$WORK/run-secret.json" "$F_SP" \
     "$WORK/run-secret-cap.json" "$F_SPC" "$WORK" "$ROOT_BEFORE" "$ROOT_AFTER" <<'EOF'
 import json, os, re, shutil, subprocess, sys
-needle, run_json, artifact, cap_json, cap_artifact, work, root_before, root_after = sys.argv[1:9]
+needle, file_needle, run_json, artifact, cap_json, cap_artifact, work, root_before, root_after = sys.argv[1:10]
 needle_bytes = needle.encode()
 prefix_bytes = needle[:12].encode()  # catches truncated/partial secret leaks too
+file_needle_bytes = file_needle.encode()
+file_prefix_bytes = file_needle[:12].encode()
+def leaks(data):
+    return (
+        needle_bytes in data or prefix_bytes in data
+        or file_needle_bytes in data or file_prefix_bytes in data
+    )
 
 run = json.load(open(run_json, encoding="utf-8"))
-assert run["records"] == 3, f"secret-print run records = {run['records']}, expected exact 3"
+assert run["records"] == 4, f"secret-print run records = {run['records']}, expected exact 4"
 recs = [json.loads(l) for l in open(artifact, encoding="utf-8") if l.strip()]
-assert len(recs) == 3, f"secret-print artifact records = {len(recs)}, expected exact 3"
-expected = ["STDOUT_KEY=[redacted]", "STDERR_KEY=[redacted]", "tail ok"]
+assert len(recs) == 4, f"secret-print artifact records = {len(recs)}, expected exact 4"
+expected = [
+    "STDOUT_KEY=[redacted]",
+    "STDERR_KEY=[redacted]",
+    "FILE_KEY=[redacted]",  # env_file-resolved value enters the conservative scrub set
+    "tail ok",
+]
 assert [r["raw"] for r in recs] == expected, (
-    f"stdout+stderr secret lines must be preserved in order and scrubbed: {[r['raw'] for r in recs]}"
+    f"stdout+stderr secret + env_file lines must be preserved in order and scrubbed: {[r['raw'] for r in recs]}"
 )
 assert "STDOUT_KEY=[redacted]" in recs[0]["raw"] and "STDERR_KEY=[redacted]" in recs[1]["raw"]
+assert recs[2]["raw"] == "FILE_KEY=[redacted]"
 blob = json.dumps(recs, ensure_ascii=False)
-assert needle not in blob, f"artifact record leaked planted secret: {blob}"
+assert needle not in blob and file_needle not in blob, f"artifact record leaked planted secret/env_file value: {blob}"
 wal = os.path.join(run["wal"], run["run_id"] + ".jsonl")
 assert os.path.isfile(wal), f"secret-print WAL missing: {wal}"
 wal_recs = [json.loads(l) for l in open(wal, encoding="utf-8") if l.strip()]
-assert len(wal_recs) == 3, f"WAL records = {len(wal_recs)}, expected 3"
+assert len(wal_recs) == 4, f"WAL records = {len(wal_recs)}, expected 4"
 assert [r["raw"] for r in wal_recs] == expected, f"WAL raws differ from artifact: {[r['raw'] for r in wal_recs]}"
 wal_txt = open(wal, encoding="utf-8", errors="replace").read()
-assert needle not in wal_txt and needle[:12] not in wal_txt, f"WAL leaked planted secret: {wal_txt}"
+assert not leaks(wal_txt.encode()), f"WAL leaked planted secret/env_file value/prefix: {wal_txt}"
 
 cap_run = json.load(open(cap_json, encoding="utf-8"))
 assert cap_run["records"] == 1, f"secret-cap run records = {cap_run['records']}, expected 1"
@@ -1077,7 +1100,7 @@ def scan_bytes(p):
     except OSError as e:
         errors.append(f"unreadable {p}: {e}")
         return
-    if needle_bytes in data or prefix_bytes in data:
+    if leaks(data):
         hits.append(p)
 
 def on_walk_error(e):
@@ -1110,7 +1133,7 @@ for p in changed_root:
     scan_bytes(p)
 
 assert not errors, f"leak scan failed closed on read/walk errors: {errors[:5]} (total {len(errors)})"
-assert not hits, f"planted secret (or its 12-char prefix) leaked into state/root/work files: {hits}"
+assert not hits, f"planted secret/env_file value (or its 12-char prefix) leaked into state/root/work files: {hits}"
 
 def scan_git_history(repo):
     g = subprocess.run(["git", "-C", repo, "log", "-p", "--all"], capture_output=True)
@@ -1121,8 +1144,8 @@ def scan_git_history(repo):
 # textual diff, so compressed objects cannot hide the literal.
 real_head_before = subprocess.check_output(["git", "-C", "store", "rev-parse", "HEAD"]).decode().strip()
 real_hist = scan_git_history("store")
-assert needle_bytes not in real_hist and prefix_bytes not in real_hist, (
-    "planted secret literal/prefix appears in git history (git log -p --all)"
+assert not leaks(real_hist), (
+    "planted secret/env_file literal/prefix appears in git history (git log -p --all)"
 )
 
 # Active negative control: prove the history guard actually bites when the secret DID enter git
@@ -1135,7 +1158,7 @@ assert not os.path.exists(ctrl), f"control copy path already exists: {ctrl}"
 shutil.copytree("store", ctrl)
 probe_rel = "leak-probe-negative-control.txt"
 with open(os.path.join(ctrl, probe_rel), "wb") as fh:
-    fh.write(needle_bytes + b"\n")
+    fh.write(needle_bytes + b"\n" + file_needle_bytes + b"\n")
 
 def ctrl_git(args):
     r = subprocess.run(["git", "-C", ctrl] + args, capture_output=True)
@@ -1148,8 +1171,8 @@ ctrl_git(["revert", "--no-edit", "HEAD"])
 assert not os.path.exists(os.path.join(ctrl, probe_rel)), "control revert did not remove planted file"
 assert ctrl_git(["status", "--porcelain"]).decode().strip() == "", "control store dirty after revert"
 ctrl_hist = scan_git_history(ctrl)
-assert needle_bytes in ctrl_hist and prefix_bytes in ctrl_hist, (
-    "negative control FAILED: git log -p --all did NOT detect the planted secret after "
+assert needle_bytes in ctrl_hist and prefix_bytes in ctrl_hist and file_needle_bytes in ctrl_hist and file_prefix_bytes in ctrl_hist, (
+    "negative control FAILED: git log -p --all did NOT detect the planted secret/env_file value after "
     "commit+revert; the history guard would be vacuous"
 )
 shutil.rmtree(ctrl)
@@ -1161,20 +1184,21 @@ assert subprocess.check_output(["git", "-C", "store", "status", "--porcelain"]).
     "real acceptance store dirty after negative control"
 )
 real_hist_after = scan_git_history("store")
-assert needle_bytes not in real_hist_after and prefix_bytes not in real_hist_after, (
+assert not leaks(real_hist_after), (
     "real acceptance store history polluted by negative control"
 )
 print(
-    f"secret scrub: stdout+stderr bridge {len(recs)} records == {expected}; cap bridge 1 record raw {raw!r} "
-    f"(no secret prefix, markers intact); 0 leaks in store/ artifacts/ bridge-state/ + {len(changed_root)} content-changed root files "
+    f"secret scrub: stdout+stderr+env_file bridge {len(recs)} records == {expected} "
+    f"(env_file value independently [redacted], plain tail intact); cap bridge 1 record raw {raw!r} "
+    f"(no secret prefix, markers intact); 0 leaks of secret OR env_file value in store/ artifacts/ bridge-state/ + {len(changed_root)} content-changed root files "
     f"(sha256 manifest compare) + work; 0 symlinks under scanned roots; "
     f"git log -p --all clean on real store (HEAD {real_head_before[:16]} unchanged); "
-    f"negative control on WORK store copy DETECTED planted secret after commit+revert (copy deleted); "
+    f"negative control on WORK store copy DETECTED planted secret+env_file value after commit+revert (copy deleted); "
     f"read/walk errors 0"
 )
 EOF
 then die "secret-scrub leak guard"; fi
-ok "M0 §4.4: engine-printed secret scrubbed from BOTH stdout+stderr to [redacted] — exact 3 records, raws preserved in order; max_line_bytes cut-through-secret leaks no prefix and keeps markers; content-hash (sha256) root manifest, symlink fail-closed scan, active git log -p --all negative control on WORK store copy (real store pristine/HEAD unchanged) find 0 leaks in store/ artifacts/ bridge-state/ root/work"
+ok "M0 §4.4: engine-printed secret scrubbed from BOTH stdout+stderr to [redacted] AND env_file-resolved value independently to [redacted] — exact 4 records, raws preserved in order; max_line_bytes cut-through-secret leaks no prefix and keeps markers; content-hash (sha256) root manifest, symlink fail-closed scan, active git log -p --all negative control on WORK store copy (real store pristine/HEAD unchanged) find 0 leaks of secret/env_file value in store/ artifacts/ bridge-state/ root/work"
 
 echo "== 6. kill the server: bridge boots from the persisted bundle alone (§17.4) =="
 wal_dir="bridge-state/bridges/qwen4-eval-a/wal"
