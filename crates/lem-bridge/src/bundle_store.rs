@@ -92,7 +92,32 @@ fn tmp_name(prefix_base: &str) -> String {
     )
 }
 
+// T4 W6: invocation counter for the component guard, THREAD-LOCAL under cfg(test) — the
+// internal drill pins that `persist_bundle` runs the guard BEFORE the lock AND AFTER it
+// (guard-after-lock). Each test runs on its own thread, so the count can never be polluted
+// by a concurrent test. Production builds compile the seam out entirely.
+// (`//` not `///`: doc comments on a macro invocation warn as unused.)
+#[cfg(test)]
+thread_local! {
+    static GUARD_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The component guard with its cfg(test) counter seam — the ONLY call path persist_bundle
+/// uses (load_bundle calls `checked_bridge_dir` directly; it guards, it does not rename).
+fn bridge_dir_guard(state_dir: &Path, name: &str) -> R<PathBuf> {
+    #[cfg(test)]
+    GUARD_CALLS.with(|c| c.set(c.get() + 1));
+    checked_bridge_dir(state_dir, name)
+}
+
 /// §4.5: the bridge name is a path segment here — never let an unvalidated name traverse.
+///
+/// T4 W6 honesty note: this guard NARROWS the symlink-swap window, it does not close it.
+/// The 0700 directory modes keep other users out of the state root, and the `apply.lock`
+/// flock SERIALIZES concurrent persist writers — but a flock does not protect a single
+/// writer's guard-then-rename window (a tree swapped between two syscalls of the SAME
+/// writer sails through). `persist_bundle` therefore re-runs this guard AFTER the lock
+/// (guard-after-lock); the residual race is documented at that call site.
 fn checked_bridge_dir(state_dir: &Path, name: &str) -> R<PathBuf> {
     validate_bridge_name(name)
         .map_err(|why| err_box(format!("bad bridge name {name} (§4.5 slug rules, reserved words): {why}")))?;
@@ -101,8 +126,12 @@ fn checked_bridge_dir(state_dir: &Path, name: &str) -> R<PathBuf> {
     // `bridges/<name>` redirects EVERY subsequent create/rename/chmod/fsync outside the
     // state root (O_NOFOLLOW protects only the final file). Each intermediate component must
     // be absent or a real directory. state_dir itself is the operator's choice and not
-    // resolved further. TOCTOU on these components is mitigated (not eliminated) by the
-    // 0700 directory modes; the supervisor (T4b) additionally holds apply.lock.
+    // resolved further.
+    // T4 W6: TOCTOU on these components is NARROWED, not eliminated — the 0700 directory
+    // modes keep other users out, and the apply.lock flock serializes concurrent writers,
+    // but neither closes THIS writer's guard-then-rename window. persist_bundle re-runs this
+    // guard after the lock (guard-after-lock); the residual race is documented there, and
+    // full openat-style dirfd hardening (std has no openat) is a follow-up ticket.
     // (wal/ included: persist_bundle create_dir_all's it below — a planted symlink there
     // would redirect session WALs outside the root, same threat class as T4a MAJOR-3.)
     for comp in [
@@ -203,6 +232,10 @@ fn read_regular_nofollow(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// Exclusive advisory lock for one bridge's apply/persist path (review M6). Blocking LOCK_EX:
 /// today the CLI push is the only writer; T4's supervisor and T8's transport will contend
 /// correctly by construction. The fd (and thus the lock) drops when the returned File drops.
+///
+/// T4 W6 honesty note: the flock SERIALIZES concurrent writers — it does NOT close a single
+/// writer's guard-then-rename window (see `checked_bridge_dir`). That is why `persist_bundle`
+/// re-runs the component guard after acquiring this lock.
 fn acquire_apply_lock(dir: &Path) -> R<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join(APPLY_LOCK);
@@ -285,7 +318,7 @@ pub fn persist_bundle(state_dir: &Path, b: &Bundle) -> R<()> {
 
 fn persist_bundle_with_fault(state_dir: &Path, b: &Bundle, fault: Option<FaultStage>) -> R<()> {
     // §4.5: the name is a path segment — validate before touching the filesystem (review B3).
-    let dir = checked_bridge_dir(state_dir, &b.bridge)?;
+    let dir = bridge_dir_guard(state_dir, &b.bridge)?;
     let bridges_dir = state_dir.join("bridges");
     let dir_existed = dir.is_dir();
     std::fs::create_dir_all(&dir)?;
@@ -300,9 +333,22 @@ fn persist_bundle_with_fault(state_dir: &Path, b: &Bundle, fault: Option<FaultSt
     std::fs::create_dir_all(dir.join("wal"))?;
 
     // Serialize apply/persist for this bridge (review M6): unique tmp names PLUS an advisory
-    // flock so two writers queue instead of interleaving.
+    // flock so two writers queue instead of interleaving. T4 W6: the flock serializes
+    // CONCURRENT WRITERS — it does not close this writer's guard-then-rename window, hence
+    // the re-check below.
     let _lock = acquire_apply_lock(&dir)?;
 
+    // T4 W6 guard-after-lock: re-run the component guard NOW (lock held) so the renames
+    // below only proceed on a tree that passed the check while the lock was held — a swap
+    // planted between the first guard and the lock is caught here. Residual race (stated
+    // honestly): the window between this re-check and the renames is post-lock syscalls
+    // inside our own process; with a 0700 parent dir and a single-writer flock, another
+    // user cannot realistically swap the tree in that window. Full openat-style dirfd
+    // hardening (open bridges/ NOFOLLOW → openat <name> NOFOLLOW → all creates/chmod/locks
+    // relative) would close it entirely — std has no openat, so that is a documented
+    // follow-up ticket, deliberately NOT half-done here.
+
+    let dir = bridge_dir_guard(state_dir, &b.bridge)?;
     let cur = dir.join(BUNDLE_FILE);
     let prev = dir.join(BUNDLE_PREV_FILE);
     let tmp_cur = dir.join(tmp_name(BUNDLE_TMP_FILE));

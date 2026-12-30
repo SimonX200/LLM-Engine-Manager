@@ -1297,6 +1297,56 @@ fn s13_prepare_refusal_leaves_a_terminal_stopped_status() {
     assert!(wal_dir_is_empty(&state, bridge), "no session ran");
 }
 
+// ---------------------------------------------------------------- T4 W5 symlinked-site drill
+
+/// T4 W5 drill: for every pre-known state site, a planted symlink must make the supervisor
+/// REFUSE to run (fatal 1, stderr naming the symlink) — and the victim file must be
+/// untouched (never written through, never replaced by the refusal). The boot gate checks
+/// all four sites BEFORE any write; the per-site O_NOFOLLOW writes (W5) are the second
+/// layer. (The WAL jsonl site is drilled in the internal harness — its per-run filename is
+/// only known after prepare, so a binary-level plant would race.)
+#[test]
+fn s14_symlinked_state_sites_are_refused_and_victims_untouched() {
+    for site in ["supervisor.pid", "status.json", "engine.pid", "rendered.argv.json"] {
+        let tmp = TempDir::new(&format!("w5-{}", site.replace('.', "_")));
+        let state = tmp.path().join("state");
+        let bridge = "sup-w5";
+        let script = engine_script("exit 0", "echo w5-up", 40);
+        let b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+        persist(&state, &b);
+        let dir = state.join("bridges").join(bridge);
+        // the victim lives OUTSIDE the bridge dir — a write-through would land there
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"LEM-W5-VICTIM-DO-NOT-TOUCH").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(site)).unwrap();
+
+        let (status, stderr) = run_supervisor(&state, bridge, Duration::from_secs(10));
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "site {site}: symlinked state must be a fatal refusal; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("symlink"),
+            "site {site}: stderr must name the symlink refusal: {stderr}"
+        );
+        // the victim was never written through ...
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"LEM-W5-VICTIM-DO-NOT-TOUCH",
+            "site {site}: the victim was written through!"
+        );
+        // ... and the planted symlink is still in place (refusal, not cleanup-by-rename)
+        assert!(
+            std::fs::symlink_metadata(dir.join(site))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "site {site}: the planted symlink must remain untouched"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- crash-classification boundary
 
 /// §4.2 boundary pin: CRASH_QUICK_S is the PINNED classification floor (not policy) —

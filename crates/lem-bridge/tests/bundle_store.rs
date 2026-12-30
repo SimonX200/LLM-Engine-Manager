@@ -324,3 +324,44 @@ fn symlinked_state_directories_are_refused() {
         assert!(e.contains("not a real directory"), "load guard: {e}");
     }
 }
+
+/// T4 W6 drill: the `apply.lock` flock is held across the WHOLE persist — a second writer
+/// must WAIT (never interleave into the first one's renames) and complete once the lock is
+/// released. Pins the truthful claim the (corrected) comment makes: the flock serializes
+/// concurrent writers; it does not close a single writer's guard window (that is the
+/// guard-after-lock re-check, pinned in the internal harness).
+#[test]
+fn apply_lock_serializes_concurrent_persist_writers() {
+    let (_tmp, state) = state_for("bstore-flock");
+    let b1 = bundle_for("flock");
+    persist_bundle(&state, &b1).unwrap(); // provisions the dir + apply.lock
+
+    // hold the lock from THIS thread (free right now → the blocking LOCK_EX returns at once)
+    let lock_path = state.join("bridges").join("flock").join("apply.lock");
+    let holder = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    // a second persist on another thread must BLOCK while the lock is held
+    let mut b2 = bundle_for("flock");
+    b2.config_rev = "cafebabe-cafebabe".into();
+    let state2 = state.clone();
+    let b2_thread = b2.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = persist_bundle(&state2, &b2_thread).map_err(|e| e.to_string());
+        tx.send(r).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "the second persist must WAIT while apply.lock is held"
+    );
+
+    // release → the second persist completes and ITS bundle is canonical
+    drop(holder);
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the second persist must complete after release");
+    r.unwrap();
+    let loaded = load_bundle(&state, "flock").unwrap().unwrap();
+    assert_eq!(loaded.bundle, b2);
+}

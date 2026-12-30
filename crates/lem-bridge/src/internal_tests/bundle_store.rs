@@ -129,3 +129,27 @@ fn pre_rename_failures_preserve_previous_bundle_and_clean_tmp() {
     assert_eq!(loaded.bundle, b1);
     assert!(!loaded.degraded);
 }
+
+/// T4 W6 drill: `persist_bundle` must run the component guard TWICE — once before the lock
+/// and once AFTER it (guard-after-lock). The counter is thread-local under cfg(test), so
+/// this test's own thread sees exactly its own persist's guard calls. A good tree passes
+/// the guard both times (the REFUSAL side is pinned by the symlink drills); the pin here is
+/// the STRUCTURE: two guard invocations per persist, i.e. the post-lock re-check exists and
+/// runs. (A full race drill is impossible in-process — the swap window is post-lock
+/// syscalls inside our own process; see the residual-race note in bundle_store.rs.)
+#[test]
+fn persist_runs_the_component_guard_before_and_after_the_lock() {
+    let (_tmp, state) = state_for("guard-after-lock");
+    let b = bundle_for("guard-after-lock");
+    GUARD_CALLS.with(|c| c.set(0));
+    persist_bundle(&state, &b).unwrap();
+    let calls = GUARD_CALLS.with(|c| c.get());
+    assert_eq!(
+        calls, 2,
+        "persist must run the component guard before AND after the lock (guard-after-lock)"
+    );
+    // the good tree passes both guard runs — the bundle roundtrips
+    let loaded = load_bundle(&state, "guard-after-lock").unwrap().unwrap();
+    assert_eq!(loaded.bundle, b);
+    assert!(!loaded.degraded);
+}

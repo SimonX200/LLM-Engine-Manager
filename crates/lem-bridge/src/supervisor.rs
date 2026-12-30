@@ -67,17 +67,28 @@ unsafe extern "C" fn on_stop_signal(_sig: libc::c_int) {
 
 /// rustix 1.x has no signal-disposition API (its `process` feature covers kill/Signal only),
 /// so disposition goes through libc — already resolved in the workspace lock graph.
-fn install_stop_handlers() {
+///
+/// T4 review: the return of `sigaction` is CHECKED — a supervisor that silently failed to
+/// install its disposition would ignore TERM entirely (the stop door would be useless), so
+/// setup fails loudly with the errno message instead of running half-armed.
+fn install_stop_handlers() -> std::io::Result<()> {
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
         let handler: unsafe extern "C" fn(libc::c_int) = on_stop_signal;
         act.sa_sigaction = handler as libc::sighandler_t;
         act.sa_flags = libc::SA_RESTART;
-        // zeroed sa_mask == empty set: no extra signals blocked while handling.
+        // explicit empty mask (T4 review: state the intent — no extra signals blocked while
+        // handling — instead of relying on the zeroed bytes being an empty set).
+        if libc::sigemptyset(&mut act.sa_mask) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         for sig in [libc::SIGTERM, libc::SIGINT] {
-            libc::sigaction(sig, &act, std::ptr::null_mut());
+            if libc::sigaction(sig, &act, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
     }
+    Ok(())
 }
 
 fn stop_requested() -> bool {
@@ -129,9 +140,22 @@ struct PidFileGuard(PathBuf);
 impl PidFileGuard {
     fn create(dir: &Path) -> std::io::Result<Self> {
         let path = dir.join("supervisor.pid");
-        std::fs::write(&path, format!("{}\n", std::process::id()))?;
+        // T4 W5: O_NOFOLLOW — a planted symlink here is refused (ELOOP), never written through.
+        crate::fsutil::safe_write(&path, format!("{}\n", std::process::id()).as_bytes(), 0o600)?;
         Ok(PidFileGuard(path))
     }
+}
+
+/// T4 W5 boot gate: none of the bridge's own state files may be a planted symlink — the
+/// supervisor REFUSES to run rather than write through one (or leave a reader following it).
+/// `checked_bridge_dir` already guards the directory components (bridges/, bridges/<name>/,
+/// wal/); this covers the FILES inside the bridge dir. Every write site also carries its own
+/// O_NOFOLLOW (W5); this gate makes the refusal early, loud and uniform.
+fn refuse_symlinked_state_files(dir: &Path) -> std::io::Result<()> {
+    for name in ["supervisor.pid", "status.json", "engine.pid", "rendered.argv.json"] {
+        crate::fsutil::reject_symlink(&dir.join(name))?;
+    }
+    Ok(())
 }
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
@@ -393,6 +417,12 @@ fn run_once(args: &RunArgs) -> i32 {
             return EXIT_FATAL;
         }
     };
+    // T4 W5: refuse symlinked state files BEFORE any write (the one-shot door writes
+    // rendered.argv.json / status.json / the WAL through the shared machinery).
+    if let Err(e) = refuse_symlinked_state_files(&dir) {
+        eprintln!("lem-bridge: {e}");
+        return EXIT_FATAL;
+    }
     let loaded = match paths.load_bundle(&args.bridge) {
         Ok(Some(pb)) => pb,
         Ok(None) => {
@@ -477,6 +507,11 @@ fn supervise(args: &RunArgs) -> i32 {
             return EXIT_FATAL;
         }
     };
+    // T4 W5: refuse symlinked state files BEFORE PidFileGuard writes supervisor.pid.
+    if let Err(e) = refuse_symlinked_state_files(&dir) {
+        eprintln!("lem-bridge: {e}");
+        return EXIT_FATAL;
+    }
     let _pid_file = match PidFileGuard::create(&dir) {
         Ok(g) => g,
         Err(e) => {
@@ -484,7 +519,12 @@ fn supervise(args: &RunArgs) -> i32 {
             return EXIT_FATAL;
         }
     };
-    install_stop_handlers();
+    // T4 review: a failed disposition install is a FATAL setup error — never run a supervisor
+    // that cannot answer TERM. (The pid-file guard drops → supervisor.pid removed on return.)
+    if let Err(e) = install_stop_handlers() {
+        eprintln!("lem-bridge: cannot install SIGTERM/SIGINT handlers: {e}");
+        return EXIT_FATAL;
+    }
 
     // ---- boot: load the persisted bundle (§4.4 boot policy — never the store) ----
     let loaded = match paths.load_bundle(&args.bridge) {
@@ -686,7 +726,13 @@ fn supervise(args: &RunArgs) -> i32 {
             match ev {
                 SessionEvent::Spawned(pid) => {
                     last_pid.set(pid);
-                    if let Err(e) = std::fs::write(dir.join("engine.pid"), format!("{pid}\n")) {
+                    // T4 W5: O_NOFOLLOW — a planted symlink at engine.pid is refused, never
+                    // written through (the boot gate already refused the pre-existing case).
+                    if let Err(e) = crate::fsutil::safe_write(
+                        &dir.join("engine.pid"),
+                        format!("{pid}\n").as_bytes(),
+                        0o600,
+                    ) {
                         eprintln!("lem-bridge: engine.pid write failed: {e}");
                     }
                     status.write(

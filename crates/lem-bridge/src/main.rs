@@ -30,12 +30,42 @@ fn usage() -> i32 {
     supervisor::EXIT_USAGE
 }
 
+/// T4 review: reject unknown flags instead of silently ignoring them — every token after the
+/// command must be a known flag (or the value of one). A typo'd `--stat`/`--bride` used to
+/// fall through to "missing --state" or, worse, run with a default the operator never chose.
+fn unknown_flag(cmd: &str, argv: &[String]) -> Option<String> {
+    let value_flags: &[&str] = if cmd == "run" {
+        &["--state", "--bridge", "--secrets"]
+    } else {
+        &["--state", "--bridge"]
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--once" && cmd == "run" {
+            i += 1; // flag without value
+            continue;
+        }
+        if value_flags.contains(&a) {
+            i += 2; // flag + its value token (a trailing value-less flag falls out of the
+                     // loop; `opt()` then reports the missing value as a usage error)
+            continue;
+        }
+        return Some(argv[i].clone());
+    }
+    None
+}
+
 fn dispatch(argv: &[String]) -> i32 {
     let Some(cmd) = argv.first() else {
         return usage();
     };
     if !matches!(cmd.as_str(), "run" | "status" | "stop") {
         eprintln!("lem-bridge: unknown command {cmd}");
+        return usage();
+    }
+    if let Some(f) = unknown_flag(cmd, argv) {
+        eprintln!("lem-bridge: unknown flag {f} for command {cmd}");
         return usage();
     }
     let Some(state) = opt(argv, "--state") else {

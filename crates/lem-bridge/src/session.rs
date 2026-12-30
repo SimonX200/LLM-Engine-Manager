@@ -15,6 +15,8 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,16 @@ use std::time::{Duration, Instant};
 /// reap, or as soon as the stop flag is observed — whichever comes first. `Disconnected` stays
 /// the fast path, so a well-behaved engine adds no latency.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Test-only fault seam (T4 review W4): when the lib is compiled under `cfg(test)` — i.e.
+/// ONLY for the crate's own unit-test build, NEVER the production binary — setting this to N
+/// makes the Nth WAL line write fail synthetically (1-based; 0 = disabled). It exists because
+/// a per-LINE WAL failure has no deterministic filesystem trigger (the file-level open failure
+/// is drilled via the chmod/sabotage drills; a mid-stream chmod races), and the production
+/// binary must not be pokeable — the seam compiles out entirely, no env var, no runtime
+/// handle. Poked only from `src/internal_tests/session.rs`.
+#[cfg(test)]
+pub(crate) static SESSION_FAULT_WAL_LINE: AtomicUsize = AtomicUsize::new(0);
 
 /// §6 line cap: BYTE-based and UTF-8-safe. A line longer than `max_line_bytes` is cut at the
 /// largest char boundary ≤ the cap (never mid-character), and the marker reports the number of
@@ -97,13 +109,16 @@ pub(crate) fn prepare_session(
     let rendered_path = paths.rendered(&b.bridge);
     std::fs::create_dir_all(rendered_path.parent().unwrap())
         .map_err(|e| PrepareError::Failed(format!("create rendered-argv dir: {e}")))?;
-    std::fs::write(
+    // T4 W5: O_NOFOLLOW — a planted symlink at rendered.argv.json is refused (ELOOP →
+    // PrepareError::Failed → the supervisor's fatal arm), never written through.
+    crate::fsutil::safe_write(
         &rendered_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
+        &serde_json::to_vec_pretty(&serde_json::json!({
             "run_id": run_id, "exe": rendered.exe, "args": rendered.args, "cwd": rendered.cwd,
             "env": rendered.env_refs, "bundle_sha256": b.content_sha256(),
         }))
         .map_err(|e| PrepareError::Failed(format!("serialize rendered.argv.json: {e}")))?,
+        0o600,
     )
     .map_err(|e| PrepareError::Failed(format!("write rendered.argv.json: {e}")))?;
 
@@ -163,6 +178,11 @@ pub(crate) struct SessionRequest<'a> {
 #[derive(Debug)]
 pub(crate) struct SessionOutcome {
     pub run_id: String,
+    /// Records PERSISTED to the WAL. A line whose write failed is NOT counted (T4 W4 — the
+    /// WAL is the session's durable truth: `records` reports what hit the file, never more);
+    /// its seq slot is still assigned (gap/dedup semantics stay monotonic), it simply is not
+    /// reported as persisted. A session with ANY WAL write/sync error fails (Err) instead of
+    /// returning this outcome, so the supervisor's fatal arm catches it.
     pub records: u64,
     pub exit_code: Option<i32>,
     pub crash_class: String,
@@ -284,10 +304,15 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
     // The WAL is this session's durable record (§4.2): no WAL, no session. If the WAL cannot
     // be opened AFTER the engine is up, the error path must not leak the child — kill + reap
     // it, then fail (T4b repair: the spliced `?` here orphaned the engine on IO failure).
+    // O_NOFOLLOW (T4 W5): a planted symlink at the per-run WAL path is refused (ELOOP) instead
+    // of redirected at a victim — the SAME mechanism the crate already uses for every other
+    // state write (bundle_store temps, the supervisor/apply locks), one mechanism, documented.
     let mut wal = match std::fs::create_dir_all(&wal_dir).and_then(|()| {
+        use std::os::unix::fs::OpenOptionsExt;
         std::fs::File::options()
             .create(true)
             .append(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(wal_dir.join(format!("{run_id}.jsonl")))
     }) {
         Ok(w) => w,
@@ -299,7 +324,12 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
     };
     let mut artifact: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
+    // records = WAL-PERSISTED count only (T4 W4): a failed line keeps its seq but is not
+    // counted. `wal_errs` keeps the FIRST write/sync error; `wal_writes` counts write
+    // ATTEMPTS (drives the cfg(test) fault seam).
     let mut records: u64 = 0;
+    let mut wal_errs: Option<std::io::Error> = None;
+    let mut wal_writes: u64 = 0;
     let mut last_emit = Instant::now();
     let hb = Duration::from_secs_f64(b.policy.heartbeat_s.max(0.2));
 
@@ -360,11 +390,37 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
             idle_s,
         };
         let line = serde_json::to_string(&rec).expect("record serializes");
-        let _ = writeln!(wal, "{line}"); // WAL: own persistence (§4.2)
-        if collect_artifact {
-            let _ = writeln!(artifact, "{line}"); // what the harness will publish as artifact
+        // WAL: own persistence (§4.2) — T4 W4: the old `let _ = writeln!` swallowed per-line
+        // errors and counted the record anyway (phantom records: the WAL is the durable truth,
+        // so only what HIT THE FILE may be reported). First error wins; the session fails
+        // AFTER the normal reap bookkeeping once any WAL error is seen (below), so the
+        // supervisor's fatal arm writes a terminal status.
+        wal_writes += 1;
+        #[cfg(test)]
+        let faulted = SESSION_FAULT_WAL_LINE.load(Ordering::SeqCst) == wal_writes as usize;
+        #[cfg(not(test))]
+        let faulted = false;
+        if faulted {
+            if wal_errs.is_none() {
+                wal_errs = Some(std::io::Error::other(
+                    "fault injection: WAL line write refused",
+                ));
+            }
+        } else {
+            match writeln!(wal, "{line}") {
+                Ok(()) => records += 1,
+                Err(e) => {
+                    if wal_errs.is_none() {
+                        wal_errs = Some(e);
+                    }
+                }
+            }
         }
-        records += 1;
+        if collect_artifact {
+            // the in-memory artifact copy is the CLI one-shot's publish buffer — its failure
+            // is not a session failure (the WAL is the durable truth).
+            let _ = writeln!(artifact, "{line}");
+        }
     };
 
     // one physical line = one seq; `\r` rewrites are update events on that seq (§6.1).
@@ -500,7 +556,17 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
     } else {
         "error_exit"
     };
-    wal.flush()?;
+    // Durability close-out (T4 W4): sync the WAL contents before the session is reported
+    // done — a sync failure is a WAL persistence failure like any other. The child is fully
+    // reaped by this point, so failing here orphans nothing.
+    if let Err(e) = wal.sync_all() {
+        if wal_errs.is_none() {
+            wal_errs = Some(e);
+        }
+    }
+    if let Some(e) = wal_errs {
+        return Err(format!("WAL persistence failed for {run_id}: {e}").into());
+    }
     Ok(SessionOutcome {
         run_id: run_id.to_string(),
         records,
