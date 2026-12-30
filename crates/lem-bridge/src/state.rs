@@ -16,9 +16,11 @@ pub(crate) fn write_waiting_for_secret(
     missing: &[String],
 ) -> R<()> {
     let status = paths.dir(bridge).join("status.json");
-    std::fs::write(
+    // T4 W2: the SAME atomic tmp+rename helper as the supervisor's StatusWriter — the
+    // one-shot door must never expose a torn status.json to a concurrent reader either.
+    crate::fsutil::atomic_write(
         &status,
-        serde_json::to_vec_pretty(&serde_json::json!({
+        &serde_json::to_vec_pretty(&serde_json::json!({
             "state": serde_json::to_value(BridgeState::WaitingForSecret)?,
             "missing": missing,
             "at": now_utc()

@@ -1225,6 +1225,78 @@ fn s12_status_and_stop_subcommand_doors() {
     assert_eq!(printed["state"], serde_json::json!("stopped"), "{printed}");
 }
 
+// ---------------------------------------------------------------- T4 W3 prepare-fatal drill
+
+/// T4 review W3: every fatal exit AFTER the StatusWriter exists must leave a TERMINAL
+/// stopped status — the prepare-refusal arm used to just eprintln + exit 1, stranding a
+/// stale `starting` document. Deterministic trigger: a secret file at mode 0000 fails the
+/// §4.4 mode gate with `secret_mode` (NOT `missing_secret` — the file EXISTS), so the
+/// first prepare attempt takes the `PrepareError::Failed` arm. The boot validate gate
+/// never resolves secrets, so planting the file before boot is race-free.
+#[test]
+fn s13_prepare_refusal_leaves_a_terminal_stopped_status() {
+    // distinct tag: the ignored crash-reset drill also claims "s13"
+    let tmp = TempDir::new("s13-prep");
+    let state = tmp.path().join("state");
+    let bridge = "sup-s13";
+    let script = engine_script("exit 0", "echo s13-up", 40);
+    let mut b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    b.schema["env"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name": "API_KEY", "type": "string"}));
+    b.desired["env"]
+        .as_object_mut()
+        .unwrap()
+        .insert("API_KEY".into(), serde_json::json!("secret:s13_key"));
+    persist(&state, &b);
+
+    // sabotage BEFORE boot: mode 0000 fails the owner-read bit of the §4.4 mode matrix —
+    // an ERROR class (secret_mode), never the missing_secret WAIT class.
+    let secrets = state.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let key = secrets.join("s13_key");
+    std::fs::write(&key, "lem-s13-value").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (status, stderr) = run_supervisor(&state, bridge, Duration::from_secs(10));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a prepare refusal is fatal (1), not a wait; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("prepare failed"),
+        "stderr must name the prepare failure: {stderr}"
+    );
+
+    // THE W3 PIN: terminal stopped status — never a stale starting/ready document.
+    let st = read_status(&state, bridge)
+        .unwrap_or_else(|| panic!("no status.json after the prepare refusal; stderr: {stderr}"));
+    assert_eq!(
+        st["state"],
+        serde_json::json!("stopped"),
+        "fatal must leave a TERMINAL status: {st}"
+    );
+    let detail = st["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("prepare"),
+        "the terminal detail must name the prepare failure: {detail}"
+    );
+    assert!(
+        detail.contains("secret"),
+        "the terminal detail must carry the resolver failure: {detail}"
+    );
+    // pre-spawn arm bookkeeping: no engine was ever spawned → pid null, no engine.pid,
+    // no session WAL.
+    assert!(st["pid"].is_null(), "no engine was spawned: {st}");
+    assert!(
+        !state.join("bridges").join(bridge).join("engine.pid").exists(),
+        "no engine.pid after a prepare refusal"
+    );
+    assert!(wal_dir_is_empty(&state, bridge), "no session ran");
+}
+
 // ---------------------------------------------------------------- crash-classification boundary
 
 /// §4.2 boundary pin: CRASH_QUICK_S is the PINNED classification floor (not policy) —

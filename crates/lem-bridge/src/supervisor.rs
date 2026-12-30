@@ -324,12 +324,36 @@ impl StatusWriter<'_> {
         let written = serde_json::to_vec_pretty(&doc)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
-                std::fs::write(self.dir.join("status.json"), bytes).map_err(|e| e.to_string())
+                // T4 W2: atomic tmp+rename — readers (`lem-bridge status`, drills) must never
+                // observe an empty or half-written status.json.
+                crate::fsutil::atomic_write(&self.dir.join("status.json"), &bytes)
+                    .map_err(|e| e.to_string())
             });
         if let Err(e) = written {
             eprintln!("lem-bridge: status.json write failed: {e}");
         }
     }
+}
+
+/// Terminal `stopped` status for ANY fatal exit after the StatusWriter exists (T4 W3): one
+/// helper so the prepare-refusal arm and the session-fatal arm cannot drift. `last_pid == 0`
+/// means no engine was ever spawned for this attempt — report `pid: null`, never a misleading
+/// 0. `run_id` rides along when the caller has one (the session-fatal arm always does; a
+/// prepare refusal never got far enough to mint one).
+fn fatal_status(
+    status: &StatusWriter,
+    last_pid: u32,
+    run_id: Option<&str>,
+    generation: u64,
+    msg: &str,
+) {
+    status.write(
+        BridgeState::Stopped,
+        if last_pid == 0 { None } else { Some(last_pid) },
+        run_id,
+        generation,
+        serde_json::json!({"detail": msg}),
+    );
 }
 
 // ---------------------------------------------------------------- entry points
@@ -511,14 +535,20 @@ fn supervise(args: &RunArgs) -> i32 {
         }
         Adoption::Adopted(pid) => {
             generation += 1;
+            // T4 review: the detail distinguishes the two adoption evidence classes —
+            // `pid_match` VERIFIED the identity; without it the bridge's own pid record
+            // IS the evidence (weaker, and worth saying so in the status document).
+            let via = if bundle.launch.pid_match.is_some() {
+                format!("adopted live engine {pid} via engine.pid + pid_match")
+            } else {
+                format!("adopted live engine {pid} via engine.pid (no pid_match)")
+            };
             status.write(
                 BridgeState::Ready,
                 Some(pid),
                 None,
                 generation,
-                serde_json::json!({
-                    "detail": format!("adopted live engine {pid} via engine.pid + pid_match")
-                }),
+                serde_json::json!({"detail": via}),
             );
             match monitor_adopted(
                 pid,
@@ -539,6 +569,19 @@ fn supervise(args: &RunArgs) -> i32 {
                 }
                 AdoptedEnd::Exited => {
                     let _ = std::fs::remove_file(dir.join("engine.pid"));
+                    // T4 review: a VISIBLE transition before the backoff breath — the
+                    // operator must not sit on a stale `ready` document while the
+                    // supervisor waits to take over.
+                    status.write(
+                        BridgeState::Starting,
+                        None,
+                        None,
+                        generation,
+                        serde_json::json!({"detail": format!(
+                            "adopted engine exited — restart in {:.2}s",
+                            bundle.policy.restart_backoff.initial_s
+                        )}),
+                    );
                     // The adopted engine is gone — take over with supervised sessions after
                     // the initial backoff breath (same restart discipline as a crash).
                     if stop_aware_sleep(Duration::from_secs_f64(
@@ -609,7 +652,17 @@ fn supervise(args: &RunArgs) -> i32 {
                 continue;
             }
             Err(PrepareError::Failed(e)) => {
-                // Any other render/resolve refusal is fatal — never a wait (§4.4).
+                // Any other render/resolve refusal is fatal — never a wait (§4.4). The
+                // StatusWriter already exists at this point: leave a TERMINAL stopped status
+                // instead of a stale starting/ready document (T4 W3). No engine was spawned
+                // (pid null) and no run id was minted (prepare never completed).
+                fatal_status(
+                    &status,
+                    0,
+                    None,
+                    generation,
+                    &format!("session prepare failed (fatal — not a wait state): {e}"),
+                );
                 eprintln!("lem-bridge: session prepare failed (fatal — not a wait state): {e}");
                 return EXIT_FATAL;
             }
@@ -673,13 +726,15 @@ fn supervise(args: &RunArgs) -> i32 {
             Err(e) => {
                 // T4 review (tester candidate #2): never leave `ready`/running standing
                 // after a fatal session failure — terminal status first, observability
-                // must reflect reality even on the error path.
-                status.write(
-                    BridgeState::Stopped,
-                    Some(last_pid.get()),
-                    None,
+                // must reflect reality even on the error path. Shared helper with the
+                // prepare-refusal arm so the two cannot drift (T4 W3); `run_id` is in
+                // scope here, so the terminal document carries it.
+                fatal_status(
+                    &status,
+                    last_pid.get(),
+                    Some(&run_id),
                     generation,
-                    serde_json::json!({"detail": format!("session fatal: {e}")}),
+                    &format!("session fatal: {e}"),
                 );
                 eprintln!("lem-bridge: session failed (fatal): {e}");
                 return EXIT_FATAL;
@@ -788,10 +843,16 @@ fn supervise(args: &RunArgs) -> i32 {
 
 /// `status`: print the bridge's status.json verbatim (wire state + identity block).
 pub fn status(state_root: &Path, bridge: &str) -> i32 {
-    let path = state_root
-        .join("bridges")
-        .join(bridge)
-        .join("status.json");
+    // T4 review: the door validates the bridge name and routes through `BridgePaths::dir`
+    // itself — not only the composition root — so no caller can bypass the §4.5 slug rules.
+    if let Err(why) = lem_proto::validate_bridge_name(bridge) {
+        eprintln!("lem-bridge: bad bridge name {bridge}: {why}");
+        return EXIT_USAGE;
+    }
+    let paths = BridgePaths {
+        state_root: state_root.to_path_buf(),
+    };
+    let path = paths.dir(bridge).join("status.json");
     match std::fs::read(&path) {
         Ok(bytes) => {
             let mut out = std::io::stdout().lock();
@@ -814,7 +875,15 @@ pub fn status(state_root: &Path, bridge: &str) -> i32 {
 /// `stop`: SIGTERM the running supervisor (its `supervisor.pid`), starting the §4.2 drain.
 /// Fire-and-forget: the drill/operator waits for the supervisor's own exit.
 pub fn stop(state_root: &Path, bridge: &str) -> i32 {
-    let dir = state_root.join("bridges").join(bridge);
+    // T4 review: same door hygiene as `status` — name validation + `BridgePaths::dir`.
+    if let Err(why) = lem_proto::validate_bridge_name(bridge) {
+        eprintln!("lem-bridge: bad bridge name {bridge}: {why}");
+        return EXIT_USAGE;
+    }
+    let paths = BridgePaths {
+        state_root: state_root.to_path_buf(),
+    };
+    let dir = paths.dir(bridge);
     let pid_path = dir.join("supervisor.pid");
     let Some(pid) = read_pid_file(&pid_path) else {
         eprintln!("lem-bridge: no supervisor.pid for bridge {bridge} — not running");

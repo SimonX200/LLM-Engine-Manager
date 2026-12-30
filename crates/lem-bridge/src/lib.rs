@@ -14,6 +14,7 @@
 //! unchanged.
 
 pub mod bundle_store;
+mod fsutil;
 pub mod paths;
 pub mod render;
 pub mod run;
