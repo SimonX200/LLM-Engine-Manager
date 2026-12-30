@@ -16,6 +16,28 @@ hot = false
 tunable = true   # shape only — tune jobs are P9
 
 [[schema.env]]
+# env values are strings at spawn (bridge set --env writes strings); typed as string so
+# §4.4 subset validation accepts "0"/"1" verbatim.
 name = "STRATA_SSD_KEEPALIVE"
-type = "bool"
-default = true
+type = "string"
+default = "true"
+
+[[schema.env]]
+name = "PATH"
+type = "string"
+
+[[schema.env]]
+name = "LEM_TOKEN"
+type = "string"
+
+[[schema.env]]
+name = "SILENCE_SECS"
+type = "string"
+
+[[schema.env]]
+name = "API_KEY"
+type = "string"
+
+[[schema.env]]
+name = "ENV_FILE_REF"
+type = "string"

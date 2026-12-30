@@ -991,12 +991,13 @@ F_SP="artifacts/${ART_SP:0:2}/$ART_SP.jsonl"
 test -f "$F_SP" || die "secret-print artifact missing"
 [ "$(sha256sum "$F_SP" | awk '{print $1}')" = "$ART_SP" ] || die "secret-print artifact sha mismatch"
 
-# secret-cap-h: max_line_bytes 16 cuts THROUGH a long line that contains the secret
-# (`pre-<secret>-post` + 24 chars). Scrub-before-cap must leave no secret prefix and keep the
-# [redacted] + [truncated N bytes] markers.
+# secret-cap-h: max_line_bytes 66 (§4.4 floor: >= 64) cuts THROUGH a long line that contains
+# the secret: 60 A's + `pre-<secret>-post`, secret starts at byte 64 so the cap bites 2 bytes
+# into its original span. Scrub-before-cap must leave no secret prefix; the [truncated N bytes]
+# marker stays and the cut may slice the [redacted] marker itself without leaking.
 if ! $LEM bridge new --store store --bridge secret-cap-h --definition strata --model none \
-      --exe /bin/sh --cwd "$PWD" --max-line 16 \
-      --argv -c --argv 'printf "pre-%s-post%s\n" "$API_KEY" AAAAAAAAAAAAAAAAAAAAAAAA' \
+      --exe /bin/sh --cwd "$PWD" --max-line 66 \
+      --argv -c --argv 'printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApre-%s-post\n" "$API_KEY"' \
       --env API_KEY=secret:print_probe_key --heartbeat 3.0 >/dev/null; then
   die "secret-cap bridge new"
 fi
@@ -1060,8 +1061,10 @@ assert cap_run["records"] == 1, f"secret-cap run records = {cap_run['records']},
 cap_recs = [json.loads(l) for l in open(cap_artifact, encoding="utf-8") if l.strip()]
 assert len(cap_recs) == 1, f"secret-cap artifact records = {len(cap_recs)}"
 raw = cap_recs[0]["raw"]
-assert raw == "pre-[redacted]-p [truncated 27 bytes]", f"cap-truncated raw: {raw!r}"
-assert "[redacted]" in raw and "[truncated 27 bytes]" in raw, f"markers missing: {raw!r}"
+assert raw == "A" * 60 + "pre-[r [truncated 13 bytes]", f"cap-truncated raw: {raw!r}"
+# the cap slices the [redacted] marker ("...pre-[r") — legal as long as nothing of the secret
+# survives; the truncation marker must be intact.
+assert "[truncated 13 bytes]" in raw and needle not in raw, f"markers missing: {raw!r}"
 assert needle[:12] not in raw and needle not in raw, f"secret prefix leaked through cap: {raw!r}"
 assert cap_recs[0]["fields"].get("truncated") is True, cap_recs[0]
 cap_wal = os.path.join(cap_run["wal"], cap_run["run_id"] + ".jsonl")
