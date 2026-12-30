@@ -14,6 +14,16 @@
 //! one-shot as today — the split is deliberate until T8's transport push (see §19.2 and the
 //! crate manifest note).
 //!
+//! WAL durability scope (P2/T5): the session's WAL writes are unbuffered `std::fs::File`
+//! writes — every record hits the syscall layer as it is ingested — so per-record durability
+//! against a BRIDGE crash (SIGKILL) already holds: a killed supervisor loses at most the
+//! record being ingested, never a phantom or a torn complete record (drilled by
+//! `kill9_mid_stream_leaves_no_phantom_records`). fsync/power-loss durability is explicitly
+//! NOT promised here (§4.2 scope): the page cache carries the loss window, and the WAL
+//! reader (`crate::wal`) tolerates a torn final line while refusing everything else.
+//! `policy.max_log_bytes` bounds each PART via rotation to numbered parts (see
+//! `session::WalStream`'s PIN-DECISION); the per-run total is left to server-side GC.
+//!
 //! Exit codes (bridge-local §12.5-style mapping):
 //! - `0` clean drain stop (SIGTERM/SIGINT observed, engine drained) or a successful one-shot
 //! - `1` fatal runtime stop: crash-loop park, spawn/IO failure, prepare refusal

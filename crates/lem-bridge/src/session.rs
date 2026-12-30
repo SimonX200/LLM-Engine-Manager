@@ -11,7 +11,7 @@ use crate::spec::{parse_spec, CompiledSpec};
 use lem_proto::{now_utc, sha256_hex, Bundle, LogRecord, RecordKind, TsSource};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,119 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// handle. Poked only from `src/internal_tests/session.rs`.
 #[cfg(test)]
 pub(crate) static SESSION_FAULT_WAL_LINE: AtomicUsize = AtomicUsize::new(0);
+
+/// §6 `max_log_bytes` rotation holder for the per-run WAL (P2/T5).
+///
+/// **PIN-DECISION (the cap bounds ONE PART, not the run total):** when the current
+/// part reaches `policy.max_log_bytes`, the session closes it (sync) and opens the
+/// NEXT part — it never deletes or renames an existing part. Part 1 is always the
+/// base name `<run_id>.jsonl` (consumers that read the base file — the verify.sh M0
+/// run-record check, tooling, a first replay pass — keep working: the base remains
+/// the FIRST part); rotated parts are `<run_id>.jsonl.<n>` with n = 2, 3, … in
+/// creation order. Rationale: the §6 "hard cap per run with rotation" is ambiguous
+/// between a shifting-rename scheme (`.jsonl` → `.1` → `.2`) and an append-numbered
+/// one; append-numbered is the simplest defensible reading — rotation never rewrites
+/// or removes on-disk data (crash-atomic by construction: there is no rename window),
+/// the base-name contract holds, and the reader (`crate::wal`) reassembles the order
+/// and enforces seq monotonicity ACROSS parts. The per-run TOTAL is left to
+/// server-side GC (a later P-task); a session never deletes parts.
+///
+/// Slack: rotation is checked BETWEEN records, so a part may exceed the cap by at
+/// most one record line (the record that crosses the cap stays in the part it
+/// crossed) — every part is ≤ cap + one line, and no record is ever split.
+///
+/// `cap == 0` disables rotation (degenerate; the §4.4 validation floor keeps
+/// production bundles at ≥ 1 MiB — `PolicyLimits::min_max_log_bytes`).
+struct WalStream {
+    file: std::fs::File,
+    dir: PathBuf,
+    run_id: String,
+    /// Current part number: 1 = base `<run_id>.jsonl`; n ≥ 2 = `<run_id>.jsonl.<n>`.
+    part: u32,
+    /// Bytes written to the CURRENT part (record line + newline).
+    bytes: u64,
+    cap: u64,
+    /// Set when opening the next part failed: no further part writes happen; the
+    /// session fails at close-out with the first error (W4 semantics — a refused
+    /// record keeps its seq but is not counted).
+    dead: bool,
+}
+
+impl WalStream {
+    fn open(dir: &Path, run_id: &str, cap: u64) -> std::io::Result<WalStream> {
+        std::fs::create_dir_all(dir)?;
+        Ok(WalStream {
+            file: open_wal_part(dir, run_id, 1)?,
+            dir: dir.to_path_buf(),
+            run_id: run_id.to_string(),
+            part: 1,
+            bytes: 0,
+            cap,
+            dead: false,
+        })
+    }
+
+    /// Write ONE record line, rotating to a new part first when the current part has
+    /// reached the cap. A rotation failure marks the stream dead and returns the
+    /// error; a plain write failure returns the error and leaves the stream usable
+    /// (W4 fault-seam semantics: first error wins, the session fails at close-out).
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        if self.dead {
+            return Err(std::io::Error::other(
+                "WAL part rotation failed earlier — record not persisted",
+            ));
+        }
+        if self.cap > 0 && self.bytes >= self.cap {
+            if let Err(e) = self.rotate() {
+                self.dead = true;
+                return Err(e);
+            }
+        }
+        writeln!(self.file, "{line}")?;
+        self.bytes += line.len() as u64 + 1;
+        Ok(())
+    }
+
+    /// Close the current part (sync) and open the next one. On ANY failure the
+    /// stream state is unchanged (the caller marks it dead).
+    fn rotate(&mut self) -> std::io::Result<()> {
+        // The part being rotated is complete by construction (a record is never
+        // split across parts): sync it so the rotated part is as durable as the
+        // session's close-out sync would make it. fsync/power-loss is still out of
+        // scope (§4.2) — this bounds the loss window, it does not promise it away.
+        self.file.sync_all()?;
+        let next = self.part + 1;
+        let file = open_wal_part(&self.dir, &self.run_id, next)?;
+        self.file = file;
+        self.part = next;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    /// Durability close-out (T4 W4): sync the CURRENT part before the session is
+    /// reported done. Rotated parts were synced at rotation time.
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+/// Open WAL part `no` (1 = the base `<run_id>.jsonl`, n ≥ 2 = `<run_id>.jsonl.<n>`)
+/// append + O_NOFOLLOW — the single NOFOLLOW mechanism every bridge write site
+/// shares (T4 W5): a planted symlink at a part path is refused (ELOOP) instead of
+/// redirected at a victim.
+fn open_wal_part(dir: &Path, run_id: &str, no: u32) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = if no == 1 {
+        format!("{run_id}.jsonl")
+    } else {
+        format!("{run_id}.jsonl.{no}")
+    };
+    std::fs::File::options()
+        .create(true)
+        .append(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.join(name))
+}
 
 /// §6 line cap: BYTE-based and UTF-8-safe. A line longer than `max_line_bytes` is cut at the
 /// largest char boundary ≤ the cap (never mid-character), and the marker reports the number of
@@ -307,21 +420,13 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
     // O_NOFOLLOW (T4 W5): a planted symlink at the per-run WAL path is refused (ELOOP) instead
     // of redirected at a victim — the SAME mechanism the crate already uses for every other
     // state write (bundle_store temps, the supervisor/apply locks), one mechanism, documented.
-    let mut wal = match std::fs::create_dir_all(&wal_dir).and_then(|()| {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::File::options()
-            .create(true)
-            .append(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(wal_dir.join(format!("{run_id}.jsonl")))
-    }) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("open WAL for {run_id}: {e}").into());
-        }
-    };
+    // §6 cap (P2/T5): `WalStream` enforces `policy.max_log_bytes` per PART by rotating to
+    // numbered parts — see its PIN-DECISION docs.
+    let mut wal = WalStream::open(&wal_dir, run_id, b.policy.max_log_bytes).map_err(|e| {
+        let _ = child.kill();
+        let _ = child.wait();
+        format!("open WAL for {run_id}: {e}")
+    })?;
     let mut artifact: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
     // records = WAL-PERSISTED count only (T4 W4): a failed line keeps its seq but is not
@@ -407,7 +512,9 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
                 ));
             }
         } else {
-            match writeln!(wal, "{line}") {
+            // WalStream enforces the §6 cap per part (rotation) and keeps the W4
+            // contract: a refused line keeps its seq but is never counted.
+            match wal.write_line(&line) {
                 Ok(()) => records += 1,
                 Err(e) => {
                     if wal_errs.is_none() {
@@ -558,8 +665,9 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
     };
     // Durability close-out (T4 W4): sync the WAL contents before the session is reported
     // done — a sync failure is a WAL persistence failure like any other. The child is fully
-    // reaped by this point, so failing here orphans nothing.
-    if let Err(e) = wal.sync_all() {
+    // reaped by this point, so failing here orphans nothing. Rotated parts were synced at
+    // rotation time (P2/T5); this syncs the CURRENT part.
+    if let Err(e) = wal.sync() {
         if wal_errs.is_none() {
             wal_errs = Some(e);
         }
