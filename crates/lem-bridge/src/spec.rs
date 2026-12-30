@@ -298,3 +298,7 @@ pub(crate) fn spec_check(toml_text: &str) -> Option<String> {
         Err(e) => Some(e.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "internal_tests/spec.rs"]
+mod internal_tests;

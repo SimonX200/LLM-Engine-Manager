@@ -489,3 +489,7 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
         killed: kill_sent,
     })
 }
+
+#[cfg(test)]
+#[path = "internal_tests/session.rs"]
+mod internal_tests;
