@@ -204,7 +204,8 @@ bundle = { definition(rev), desired_config(rev), extraction_spec(rev), model ref
 - **Update policy**: fetch new revision → validate → apply per the definition's `apply` policy — `hot`
   (reload call), `on_restart`, or `manual` (park it, show a badge, wait for a human).
 - **Offline**: engine keeps running, logs buffer in the WAL, the persisted bundle stays. On reconnect the bridge
-  replays by run id (idempotent, deduped by `(run_id, seq)`) and the server reconciles revisions, reporting
+  replays by run id (idempotent, deduped by `(run_id, seq, update_idx)` — `seq` alone cannot key `\r`-update
+  records that share it, §6.1) and the server reconciles revisions, reporting
   `bridge_behind`, `bridge_ahead` or `in_sync` per engine.
 - **Integrity**: bundles are content-addressed (sha256) and the running revision is reported in every status
   frame, so "the GUI says X, the process runs Y" becomes a visible state instead of a mystery.
@@ -325,7 +326,7 @@ agent starts the bridge child for it. `kubectl` sees no new object — no Deploy
    until an operator or an agent labels it: auto-registration without approval would let any box holding a token
    join the allocation pool.
 4. Bridges register as a **sub-report of the node agent** — one socket per node, and a bridge's identity is
-   asserted by the agent that hosts it. Reconnects replay from the WAL with `(run_id, seq)` dedup (§4.4).
+   asserted by the agent that hosts it. Reconnects replay from the WAL with `(run_id, seq, update_idx)` dedup (§4.4).
 
 **Enrolment and identity**
 
