@@ -866,6 +866,62 @@ mod tests {
         );
     }
 
+    /// G1 (review): grammar table — adjacent templates concatenate; whitespace INSIDE the
+    /// braces is PINNED (leading/trailing tab/newline tolerated via trim; whitespace that
+    /// SPLITS the expression into tokens is rejected); unicode literals and unicode cfg values
+    /// render verbatim; `{{ each params }}` is rejected in exe AND cwd (LaunchText), not only
+    /// env_file.
+    #[test]
+    fn grammar_table_adjacent_concat_unicode_and_each_context_pins() {
+        // adjacent templates in ONE arg produce plain concatenation (no separator inserted)
+        let b = negative_bundle(|b| {
+            b.launch.args = vec!["{{cfg.label}}{{cfg.mode}}".into(), "a{{ cfg.ratio }}b".into()];
+        });
+        let r = render_launch_with_env(&b, |_| None).unwrap();
+        assert_eq!(
+            r.args,
+            vec!["unit-labelhybrid".to_string(), "a2.5b".to_string()],
+            "adjacent templates concatenate verbatim"
+        );
+
+        // PINNED behavior: whitespace (incl. tab/newline) immediately INSIDE the braces is
+        // trimmed by parse_expr — `{{\tcfg.mode\n}}` and `{{ cfg.mode\t}}` both render.
+        let b2 = negative_bundle(|b| {
+            b.launch.args = vec!["{{\tcfg.mode\n}}".into(), "{{ cfg.mode\t}}".into()];
+        });
+        let r2 = render_launch_with_env(&b2, |_| None).unwrap();
+        assert_eq!(r2.args, vec!["hybrid".to_string(), "hybrid".to_string()]);
+
+        // …but whitespace that SPLITS the expression into tokens (`cfg` / `.mode`) is NOT
+        // tolerated: multi-token non-`each` expressions are parse.unsupported_construct.
+        let b3 = negative_bundle(|b| {
+            b.launch.args = vec!["{{ cfg\n.mode }}".into()];
+        });
+        let err = render_launch_with_env(&b3, |_| None).unwrap_err();
+        assert_eq!(err.code(), "parse.unsupported_construct", "{err}");
+
+        // unicode literals AND unicode cfg values render verbatim (no escaping, no mangling)
+        let b4 = negative_bundle(|b| {
+            b.desired["label"] = json!("ünïcödé-値→✓");
+            b.launch.args = vec!["→{{cfg.label}}←".into()];
+        });
+        let r4 = render_launch_with_env(&b4, |_| None).unwrap();
+        assert_eq!(
+            r4.args,
+            vec!["→ünïcödé-値→✓←".to_string()],
+            "unicode literals + unicode cfg values render verbatim"
+        );
+
+        // `{{ each params }}` is rejected in exe AND cwd (LaunchText context) with
+        // launch.each_only_in_args — not only in env_file
+        let exe_each = negative_bundle(|b| b.launch.exe = "{{ each params }}".into());
+        let err = render_launch_with_env(&exe_each, |_| None).unwrap_err();
+        assert_eq!(err.code(), "launch.each_only_in_args", "{err}");
+        let cwd_each = negative_bundle(|b| b.launch.cwd = "{{ each params }}".into());
+        let err = render_launch_with_env(&cwd_each, |_| None).unwrap_err();
+        assert_eq!(err.code(), "launch.each_only_in_args", "{err}");
+    }
+
     #[test]
     fn each_expansion_preserves_order_and_is_only_for_standalone_argv_elements() {
         let b = negative_bundle(|b| {
@@ -1003,6 +1059,11 @@ mod tests {
             ("{{   }}", TemplateContext::LaunchArg, "parse.empty_expr"),
             ("{{ 1 + 2 }}", TemplateContext::LaunchArg, "parse.arithmetic"),
             ("{{ cfg.label foo }}", TemplateContext::LaunchArg, "parse.unsupported_construct"),
+            // G1: `each` with extra tokens is an unsupported construct in ANY context —
+            // including non-args (LaunchText), where it is refused at parse before the
+            // context gate ever sees it.
+            ("{{ each params extra }}", TemplateContext::LaunchText, "parse.unsupported_construct"),
+            ("{{ each a b }}", TemplateContext::LaunchArg, "parse.unsupported_construct"),
             ("--x={{ each params }}", TemplateContext::LaunchArg, "launch.each_not_standalone"),
             ("{{ each params }}", TemplateContext::LaunchText, "launch.each_only_in_args"),
             ("{{ each }}", TemplateContext::LaunchText, "parse.invalid_key"),
@@ -1029,6 +1090,7 @@ mod tests {
             "parse.dangling_close",
             "parse.invalid_key",
             "parse.empty_expr",
+            "parse.unsupported_construct",
             "launch.each_not_standalone",
             "launch.each_only_in_args",
         ] {

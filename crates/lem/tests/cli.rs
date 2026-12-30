@@ -2286,3 +2286,85 @@ fn cli_strips_utf8_bom_when_reading_user_config_files() {
         String::from_utf8_lossy(&after)
     );
 }
+
+/// G4 (review §7 bridge-side caps): pushing a bundle whose definition carries a 65-rule
+/// extraction spec must fail via the validate gate (extraction cap) — exit code 2
+/// (§12.5 usage/data error), the offending rule count named, and NOTHING persisted.
+#[test]
+fn cli_push_refuses_definition_with_65_extraction_rules_via_validate_exit_2() {
+    let tmp = TempDir::new("t4-caps-cli");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap().to_string();
+
+    // definition source with a 65-rule extract.toml (definition commit itself does not gate
+    // the spec — the push/validate gate does)
+    let def_src = tmp.path().join("cap-def-src");
+    std::fs::create_dir_all(&def_src).unwrap();
+    std::fs::write(
+        def_src.join("definition.toml"),
+        "[id]\nname = \"cap-def\"\nversion = 1\n",
+    )
+    .unwrap();
+    let mut extract = String::new();
+    for i in 0..65 {
+        extract.push_str(&format!("[event.r{i:02}]\nregex = 'x'\n"));
+    }
+    std::fs::write(def_src.join("extract.toml"), extract).unwrap();
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        &store_s,
+        "--from",
+        def_src.to_str().unwrap(),
+        "--reason",
+        "cap probe",
+    ]);
+    assert!(
+        seed.status.success(),
+        "definition commit (no spec gate there) failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    let state = tmp.path().join("state");
+    let state_s = state.to_str().unwrap().to_string();
+    let created = run(&[
+        "bridge", "new",
+        "--store", &store_s,
+        "--bridge", "cap-probe",
+        "--definition", "cap-def",
+        "--model", "none",
+        "--exe", "/bin/sh",
+        "--cwd", "/",
+        "--argv", "-c",
+        "--argv", "true",
+        "--heartbeat", "3.0",
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let pushed = cli_push_bridge(&store_s, &state_s, "cap-probe");
+    assert!(
+        !pushed.status.success(),
+        "push with a 65-rule spec must be refused by the §7 extraction cap"
+    );
+    assert_eq!(
+        pushed.status.code(),
+        Some(2),
+        "validate rejection is a usage/data error (§12.5 exit 2)"
+    );
+    let stderr = at_most_one_stderr_line(&pushed.stderr);
+    assert!(stderr.contains("bundle rejected by validation"), "{stderr}");
+    assert!(stderr.contains("extraction_spec does not parse"), "{stderr}");
+    assert!(
+        stderr.contains("65 rules") && stderr.contains("cap is 64"),
+        "refusal must name the rule count and the cap: {stderr}"
+    );
+    assert!(
+        !state.join("bridges/cap-probe/bundle.json").exists(),
+        "rejected push must write NOTHING (§4.4 validate-before-apply)"
+    );
+}

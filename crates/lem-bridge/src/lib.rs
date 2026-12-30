@@ -14,7 +14,7 @@ pub mod validate;
 
 use crate::secrets::{scrub_json_text, scrub_secrets};
 use lem_proto::{now_utc, sha256_hex, BridgeState, Bundle, LogRecord, RecordKind, TsSource};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -27,6 +27,39 @@ use std::time::{Duration, Instant};
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 // ---------------------------------------------------------------- extraction spec (§7 subset)
+
+/// §7 bridge-side extraction caps (review G3): three concrete bounds make "pattern safety"
+/// real instead of rhetorical (PLAN §7) — a compiled-size limit PER RULE, a rule-count cap per
+/// spec, and a whole-spec string cap. Each violation names the offending rule/limit in the
+/// error, so a refusal says WHAT broke, not just that something did.
+///
+/// P3-A2 note: the bridge keeps the full `regex` crate here on purpose — it is a finite-automata
+/// engine (backtracking-free, §15), which is exactly what §7's safety argument requires; the
+/// regex-lite split is gated by the P3 day-one spike (A2). The caps below bound the compiled
+/// program either way.
+pub const MAX_SPEC_BYTES: usize = 256 * 1024;
+/// Max rules per spec — one rule = one table in any of the five sections (timestamp/level/
+/// error/event/metric); patterns WITHIN an error rule are bounded by the per-rule size limit.
+pub const MAX_RULES_PER_SPEC: usize = 64;
+/// Compiled-size limit per rule (RegexBuilder::size_limit), bounding the `m` of §7's
+/// pattern-size × line-length search bound.
+pub const RULE_COMPILED_SIZE_LIMIT: usize = 128 * 1024;
+
+/// Compile one rule pattern under the §7 per-rule compiled-size limit. The error names the
+/// offending rule (and the limit when the compiled program is too big).
+fn compile_rule(pattern: &str, rule: &str, what: &str) -> R<Regex> {
+    RegexBuilder::new(pattern)
+        .size_limit(RULE_COMPILED_SIZE_LIMIT)
+        .build()
+        .map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => format!(
+                "extraction rule {rule} ({what}) compiled program exceeds the §7 size limit \
+                 {RULE_COMPILED_SIZE_LIMIT} bytes"
+            )
+            .into(),
+            other => format!("extraction rule {rule} ({what}) does not compile: {other}").into(),
+        })
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ExtractSpec {
@@ -107,31 +140,62 @@ impl CompiledSpec {
         Ok(CompiledSpec {
             ts: sorted(&spec.timestamp)
                 .into_iter()
-                .map(|n| Ok((n.clone(), Regex::new(&spec.timestamp[n].regex)?, spec.timestamp[n].clone())))
+                .map(|n| {
+                    Ok((
+                        n.clone(),
+                        compile_rule(&spec.timestamp[n].regex, &format!("timestamp.{n}"), "regex")?,
+                        spec.timestamp[n].clone(),
+                    ))
+                })
                 .collect::<R<Vec<_>>>()?,
             levels: sorted(&spec.level)
                 .into_iter()
-                .map(|n| Ok((n.clone(), Regex::new(&spec.level[n].regex)?, spec.level[n].clone())))
+                .map(|n| {
+                    Ok((
+                        n.clone(),
+                        compile_rule(&spec.level[n].regex, &format!("level.{n}"), "regex")?,
+                        spec.level[n].clone(),
+                    ))
+                })
                 .collect::<R<Vec<_>>>()?,
             errors: sorted(&spec.error)
                 .into_iter()
                 .map(|n| {
                     let r = &spec.error[n];
-                    Ok((
-                        n.clone(),
-                        r.any_of.iter().map(|p| Regex::new(p)).collect::<Result<_, _>>()?,
-                        r.unless.iter().map(|p| Regex::new(p)).collect::<Result<_, _>>()?,
-                        r.event.clone(),
-                    ))
+                    let any_of = r
+                        .any_of
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| compile_rule(p, &format!("error.{n}"), &format!("any_of[{i}]")))
+                        .collect::<R<Vec<_>>>()?;
+                    let unless = r
+                        .unless
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| compile_rule(p, &format!("error.{n}"), &format!("unless[{i}]")))
+                        .collect::<R<Vec<_>>>()?;
+                    Ok((n.clone(), any_of, unless, r.event.clone()))
                 })
                 .collect::<R<Vec<_>>>()?,
             events: sorted(&spec.event)
                 .into_iter()
-                .map(|n| Ok((n.clone(), Regex::new(&spec.event[n].regex)?, spec.event[n].clone())))
+                .map(|n| {
+                    Ok((
+                        n.clone(),
+                        compile_rule(&spec.event[n].regex, &format!("event.{n}"), "regex")?,
+                        spec.event[n].clone(),
+                    ))
+                })
                 .collect::<R<Vec<_>>>()?,
             metrics: sorted(&spec.metric)
                 .into_iter()
-                .map(|n| Ok((n.clone(), Regex::new(&spec.metric[n].regex)?, spec.metric[n].clone())))
+                .map(|n| {
+                    Ok((
+                        n.clone(),
+                        compile_rule(&spec.metric[n].regex, &format!("metric.{n}"), "regex")?,
+                        spec.metric[n].clone(),
+                    ))
+                })
                 .collect::<R<Vec<_>>>()?,
         })
     }
@@ -215,11 +279,35 @@ fn typed(s: &str, ty: &str) -> serde_json::Value {
 }
 
 fn parse_spec(toml_text: &str) -> R<CompiledSpec> {
+    // §7 whole-spec string cap (review G3): bounded BEFORE parse, so an absurd spec is refused
+    // with the number that broke it.
+    if toml_text.len() > MAX_SPEC_BYTES {
+        return Err(format!(
+            "extraction_spec is {} bytes, cap is {MAX_SPEC_BYTES} bytes (§7 spec-string bound)",
+            toml_text.len()
+        )
+        .into());
+    }
     let spec: ExtractSpec = toml::from_str(toml_text)?;
+    // §7 rule-count cap (review G3): one rule = one table in any of the five sections.
+    let rules = spec.timestamp.len()
+        + spec.level.len()
+        + spec.error.len()
+        + spec.event.len()
+        + spec.metric.len();
+    if rules > MAX_RULES_PER_SPEC {
+        return Err(format!(
+            "extraction_spec declares {rules} rules, cap is {MAX_RULES_PER_SPEC} per spec \
+             (§7 rule-count bound)"
+        )
+        .into());
+    }
     CompiledSpec::compile(&spec)
 }
 
-/// Validation-only probe used by `validate.rs`: does extraction_spec parse & compile?
+/// Validation-only probe used by `validate.rs`: does extraction_spec parse & compile WITHIN the
+/// §7 bridge-side caps (spec-string ≤ 256 KiB, ≤ 64 rules, per-rule compiled size ≤ 128 KiB)?
+/// `None` = ok; `Some(message)` names the offending rule/limit on violation.
 pub(crate) fn spec_check(toml_text: &str) -> Option<String> {
     match parse_spec(toml_text) {
         Ok(_) => None,
@@ -753,6 +841,63 @@ mod tests {
         assert_eq!(f["seconds"], serde_json::json!(1.8));
         let (_, _, _, _, f) = spec().ingest(&s[7], "2026-12-29");
         assert_eq!(f["decode_toks_per_s"], serde_json::json!(50.0));
+    }
+
+    /// §7 bridge-side cap 1 (review G3): the whole spec string is bounded at 256 KiB — over
+    /// the cap the refusal names the limit; exactly at the cap parses.
+    #[test]
+    fn spec_string_over_256kib_is_refused_naming_the_limit() {
+        let base = "[level.default]\nregex = 'x'\n";
+        // pad with a comment line so the TOTAL is exactly at the cap (comment = 2 + n + 1 bytes)
+        let pad = MAX_SPEC_BYTES - base.len();
+        let at_cap = format!("# {}\n{base}", "x".repeat(pad - 3));
+        assert_eq!(at_cap.len(), MAX_SPEC_BYTES);
+        assert!(parse_spec(&at_cap).is_ok(), "exactly-at-cap spec must parse");
+
+        let over = format!("# {}\n{base}", "x".repeat(pad - 2));
+        assert!(over.len() > MAX_SPEC_BYTES);
+        let e = parse_spec(&over).err().unwrap().to_string();
+        assert!(
+            e.contains(&MAX_SPEC_BYTES.to_string()) && e.contains("cap"),
+            "refusal must name the 256 KiB cap: {e}"
+        );
+    }
+
+    /// §7 bridge-side cap 2 (review G3): max 64 rules per spec (one rule = one table in any of
+    /// the five sections) — 65 rules refuse naming the cap; 64 parse.
+    #[test]
+    fn more_than_64_rules_is_refused_naming_the_cap() {
+        let spec_with = |n: usize| -> String {
+            let mut s = String::new();
+            for i in 0..n {
+                s.push_str(&format!("[event.r{i:02}]\nregex = 'x'\n"));
+            }
+            s
+        };
+        assert!(parse_spec(&spec_with(MAX_RULES_PER_SPEC)).is_ok(), "64 rules must parse");
+        let e = parse_spec(&spec_with(MAX_RULES_PER_SPEC + 1)).err().unwrap().to_string();
+        assert!(
+            e.contains("65 rules") && e.contains(&MAX_RULES_PER_SPEC.to_string()),
+            "refusal must name the rule count and the cap: {e}"
+        );
+    }
+
+    /// §7 bridge-side cap 3 (review G3): per-rule compiled-size limit (128 KiB) — a rule whose
+    /// compiled program exceeds it refuses naming the RULE and the LIMIT (a 200k-literal
+    /// pattern compiles beyond the limit while staying under the 256 KiB spec cap).
+    #[test]
+    fn oversized_compiled_rule_is_refused_naming_rule_and_limit() {
+        let pat = "a".repeat(200_000);
+        let spec_text = format!("[level.big]\nregex = '{pat}'\n");
+        assert!(
+            spec_text.len() <= MAX_SPEC_BYTES,
+            "the test pattern must stay under the spec-string cap"
+        );
+        let e = parse_spec(&spec_text).err().unwrap().to_string();
+        assert!(
+            e.contains("level.big") && e.contains(&RULE_COMPILED_SIZE_LIMIT.to_string()),
+            "refusal must name the offending rule and the size limit: {e}"
+        );
     }
 
     /// Bundle v2 fixture for bridge unit tests: raw launch templates are LITERAL templates

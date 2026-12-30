@@ -1223,6 +1223,31 @@ mod tests {
         assert_eq!(reps2.len(), 1, "{reps2:?}");
     }
 
+    /// G2 (review): the dry-run render channel must carry the FULL dotted path verbatim
+    /// (`cfg.missing.deep.key`) in the report message — not a fragment. (The render-level
+    /// assertion — message AND `path()` both verbatim — lives in
+    /// render.rs `render_missing_cfg_key_reports_dotted_path_and_missing_env_reports_name`.)
+    #[test]
+    fn dry_run_missing_key_report_carries_the_full_dotted_path_verbatim() {
+        let b = negative_bundle(|b| {
+            b.launch.args = vec!["{{ cfg.missing.deep.key }}".into()];
+        });
+        let reps = reports_for(&b);
+        let dry = reps
+            .iter()
+            .find(|r| r.path == "dry_run" && r.code == "render.missing_key")
+            .unwrap_or_else(|| panic!("expected dry_run render.missing_key report: {reps:?}"));
+        assert!(
+            dry.message.contains("cfg.missing.deep.key"),
+            "message must carry the FULL dotted path verbatim, not a fragment: {}",
+            dry.message
+        );
+        // the render error behind the report agrees on the exact path (single source)
+        let err = crate::render::render_launch_with_env(&b, |_| Some(String::new())).unwrap_err();
+        assert_eq!(err.path().as_deref(), Some("cfg.missing.deep.key"), "{err}");
+        assert_eq!(reps.len(), 1, "only the dotted missing-key report: {reps:?}");
+    }
+
     #[test]
     fn slug_cases_fixture_parity_for_proto_validator_and_bridge_validation() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
