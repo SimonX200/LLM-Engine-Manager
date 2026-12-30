@@ -1,0 +1,954 @@
+//! Validate-before-apply (§4.4): a bundle must be checked against its definition schema and
+//! policy limits BEFORE anything is persisted/applied. Reports are structured
+//! `{ path, code, message }` — this is the content `BundleReject.reason` will carry in T8;
+//! `join_reports` produces the interim joined string.
+//!
+//! Checks:
+//! - bridge name via the single-sourced §4.5 `lem_proto::validate_bridge_name`
+//! - schema self-consistency: every entry has a valid `type`; enum `values` non-empty; `min<=max`
+//! - desired config keys ⊆ schema keys; required keys present; types/min/max/enum honored.
+//!   `desired` may be a JSON object (the serialized desired.toml from build_bundle) or a TOML
+//!   text string parsed with the existing `toml` dependency.
+//! - template legality of exe/args/cwd/env_file/user via the §11 parser (`render::validate_template`)
+//! - extraction_spec parses via the existing `parse_spec`
+//! - launch exe non-empty; policy sanity; model.name non-empty.
+
+use crate::render::{validate_template, TemplateContext};
+use crate::spec_check;
+use lem_proto::{validate_bridge_name, Bundle};
+use serde_json::Value;
+
+/// Structured validation report (`path`, `code`, `message`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl ValidationReport {
+    pub fn new(path: impl Into<String>, code: impl Into<String>, message: impl Into<String>) -> Self {
+        ValidationReport {
+            path: path.into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}: {}", self.path, self.code, self.message)
+    }
+}
+
+/// Interim join for `BundleReject.reason` (T8 will carry the structured list).
+pub fn join_reports(reports: &[ValidationReport]) -> String {
+    reports
+        .iter()
+        .map(|r| r.to_string())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Policy sanity limits. `Default` is the §4.4/P2 policy floor:
+/// heartbeat_s > 0, max_line_bytes >= 64, drain_timeout_s >= 0, backoff factor >= 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolicyLimits {
+    pub min_heartbeat_s: f64,
+    pub min_max_line_bytes: usize,
+    pub min_drain_timeout_s: f64,
+    pub min_backoff_factor: f64,
+}
+
+impl Default for PolicyLimits {
+    fn default() -> Self {
+        PolicyLimits {
+            min_heartbeat_s: 0.0,
+            min_max_line_bytes: 64,
+            min_drain_timeout_s: 0.0,
+            min_backoff_factor: 1.0,
+        }
+    }
+}
+
+const SCHEMA_TYPES: [&str; 6] = ["int", "bool", "string", "float", "list", "enum"];
+
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::String(_) => "string",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::Array(_) => "list",
+        Value::Object(_) => "object",
+        Value::Null => "null",
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SchemaEntry {
+    section: &'static str,
+    name: String,
+    ty: Option<String>,
+    values: Option<Vec<Value>>,
+    min: Option<f64>,
+    max: Option<f64>,
+    required: bool,
+}
+
+fn number_bound(v: Option<&Value>) -> Option<Result<f64, String>> {
+    match v {
+        None => None,
+        Some(x) => Some(
+            x.as_f64()
+                .or_else(|| x.as_i64().map(|i| i as f64))
+                .ok_or_else(|| format!("bound is not a number: {x}")),
+        ),
+    }
+}
+
+fn validate_schema(schema: &Value, reports: &mut Vec<ValidationReport>) -> Vec<SchemaEntry> {
+    let Some(root) = schema.as_object() else {
+        reports.push(ValidationReport::new(
+            "schema",
+            "schema.not_object",
+            "schema must be a JSON object with args/env/request arrays",
+        ));
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for section in ["args", "env", "request"] {
+        let Some(sec_val) = root.get(section) else {
+            continue;
+        };
+        let Some(arr) = sec_val.as_array() else {
+            reports.push(ValidationReport::new(
+                format!("schema.{section}"),
+                "schema.section_not_array",
+                format!("schema.{section} must be an array of entries"),
+            ));
+            continue;
+        };
+        for (idx, entry) in arr.iter().enumerate() {
+            let base = format!("schema.{section}[{idx}]");
+            let Some(obj) = entry.as_object() else {
+                reports.push(ValidationReport::new(
+                    base,
+                    "schema.entry_not_object",
+                    "schema entry must be an object",
+                ));
+                continue;
+            };
+            let name = match obj.get("name").and_then(|n| n.as_str()) {
+                Some(n) if !n.trim().is_empty() => n.to_string(),
+                Some(_) => {
+                    reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].name"),
+                        "schema.missing_name",
+                        "schema entry name must be non-empty",
+                    ));
+                    String::new()
+                }
+                None => {
+                    reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].name"),
+                        "schema.missing_name",
+                        "schema entry is missing name",
+                    ));
+                    String::new()
+                }
+            };
+
+            let ty = match obj.get("type") {
+                Some(t) => match t.as_str() {
+                    Some(s) if SCHEMA_TYPES.contains(&s) => Some(s.to_string()),
+                    Some(other) => {
+                        reports.push(ValidationReport::new(
+                            format!("schema.{section}[{idx}].type"),
+                            "schema.invalid_type",
+                            format!(
+                                "schema type {other:?} is not one of {}",
+                                SCHEMA_TYPES.join("|")
+                            ),
+                        ));
+                        None
+                    }
+                    None => {
+                        reports.push(ValidationReport::new(
+                            format!("schema.{section}[{idx}].type"),
+                            "schema.invalid_type",
+                            "schema entry type must be a string",
+                        ));
+                        None
+                    }
+                },
+                None => {
+                    reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].type"),
+                        "schema.missing_type",
+                        "schema entry must declare a type",
+                    ));
+                    None
+                }
+            };
+
+            let values = match obj.get("values") {
+                Some(v) => match v.as_array() {
+                    Some(arr) => Some(arr.clone()),
+                    None => {
+                        reports.push(ValidationReport::new(
+                            format!("schema.{section}[{idx}].values"),
+                            "schema.enum_values_not_array",
+                            "schema enum values must be an array",
+                        ));
+                        None
+                    }
+                },
+                None => None,
+            };
+            if ty.as_deref() == Some("enum") || obj.contains_key("values") {
+                if values.as_ref().map_or(true, |v| v.is_empty()) {
+                    reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].values"),
+                        "schema.enum_values_empty",
+                        "enum schema entry must declare a non-empty values list",
+                    ));
+                }
+            }
+
+            let min_res = number_bound(obj.get("min"));
+            let max_res = number_bound(obj.get("max"));
+            let mut min = None;
+            let mut max = None;
+            if let Some(r) = &min_res {
+                match r {
+                    Ok(n) => min = Some(*n),
+                    Err(msg) => reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].min"),
+                        "schema.invalid_bound",
+                        msg.clone(),
+                    )),
+                }
+            }
+            if let Some(r) = &max_res {
+                match r {
+                    Ok(n) => max = Some(*n),
+                    Err(msg) => reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].max"),
+                        "schema.invalid_bound",
+                        msg.clone(),
+                    )),
+                }
+            }
+            if let (Some(lo), Some(hi)) = (min, max) {
+                if lo > hi {
+                    reports.push(ValidationReport::new(
+                        format!("schema.{section}[{idx}].min"),
+                        "schema.min_gt_max",
+                        format!("schema min {lo} exceeds max {hi}"),
+                    ));
+                }
+            }
+
+            entries.push(SchemaEntry {
+                section,
+                name,
+                ty,
+                values,
+                min,
+                max,
+                required: obj.get("required").and_then(|r| r.as_bool()).unwrap_or(false),
+            });
+        }
+    }
+    entries
+}
+
+const ENVELOPE_KEYS: [&str; 14] = [
+    "bridge",
+    "definition",
+    "model",
+    "launch",
+    "policy",
+    "revision",
+    "id",
+    "host",
+    "gpus",
+    "notes",
+    "capabilities",
+    "schema",
+    "expected_rendered",
+    "extraction_spec",
+];
+const SECTION_KEYS: [&str; 5] = ["args", "env", "request", "config", "values"];
+
+struct Candidate {
+    section: Option<&'static str>,
+    key: String,
+    value: Value,
+    path: String,
+}
+
+fn collect_candidates(desired: &serde_json::Map<String, Value>) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for section in ["args", "env", "request", "config", "values"] {
+        if let Some(obj) = desired.get(section).and_then(|s| s.as_object()) {
+            for (k, v) in obj {
+                out.push(Candidate {
+                    section: Some(section),
+                    key: k.clone(),
+                    value: v.clone(),
+                    path: format!("desired.{section}.{k}"),
+                });
+            }
+        }
+    }
+    for (k, v) in desired {
+        if ENVELOPE_KEYS.contains(&k.as_str()) || SECTION_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        out.push(Candidate {
+            section: None,
+            key: k.clone(),
+            value: v.clone(),
+            path: format!("desired.{k}"),
+        });
+    }
+    out
+}
+
+fn find_entry<'a>(entries: &'a [SchemaEntry], cand: &Candidate) -> Option<&'a SchemaEntry> {
+    if let Some(section) = cand.section {
+        if section != "config" && section != "values" {
+            return entries
+                .iter()
+                .find(|e| e.section == section && e.name == cand.key);
+        }
+    }
+    entries.iter().find(|e| e.name == cand.key)
+}
+
+fn validate_desired_entry(
+    entry: &SchemaEntry,
+    v: &Value,
+    path: &str,
+    reports: &mut Vec<ValidationReport>,
+) {
+    match entry.ty.as_deref() {
+        Some("int") => {
+            if !(v.is_i64() || v.is_u64()) {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.type_mismatch",
+                    format!("schema key {:?} expects int, got {}", entry.name, value_kind(v)),
+                ));
+            }
+        }
+        Some("bool") => {
+            if !v.is_boolean() {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.type_mismatch",
+                    format!("schema key {:?} expects bool, got {}", entry.name, value_kind(v)),
+                ));
+            }
+        }
+        Some("float") => {
+            if !v.is_number() {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.type_mismatch",
+                    format!("schema key {:?} expects float, got {}", entry.name, value_kind(v)),
+                ));
+            }
+        }
+        Some("string") => {
+            if !v.is_string() {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.type_mismatch",
+                    format!("schema key {:?} expects string, got {}", entry.name, value_kind(v)),
+                ));
+            }
+        }
+        Some("list") => {
+            if !v.is_array() {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.type_mismatch",
+                    format!("schema key {:?} expects list, got {}", entry.name, value_kind(v)),
+                ));
+            }
+        }
+        Some("enum") => {
+            let ok = entry
+                .values
+                .as_ref()
+                .map(|allowed| allowed.iter().any(|a| a == v))
+                .unwrap_or(false);
+            if !ok {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.enum_value",
+                    format!(
+                        "schema key {:?} enum value {v} is not in declared values {}",
+                        entry.name,
+                        entry
+                            .values
+                            .as_ref()
+                            .map(|vals| format!("{vals:?}"))
+                            .unwrap_or_else(|| "<absent>".to_string())
+                    ),
+                ));
+            }
+        }
+        Some(_) | None => {}
+    }
+
+    if let Some(n) = v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)) {
+        if let Some(min) = entry.min {
+            if n < min {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.min_violation",
+                    format!("schema key {:?}: value {n} below min {min}", entry.name),
+                ));
+            }
+        }
+        if let Some(max) = entry.max {
+            if n > max {
+                reports.push(ValidationReport::new(
+                    path,
+                    "desired.max_violation",
+                    format!("schema key {:?}: value {n} above max {max}", entry.name),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_desired(
+    desired_value: &Value,
+    entries: &[SchemaEntry],
+    reports: &mut Vec<ValidationReport>,
+) {
+    let desired: serde_json::Map<String, Value> = match desired_value {
+        Value::String(s) => match toml::from_str::<toml::Value>(s) {
+            Ok(t) => match serde_json::to_value(t) {
+                Ok(Value::Object(m)) => m,
+                Ok(other) => {
+                    reports.push(ValidationReport::new(
+                        "desired",
+                        "desired.not_object",
+                        format!("desired TOML must decode to an object, got {}", value_kind(&other)),
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    reports.push(ValidationReport::new(
+                        "desired",
+                        "desired.decode",
+                        format!("desired TOML could not be converted to JSON: {e}"),
+                    ));
+                    return;
+                }
+            },
+            Err(e) => {
+                reports.push(ValidationReport::new(
+                    "desired",
+                    "desired.toml_parse",
+                    format!("desired TOML does not parse: {e}"),
+                ));
+                return;
+            }
+        },
+        Value::Object(m) => m.clone(),
+        other => {
+            reports.push(ValidationReport::new(
+                "desired",
+                "desired.not_object",
+                format!("desired config must be an object, got {}", value_kind(other)),
+            ));
+            return;
+        }
+    };
+
+    let candidates = collect_candidates(&desired);
+
+    // desired keys ⊆ schema keys: every candidate key must name a declared schema entry.
+    for cand in &candidates {
+        match find_entry(entries, cand) {
+            Some(entry) => validate_desired_entry(entry, &cand.value, &cand.path, reports),
+            None => reports.push(ValidationReport::new(
+                cand.path.clone(),
+                "desired.unknown_key",
+                format!(
+                    "desired key {:?} is not declared by the definition schema (desired keys must be ⊆ schema keys)",
+                    cand.key
+                ),
+            )),
+        }
+    }
+
+    // required keys must be present in desired.
+    for entry in entries {
+        if !entry.required {
+            continue;
+        }
+        let present = candidates.iter().any(|c| {
+            c.key == entry.name
+                && match c.section {
+                    None => true,
+                    Some("config") | Some("values") => true,
+                    Some(sec) => sec == entry.section,
+                }
+        });
+        if !present {
+            let path = match entry.section {
+                "args" | "env" | "request" => format!("desired.{}.{}", entry.section, entry.name),
+                _ => format!("desired.{}", entry.name),
+            };
+            reports.push(ValidationReport::new(
+                path,
+                "desired.missing_required",
+                format!("required schema key {:?} is absent from desired", entry.name),
+            ));
+        }
+    }
+}
+
+fn validate_templates(b: &Bundle, reports: &mut Vec<ValidationReport>) {
+    // exe
+    if b.launch.exe.trim().is_empty() {
+        reports.push(ValidationReport::new(
+            "exe",
+            "launch.exe_empty",
+            "launch exe template must be non-empty",
+        ));
+    }
+    if let Err(e) = validate_template(&b.launch.exe, TemplateContext::LaunchText) {
+        reports.push(ValidationReport::new("exe", e.code(), e.to_string()));
+    }
+    // args: path is args[i] so an illegal template in args[2] reports path args[2]
+    for (i, arg) in b.launch.args.iter().enumerate() {
+        if let Err(e) = validate_template(arg, TemplateContext::LaunchArg) {
+            reports.push(ValidationReport::new(format!("args[{i}]"), e.code(), e.to_string()));
+        }
+    }
+    if let Err(e) = validate_template(&b.launch.cwd, TemplateContext::LaunchText) {
+        reports.push(ValidationReport::new("cwd", e.code(), e.to_string()));
+    }
+    if let Some(env_file) = &b.launch.env_file {
+        if let Err(e) = validate_template(env_file, TemplateContext::LaunchText) {
+            reports.push(ValidationReport::new("env_file", e.code(), e.to_string()));
+        }
+    }
+    if let Some(user) = &b.launch.user {
+        if let Err(e) = validate_template(user, TemplateContext::LaunchText) {
+            reports.push(ValidationReport::new("user", e.code(), e.to_string()));
+        }
+    }
+}
+
+fn validate_policy(b: &Bundle, limits: PolicyLimits, reports: &mut Vec<ValidationReport>) {
+    if !(b.policy.heartbeat_s > limits.min_heartbeat_s) {
+        reports.push(ValidationReport::new(
+            "policy.heartbeat_s",
+            "policy.heartbeat_s",
+            format!(
+                "heartbeat_s must be > {} (got {})",
+                limits.min_heartbeat_s, b.policy.heartbeat_s
+            ),
+        ));
+    }
+    if b.policy.max_line_bytes < limits.min_max_line_bytes {
+        reports.push(ValidationReport::new(
+            "policy.max_line_bytes",
+            "policy.max_line_bytes",
+            format!(
+                "max_line_bytes must be >= {} (got {})",
+                limits.min_max_line_bytes, b.policy.max_line_bytes
+            ),
+        ));
+    }
+    if !(b.policy.drain_timeout_s >= limits.min_drain_timeout_s) {
+        reports.push(ValidationReport::new(
+            "policy.drain_timeout_s",
+            "policy.drain_timeout_s",
+            format!(
+                "drain_timeout_s must be >= {} (got {})",
+                limits.min_drain_timeout_s, b.policy.drain_timeout_s
+            ),
+        ));
+    }
+    let factor = b.policy.restart_backoff.factor;
+    if !(factor >= limits.min_backoff_factor) {
+        reports.push(ValidationReport::new(
+            "policy.restart_backoff.factor",
+            "policy.backoff_factor",
+            format!(
+                "restart backoff factor must be >= {} (got {factor})",
+                limits.min_backoff_factor
+            ),
+        ));
+    }
+}
+
+/// Validate a bundle BEFORE anything is persisted or applied (§4.4).
+/// Returns `Ok(())` or the full structured report list; `policy_limits` carries the policy floor
+/// in force (`PolicyLimits::default()` is P2's floor).
+pub fn validate_bundle(b: &Bundle, policy_limits: PolicyLimits) -> Result<(), Vec<ValidationReport>> {
+    let mut reports: Vec<ValidationReport> = Vec::new();
+
+    if let Err(reason) = validate_bridge_name(&b.bridge) {
+        reports.push(ValidationReport::new(
+            "bridge",
+            "bridge.name",
+            format!("invalid bridge name {:?}: {reason}", b.bridge),
+        ));
+    }
+
+    let entries = validate_schema(&b.schema, &mut reports);
+    validate_desired(&b.desired, &entries, &mut reports);
+    validate_templates(b, &mut reports);
+
+    if let Some(err_msg) = spec_check(&b.extraction_spec) {
+        reports.push(ValidationReport::new(
+            "extraction_spec",
+            "extraction.parse",
+            format!("extraction_spec does not parse: {err_msg}"),
+        ));
+    }
+
+    validate_policy(b, policy_limits, &mut reports);
+
+    if b.model.name.trim().is_empty() {
+        reports.push(ValidationReport::new(
+            "model.name",
+            "model.name_empty",
+            "model.name must be non-empty",
+        ));
+    }
+
+    if reports.is_empty() {
+        Ok(())
+    } else {
+        Err(reports)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{negative_bundle, reports_for, valid_bundle};
+    use serde_json::json;
+
+    fn has_report(reports: &[ValidationReport], path: &str, code: &str) -> bool {
+        reports.iter().any(|r| r.path == path && r.code == code)
+    }
+
+    #[test]
+    fn validation_accepts_the_valid_bundle_fixture() {
+        let b = valid_bundle();
+        assert_eq!(validate_bundle(&b, PolicyLimits::default()), Ok(()));
+        assert!(reports_for(&b).is_empty());
+        // TOML-string desired also parses via the existing toml dependency
+        let mut b_toml = valid_bundle();
+        b_toml.desired = Value::String(
+            "exe = \"/bin/true\"\ncwd = \"/tmp\"\nenv_file = \"\"\nuser = \"\"\n\
+             context = 4096\nparams = [\"--alpha\", \"--beta\"]\nmode = \"hybrid\"\n\
+             flag = true\nratio = 2.5\nlabel = \"unit-label\"\n\n[env]\n\
+             TEST_ENV = \"true\"\nTEST_RATIO = \"1.5\"\nTEST_NAME = \"n\"\n\n\
+             [request]\nrequest_mode = \"hybrid\"\n"
+                .to_string(),
+        );
+        assert_eq!(validate_bundle(&b_toml, PolicyLimits::default()), Ok(()));
+    }
+
+    #[test]
+    fn validation_reports_unknown_desired_key() {
+        let b = negative_bundle(|b| {
+            b.desired["args"] = json!({"bogus_key": 1});
+            b.desired["unknown_top"] = json!(true);
+        });
+        let reps = reports_for(&b);
+        assert!(
+            has_report(&reps, "desired.unknown_top", "desired.unknown_key"),
+            "unknown top-level desired key must report: {reps:?}"
+        );
+        assert!(
+            has_report(&reps, "desired.args.bogus_key", "desired.unknown_key"),
+            "unknown key inside desired.args must report: {reps:?}"
+        );
+        assert_eq!(reps.len(), 2, "only the two unknown keys should fail: {reps:?}");
+        assert!(
+            reps.iter().all(|r| r.code == "desired.unknown_key"),
+            "only unknown keys should fail: {reps:?}"
+        );
+        // unknown key inside a config section map too
+        let b2 = negative_bundle(|b| {
+            b.desired["request"] = json!({"bogus_request_key": "x"});
+        });
+        let reps2 = reports_for(&b2);
+        assert!(
+            has_report(&reps2, "desired.request.bogus_request_key", "desired.unknown_key"),
+            "{reps2:?}"
+        );
+        assert!(
+            has_report(&reps2, "desired.request.request_mode", "desired.missing_required"),
+            "removing required request_mode must report missing required: {reps2:?}"
+        );
+    }
+
+    #[test]
+    fn validation_reports_missing_required_keys() {
+        let b = negative_bundle(|b| {
+            b.desired.as_object_mut().unwrap().remove("exe");
+            b.desired.as_object_mut().unwrap().remove("params");
+        });
+        let reps = reports_for(&b);
+        assert!(
+            has_report(&reps, "desired.args.exe", "desired.missing_required"),
+            "{reps:?}"
+        );
+        assert!(
+            has_report(&reps, "desired.args.params", "desired.missing_required"),
+            "{reps:?}"
+        );
+        assert_eq!(reps.len(), 2, "{reps:?}");
+    }
+
+    #[test]
+    fn validation_enforces_types_min_max_and_enum() {
+        // min/max violations on int context
+        let below = negative_bundle(|b| b.desired["context"] = json!(100));
+        let reps = reports_for(&below);
+        assert!(has_report(&reps, "desired.context", "desired.min_violation"), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("below min")), "{reps:?}");
+
+        let above = negative_bundle(|b| b.desired["context"] = json!(9000));
+        let reps = reports_for(&above);
+        assert!(has_report(&reps, "desired.context", "desired.max_violation"), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("above max")), "{reps:?}");
+
+        // bad enum value
+        let bad_enum = negative_bundle(|b| b.desired["mode"] = json!("unsupported-mode"));
+        let reps = reports_for(&bad_enum);
+        assert!(has_report(&reps, "desired.mode", "desired.enum_value"), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("hybrid")), "{reps:?}");
+
+        // type mismatches across int/bool/string/float/list
+        let wrong_types = negative_bundle(|b| {
+            b.desired["context"] = json!("4096");
+            b.desired["flag"] = json!("true");
+            b.desired["ratio"] = json!("2.5");
+            b.desired["label"] = json!(7);
+            b.desired["params"] = json!("not-a-list");
+        });
+        let reps = reports_for(&wrong_types);
+        for key in ["context", "flag", "ratio", "label", "params"] {
+            assert!(
+                has_report(&reps, &format!("desired.{key}"), "desired.type_mismatch"),
+                "type mismatch missing for {key}: {reps:?}"
+            );
+        }
+        assert_eq!(reps.len(), 5, "each wrong-typed key reports exactly once: {reps:?}");
+
+        // schema env / request types are honored too
+        let bad_env = negative_bundle(|b| {
+            b.desired["env"]["TEST_NAME"] = json!(123);
+            b.desired["request"]["request_mode"] = json!("bogus");
+        });
+        let reps = reports_for(&bad_env);
+        assert!(has_report(&reps, "desired.env.TEST_NAME", "desired.type_mismatch"), "{reps:?}");
+        assert!(has_report(&reps, "desired.request.request_mode", "desired.enum_value"), "{reps:?}");
+    }
+
+    #[test]
+    fn validation_reports_schema_self_inconsistency() {
+        let no_type = negative_bundle(|b| {
+            b.schema["args"][4].as_object_mut().unwrap().remove("type");
+        });
+        let reps = reports_for(&no_type);
+        assert!(has_report(&reps, "schema.args[4].type", "schema.missing_type"), "{reps:?}");
+
+        let empty_enum = negative_bundle(|b| {
+            b.schema["args"][6]["values"] = json!([]);
+        });
+        let reps = reports_for(&empty_enum);
+        assert!(has_report(&reps, "schema.args[6].values", "schema.enum_values_empty"), "{reps:?}");
+
+        let bad_bounds = negative_bundle(|b| {
+            b.schema["args"][4]["min"] = json!(9000);
+            b.schema["args"][4]["max"] = json!(1000);
+        });
+        let reps = reports_for(&bad_bounds);
+        assert!(has_report(&reps, "schema.args[4].min", "schema.min_gt_max"), "{reps:?}");
+
+        let invalid_type = negative_bundle(|b| {
+            b.schema["args"][0]["type"] = json!("weird");
+        });
+        let reps = reports_for(&invalid_type);
+        assert!(has_report(&reps, "schema.args[0].type", "schema.invalid_type"), "{reps:?}");
+    }
+
+    #[test]
+    fn validation_reports_illegal_template_at_args_index_path() {
+        let b = negative_bundle(|b| {
+            b.launch.args[2] = "{{ foo.bar }}".into();
+        });
+        let reps = reports_for(&b);
+        assert!(
+            has_report(&reps, "args[2]", "parse.unknown_namespace"),
+            "illegal template in args[2] must report path args[2]: {reps:?}"
+        );
+        assert_eq!(reps.len(), 1, "{reps:?}");
+
+        // request-scoped forms in launch fields and each placement / illegal exe/cwd/env_file/user
+        let multi = negative_bundle(|b| {
+            b.launch.exe = "{{ value }}".into();
+            b.launch.cwd = "{{ cfg.label | upper }}".into();
+            b.launch.env_file = Some("{{ each params }}".into());
+            b.launch.user = Some("{{ req.max_new }}".into());
+            b.launch.args[0] = "--x={{ each params }}".into();
+        });
+        let reps = reports_for(&multi);
+        assert!(has_report(&reps, "exe", "launch.request_scoped_value"), "{reps:?}");
+        assert!(has_report(&reps, "cwd", "parse.filter"), "{reps:?}");
+        assert!(has_report(&reps, "env_file", "launch.each_only_in_args"), "{reps:?}");
+        assert!(has_report(&reps, "user", "launch.request_scoped_req"), "{reps:?}");
+        assert!(has_report(&reps, "args[0]", "launch.each_not_standalone"), "{reps:?}");
+    }
+
+    #[test]
+    fn validation_reports_extraction_spec_parse_failure() {
+        let b = negative_bundle(|b| {
+            b.extraction_spec = "[timestamp.bad]\nregex = '(?P<unclosed'\n".into();
+        });
+        let reps = reports_for(&b);
+        assert!(
+            has_report(&reps, "extraction_spec", "extraction.parse"),
+            "extraction_spec parse failure must report: {reps:?}"
+        );
+        assert!(reps.iter().any(|r| r.message.contains("extraction_spec does not parse")), "{reps:?}");
+
+        let not_toml = negative_bundle(|b| b.extraction_spec = "not = [valid".into());
+        let reps2 = reports_for(&not_toml);
+        assert!(has_report(&reps2, "extraction_spec", "extraction.parse"), "{reps2:?}");
+    }
+
+    #[test]
+    fn validation_reports_policy_limit_violations() {
+        let b = negative_bundle(|b| {
+            b.policy.heartbeat_s = 0.0;
+            b.policy.max_line_bytes = 63;
+            b.policy.drain_timeout_s = -0.5;
+            b.policy.restart_backoff.factor = 0.5;
+        });
+        let reps = reports_for(&b);
+        assert!(has_report(&reps, "policy.heartbeat_s", "policy.heartbeat_s"), "{reps:?}");
+        assert!(has_report(&reps, "policy.max_line_bytes", "policy.max_line_bytes"), "{reps:?}");
+        assert!(has_report(&reps, "policy.drain_timeout_s", "policy.drain_timeout_s"), "{reps:?}");
+        assert!(
+            has_report(&reps, "policy.restart_backoff.factor", "policy.backoff_factor"),
+            "{reps:?}"
+        );
+        assert_eq!(reps.len(), 4, "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("max_line_bytes must be >= 64")), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains(">= 1")), "{reps:?}");
+    }
+
+    #[test]
+    fn validation_reports_bridge_name_empty_exe_and_empty_model_name() {
+        let b = negative_bundle(|b| {
+            b.bridge = "list".into(); // reserved word rejected by shared §4.5 rule
+            b.launch.exe = "   ".into();
+            b.model.name = String::new();
+        });
+        let reps = reports_for(&b);
+        assert!(has_report(&reps, "bridge", "bridge.name"), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("reserved")), "{reps:?}");
+        assert!(has_report(&reps, "exe", "launch.exe_empty"), "{reps:?}");
+        assert!(has_report(&reps, "model.name", "model.name_empty"), "{reps:?}");
+        assert_eq!(reps.len(), 3, "{reps:?}");
+    }
+
+    #[test]
+    fn validation_reports_desired_toml_parse_failure() {
+        let b = negative_bundle(|b| b.desired = Value::String("exe = [unclosed".into()));
+        let reps = reports_for(&b);
+        assert!(has_report(&reps, "desired", "desired.toml_parse"), "{reps:?}");
+        assert!(reps.iter().any(|r| r.message.contains("does not parse")), "{reps:?}");
+    }
+
+    #[test]
+    fn slug_cases_fixture_parity_for_proto_validator_and_bridge_validation() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/slug-cases.tsv");
+        let text = std::fs::read_to_string(&path).expect("tests/fixtures/slug-cases.tsv");
+        let mut rows = 0usize;
+        let mut accepts = 0usize;
+        let mut rejects = 0usize;
+        let mut reserved_seen = std::collections::BTreeSet::new();
+        for (lineno, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let name = parts.next().expect("slug name column");
+            let verdict = parts.next().expect("accept|reject column");
+            assert!(parts.next().is_none(), "extra TSV column at line {}", lineno + 1);
+            assert!(
+                verdict == "accept" || verdict == "reject",
+                "bad verdict {verdict:?} at line {}",
+                lineno + 1
+            );
+            let want_ok = verdict == "accept";
+            // entrypoint 1: the single-sourced lem-proto validator (both CLI + bridge call it)
+            let proto_res = lem_proto::validate_bridge_name(name);
+            assert_eq!(
+                proto_res.is_ok(),
+                want_ok,
+                "lem-proto::validate_bridge_name disagrees with fixture {name:?} (expected {verdict}): {proto_res:?}"
+            );
+            // entrypoint 2: bridge-side bundle validation uses the same rule on Bundle.bridge
+            let mut b = valid_bundle();
+            b.bridge = name.to_string();
+            let bundle_res = validate_bundle(&b, PolicyLimits::default());
+            assert_eq!(
+                bundle_res.is_ok(),
+                want_ok,
+                "bridge validate_bundle disagrees with fixture {name:?} (expected {verdict}): {bundle_res:?}"
+            );
+            if !want_ok {
+                let reps = bundle_res.unwrap_err();
+                assert!(
+                    reps.iter().any(|r| r.path == "bridge" && r.code == "bridge.name"),
+                    "rejected bridge fixture {name:?} must report path bridge code bridge.name: {reps:?}"
+                );
+                assert!(
+                    reps.iter().all(|r| r.path == "bridge"),
+                    "only bridge name may fail for fixture {name:?}: {reps:?}"
+                );
+                let _ = reserved_seen.insert(name);
+            }
+            rows += 1;
+            if want_ok {
+                accepts += 1;
+            } else {
+                rejects += 1;
+            }
+        }
+        // The fixture covers the §4.5 reserved words + CLI verb superset and the length/shape
+        // boundaries; all of them are present and none can drift between CLI and bridge.
+        for reserved in ["list", "new", "tune", "run", "push", "set", "tools", "mcp", "help"] {
+            assert!(
+                reserved_seen.contains(reserved),
+                "slug-cases.tsv must cover reserved word {reserved}"
+            );
+        }
+        assert!(accepts >= 4 && rejects >= 13, "rows={rows} accepts={accepts} rejects={rejects}");
+        assert_eq!(rows, accepts + rejects);
+        assert!(rows >= 20, "slug-cases.tsv coverage unexpectedly small: {rows} rows");
+    }
+}

@@ -1031,7 +1031,7 @@ version = 1
 
 [launch]
 exe = "{{ cfg.exe }}"
-args = ["--serve", "{{ each args }}"]
+args = ["{{ each args }}"]
 cwd = "{{ cfg.cwd }}"
 env_file = "{{ cfg.env_file }}"
 user = "{{ cfg.user }}"
@@ -1204,7 +1204,7 @@ supports_load = true
         recs[0]
     );
 
-    // persisted bundle.json is Bundle v2 with raw templates + transitional pre_rendered
+    // persisted bundle.json is Bundle v2 with raw launch templates only (T2 retired pre_rendered)
     let bundle_path = state.join("bridges/demo-run/bundle.json");
     let bundle: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
@@ -1213,16 +1213,16 @@ supports_load = true
     assert_eq!(bundle["definition_rev"], json!(want_rev));
     assert_eq!(bundle["config_rev"], push_rec["config_rev"]);
     assert_eq!(bundle["launch"]["exe"], json!("{{ cfg.exe }}"));
-    assert_eq!(bundle["launch"]["args"], json!(["--serve", "{{ each args }}"]));
+    assert_eq!(bundle["launch"]["args"], json!(["{{ each args }}"]));
     assert_eq!(bundle["launch"]["cwd"], json!("{{ cfg.cwd }}"));
     assert_eq!(bundle["launch"]["env_file"], json!("{{ cfg.env_file }}"));
     assert_eq!(bundle["launch"]["user"], json!("{{ cfg.user }}"));
     assert_eq!(bundle["launch"]["pid_match"], json!("demo-def --serve"));
     assert_eq!(bundle["launch"]["ulimits"], json!([["nofile", "65536"]]));
-    assert_eq!(bundle["pre_rendered"]["exe"], json!("/bin/sh"));
-    assert_eq!(bundle["pre_rendered"]["args"], json!(["-c", "echo hello"]));
-    assert_eq!(bundle["pre_rendered"]["cwd"], json!("/"));
-    assert_eq!(bundle["pre_rendered"]["env_refs"], json!({}));
+    assert!(
+        bundle.get("pre_rendered").is_none(),
+        "T2 must retire pre_rendered from Bundle: {bundle}"
+    );
     assert_eq!(bundle["schema"]["args"][0]["name"], json!("--max-context"));
     assert_eq!(bundle["desired"]["bridge"], json!("demo-run"));
     assert_eq!(bundle["extraction_spec"], json!("[level.default]\nregex = 'x'\n"));
@@ -1246,6 +1246,17 @@ supports_load = true
     assert!(bundle.get("actions_toml").is_none());
     assert!(bundle.get("probe_toml").is_none());
     assert!(bundle.get("grant").is_none());
+
+    // rendered.argv.json is produced bridge-side by the §11 renderer from raw launch templates
+    let rendered_path = state.join("bridges/demo-run/rendered.argv.json");
+    let rendered: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&rendered_path).unwrap()).unwrap();
+    assert_eq!(rendered["run_id"], json!(run_id));
+    assert_eq!(rendered["exe"], json!("/bin/sh"));
+    assert_eq!(rendered["args"], json!(["-c", "echo hello"]));
+    assert_eq!(rendered["cwd"], json!("/"));
+    assert_eq!(rendered["env"], json!({}));
+    assert_eq!(rendered["bundle_sha256"], push_rec["bundle_sha256"]);
 
     // run commit carries §5.1 trailers; store clean afterwards
     let body = git_text(&store, &["log", "-1", "--format=%B"]);
@@ -1539,5 +1550,97 @@ fn extract_only_edit_changes_unit_rev_in_trailer_and_bundle_after_repush() {
     let meta: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
     assert_eq!(meta["open"]["definition_rev"], json!(want_after));
+    assert_store_clean(&store);
+}
+
+/// Shared slug-rule fixture parity: `lem bridge new` (CLI entrypoint calling the single-sourced
+/// `lem_proto::validate_bridge_name`) must agree row-for-row with `tests/fixtures/slug-cases.tsv`.
+/// The bridge-side validate.rs test reads the same file, so CLI and bridge can never drift.
+#[test]
+fn slug_cases_fixture_cli_parity() {
+    let tmp = TempDir::new("slug-cases");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/slug-cases.tsv");
+    let text = std::fs::read_to_string(&path).expect("tests/fixtures/slug-cases.tsv");
+    let mut reserved_seen = std::collections::BTreeSet::new();
+    let mut accepts = 0usize;
+    let mut rejects = 0usize;
+    for (lineno, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let name = parts.next().expect("slug name column");
+        let verdict = parts.next().expect("accept|reject column");
+        assert!(parts.next().is_none(), "extra TSV column at line {}", lineno + 1);
+        assert!(verdict == "accept" || verdict == "reject", "bad verdict {verdict:?}");
+        let out = run(&[
+            "bridge",
+            "new",
+            "--store",
+            store_s,
+            "--bridge",
+            name,
+            "--definition",
+            "unit-def",
+            "--model",
+            "none",
+            "--exe",
+            "/bin/true",
+            "--cwd",
+            "/",
+            "--heartbeat",
+            "3.0",
+        ]);
+        let cfg_dir = store.join("bridges").join(name);
+        if verdict == "accept" {
+            assert!(
+                out.status.success(),
+                "CLI must accept slug {name:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rec = parse_single_record(&out.stdout);
+            assert_eq!(rec["bridge"], json!(name));
+            assert!(
+                cfg_dir.join("desired.toml").exists(),
+                "accepted slug {name:?} not persisted"
+            );
+            accepts += 1;
+        } else {
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "CLI must reject slug {name:?} with typed bad_args exit 2, got {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = at_most_one_stderr_line(&out.stderr);
+            assert!(
+                err.contains("bad bridge name"),
+                "rejected slug {name:?} must keep the pinned §4.5 reason text: {err:?}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "rejected slug {name:?} must not emit a stdout record: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                !cfg_dir.exists(),
+                "rejected slug {name:?} wrote a config: {}",
+                cfg_dir.display()
+            );
+            let _ = reserved_seen.insert(name);
+            rejects += 1;
+        }
+    }
+    for reserved in ["list", "new", "tune", "run", "push", "set", "tools", "mcp", "help"] {
+        assert!(
+            reserved_seen.contains(reserved),
+            "slug-cases.tsv must cover reserved word {reserved}"
+        );
+    }
+    assert!(accepts >= 4 && rejects >= 13, "accepts={accepts} rejects={rejects}");
+    assert_eq!(accepts + rejects, text.lines().filter(|l| !l.trim().is_empty()).count());
     assert_store_clean(&store);
 }

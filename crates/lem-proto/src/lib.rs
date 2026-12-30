@@ -19,9 +19,39 @@
 //! ## Zero logic (§19)
 //!
 //! This crate is serde types, enum wire strings, `sha256_hex`, `content_sha256`, `now_utc` and
-//! tiny helpers only. Rendering/validation/supervision/transport live in later waves (T2/T4/T8).
+//! tiny helpers only — plus the §4.5 bridge-name wire-contract validator (`validate_bridge_name`,
+//! a pure string predicate shared by CLI and bridge so the rule is single-sourced). Rendering,
+//! bundle validation, supervision and transport live in lem-bridge/later waves (T2/T4/T8).
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// §4.5 bridge name rule — single source for CLI `bridge new` and bridge-side bundle validation.
+///
+/// Shape: unique lowercase slug `[a-z0-9][a-z0-9._-]{1,62}` ⇒ exactly 2..=63 chars.
+/// The spec reserves exactly `list`, `new`, `tune`; the additional CLI verbs are a deliberate
+/// superset of §4.5 — namespace protection for CLI verbs (`run`, `push`, `set`, `tools`, `mcp`,
+/// `help`). Returns a static reason on rejection (callers keep their own user-facing text).
+pub fn validate_bridge_name(s: &str) -> Result<(), &'static str> {
+    if s.len() < 2 || s.len() > 63 {
+        return Err("slug length must be 2..=63 (§4.5)");
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return Err("slug must start with [a-z0-9] (§4.5)"),
+    }
+    for c in chars {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')) {
+            return Err("slug allows only [a-z0-9._-] after the first char (§4.5)");
+        }
+    }
+    // §4.5 reserves exactly list/new/tune; run/push/set/tools/mcp/help are a deliberate
+    // superset of §4.5 — namespace protection for CLI verbs.
+    if ["list", "new", "tune", "run", "push", "set", "tools", "mcp", "help"].contains(&s) {
+        return Err("reserved bridge name (§4.5 + CLI verb namespace)");
+    }
+    Ok(())
+}
 
 /// Raw launch template (§4.3, §11 single grammar): all strings are RAW templates
 /// (`{{ cfg.* }}`, `{{ env.* }}`, `{{ value }}`, `{{ req.* }}`, `{{ each * }}`). Rendering is
@@ -83,35 +113,27 @@ pub struct Policy {
     pub apply: ApplyPolicy,
 }
 
-/// transitional: spike CLI stores concrete argv/env_refs here; T2 replaces with bridge-side
-/// render of launch templates
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RenderedLaunch {
-    pub exe: String,
-    pub args: Vec<String>,
-    pub cwd: String,
-    pub env_refs: std::collections::BTreeMap<String, String>,
-}
-
 /// The unit that travels server → bridge (§4.4), wire model v2. Bridge behaviour is determined
 /// by this object alone: raw launch templates, validated schema, desired config, extraction
 /// spec, model refs, policy, capabilities, optional actions/probe specs, expected rendered
 /// argv/env references for drift compare (§10), and the P10 grant placeholder. Secret VALUES
 /// never appear — only `secret:<name>` / `env_file:<path>` references (§4.4).
+///
+/// T2 decision record: the transitional `pre_rendered` launch field (and its `RenderedLaunch`
+/// type) from T1 is RETIRED. The Bundle carries only raw launch templates; rendering is
+/// bridge-side in `lem-bridge::render` from `launch` + `schema` + `desired` (§11 one grammar).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Bundle {
-    /// the operator-chosen bridge name — identity and address (§4.5); slug validation in T2
+    /// the operator-chosen bridge name — identity and address (§4.5); validated via
+    /// `validate_bridge_name` (single source) in lem-bridge validate + CLI
     pub bridge: String,
     pub definition: String,
     /// canonical definition unit revision: sha256(definition.toml ++ extract.toml)[:16]
     pub definition_rev: String,
     /// revision id of the desired config this bundle was rendered from (§5)
     pub config_rev: String,
-    /// raw launch templates (§4.3) — rendered bridge-side in T2
+    /// raw launch templates (§4.3) — rendered bridge-side in T2 (`lem-bridge::render`)
     pub launch: LaunchTemplate,
-    /// transitional: spike CLI stores concrete argv/env_refs here; T2 replaces with bridge-side
-    /// render of launch templates
-    pub pre_rendered: RenderedLaunch,
     /// validated config schema (§4.3) — opaque JSON value until the schema model lands
     pub schema: serde_json::Value,
     /// desired config (serialized TOML, opaque JSON value)
@@ -560,8 +582,6 @@ mod tests {
     }
 
     fn sample_bundle() -> Bundle {
-        let mut env = std::collections::BTreeMap::new();
-        env.insert("MODE".into(), "safe".into());
         Bundle {
             bridge: "unit-bridge".into(),
             definition: "unit-def".into(),
@@ -576,12 +596,6 @@ mod tests {
                 ulimits: vec![("nofile".into(), "65536".into())],
                 pid_match: Some("unit-engine --serve".into()),
             },
-            pre_rendered: RenderedLaunch {
-                exe: "/bin/true".into(),
-                args: vec!["a".into(), "b".into()],
-                cwd: "/tmp".into(),
-                env_refs: env.clone(),
-            },
             schema: json!({"args": [{"name": "--max-context", "type": "int"}]}),
             desired: json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "b"]}}),
             extraction_spec: "[level.default]\nregex = 'x'\n".into(),
@@ -594,7 +608,7 @@ mod tests {
             capabilities: json!({"supports_load": true}),
             actions_toml: None,
             probe_toml: None,
-            expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": env}),
+            expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": {"MODE": "safe"}}),
             grant: None,
         }
     }
@@ -602,8 +616,6 @@ mod tests {
     /// Second, independent construction (every field written literally, not cloned) with the
     /// same content as `sample_bundle` — proves serialization field order is stable.
     fn independently_constructed_bundle() -> Bundle {
-        let mut env = std::collections::BTreeMap::new();
-        env.insert("MODE".into(), "safe".into());
         Bundle {
             bridge: "unit-bridge".into(),
             definition: "unit-def".into(),
@@ -618,12 +630,6 @@ mod tests {
                 ulimits: vec![("nofile".into(), "65536".into())],
                 pid_match: Some("unit-engine --serve".into()),
             },
-            pre_rendered: RenderedLaunch {
-                exe: "/bin/true".into(),
-                args: vec!["a".into(), "b".into()],
-                cwd: "/tmp".into(),
-                env_refs: env.clone(),
-            },
             schema: json!({"args": [{"name": "--max-context", "type": "int"}]}),
             desired: json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "b"]}}),
             extraction_spec: "[level.default]\nregex = 'x'\n".into(),
@@ -636,7 +642,7 @@ mod tests {
             capabilities: json!({"supports_load": true}),
             actions_toml: None,
             probe_toml: None,
-            expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": env}),
+            expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": {"MODE": "safe"}}),
             grant: None,
         }
     }
@@ -673,14 +679,6 @@ mod tests {
         let mut policy_changed = b.clone();
         policy_changed.policy.heartbeat_s = 2.5;
         assert_ne!(policy_changed.content_sha256(), base);
-
-        // pre_rendered env reference mutation participates
-        let mut rendered_changed = b.clone();
-        rendered_changed
-            .pre_rendered
-            .env_refs
-            .insert("SECRET_REF".into(), "secret:unit_key".into());
-        assert_ne!(rendered_changed.content_sha256(), base);
     }
 
     #[test]
@@ -927,31 +925,14 @@ mod tests {
         });
     }
 
-    /// W4 transitional coupling: Bundle v2 carries BOTH raw `launch` templates and the
-    /// spike's concrete `pre_rendered`; content_sha256 covers every serialized field, so a
-    /// pre_rendered-only change (same launch/desired/spec/policy) changes the hash until T2
-    /// removes the transitional field. Documents the coupling rather than hiding it.
     #[test]
-    fn bundle_content_sha256_pre_rendered_only_change_couples_hash_until_t2() {
-        let b = sample_bundle();
-        let base = b.content_sha256();
-        let mut m = b.clone();
-        m.pre_rendered.args = vec!["x".into(), "y".into()];
-        // only pre_rendered changed:
-        assert_eq!(m.launch, b.launch, "raw launch template unchanged");
-        assert_eq!(m.desired, b.desired);
-        assert_eq!(m.extraction_spec, b.extraction_spec);
-        assert_eq!(m.policy, b.policy);
-        assert_eq!(m.schema, b.schema);
-        assert_eq!(m.expected_rendered, b.expected_rendered);
-        assert_ne!(
-            m.content_sha256(),
-            base,
-            "pre_rendered-only change must alter content_sha256 (transitional coupling documented)"
+    fn bundle_wire_shape_has_no_pre_rendered_key_after_t2_retirement() {
+        let v = serde_json::to_value(sample_bundle()).unwrap();
+        let obj = v.as_object().unwrap();
+        assert!(
+            !obj.contains_key("pre_rendered"),
+            "Bundle v2 after T2 must not carry retired pre_rendered: {v}"
         );
-        // the serialized bundle keeps both raw launch and transitional pre_rendered keys
-        let v = serde_json::to_value(&m).unwrap();
-        assert_eq!(v["pre_rendered"]["args"], json!(["x", "y"]));
         assert_eq!(v["launch"]["exe"], json!("{{ cfg.exe }}"));
         assert_eq!(v["launch"]["args"], json!(["--serve", "{{ each args }}"]));
     }

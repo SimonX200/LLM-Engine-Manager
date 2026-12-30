@@ -1,9 +1,10 @@
 mod mcp;
 
+use lem_bridge::render::render_launch;
 use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::{
-    now_utc, ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy, RenderedLaunch, RestartBackoff,
-    RunClose, RunOpen,
+    now_utc, validate_bridge_name, ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy,
+    RestartBackoff, RunClose, RunOpen,
 };
 use lem_store::{put_artifact, validate_commit_meta, validate_definition_name, Store, UsageError};
 use std::collections::BTreeMap;
@@ -334,7 +335,9 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     let store = open_store(a)?;
     let bridge = opt(a, "--bridge")
         .ok_or_else(|| CliFail::new("usage", "usage: --bridge <name>"))?;
-    if !is_bridge_name(&bridge) {
+    // §4.5 slug + reserved validation is single-sourced in lem-proto (shared with the bridge's
+    // validate.rs); the CLI keeps its exact pinned error text.
+    if validate_bridge_name(&bridge).is_err() {
         return Err(CliFail::new(
             "bad_args",
             format!("bad bridge name {bridge} (§4.5 slug rules, reserved words)"),
@@ -412,22 +415,6 @@ fn c_bridge_new(a: &[String]) -> R<()> {
     )?;
     print_ok(&serde_json::json!({"bridge": bridge, "commit": commit, "revision": store.staged_revision_of(&rel)?}))?;
     Ok(())
-}
-
-/// §4.5: unique lowercase slug `[a-z0-9][a-z0-9._-]{1,62}` ⇒ exactly 2..=63 chars. The spec
-/// reserves exactly `list`, `new`, `tune`.
-/// The additional CLI verbs are a deliberate superset of §4.5 — namespace protection for CLI
-/// verbs.
-fn is_bridge_name(s: &str) -> bool {
-    let bytes_ok = s.len() >= 2
-        && s.len() <= 63
-        && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
-    // §4.5 reserves exactly list/new/tune; run/push/set/tools/mcp/help are a deliberate
-    // superset of §4.5 — namespace protection for CLI verbs.
-    bytes_ok
-        && !["list", "new", "tune", "run", "push", "set", "tools", "mcp", "help"].contains(&s)
 }
 
 fn c_bridge_set(a: &[String]) -> R<()> {
@@ -544,13 +531,14 @@ fn toml_ulimit_pairs(v: Option<&toml::Value>) -> Vec<(String, String)> {
     }
 }
 
-/// server-side render: desired + definition → bundle v2 (§4.4). In M0 the CLI plays the
+/// server-side build: desired + definition → bundle v2 (§4.4). In M0 the CLI plays the
 /// server: this fn is the only writer of the bridge's bundle.json.
 ///
-/// Launch templates stay RAW (`{{ cfg.* }}` etc. are carried verbatim; rendering is bridge-side
-/// T2). Because the seed definition carries no `[launch]` yet, template values fall back to the
-/// concrete desired launch values as literal templates. Until T2 renders templates, the bundle
-/// also carries the transitional `pre_rendered` concrete argv/env_refs the spike consumes.
+/// Launch templates stay RAW (`{{ cfg.* }}` etc are carried verbatim; rendering is bridge-side
+/// `lem-bridge::render`). Because the seed definition carries no `[launch]` yet, template values
+/// fall back to the concrete desired launch values as literal templates. T2 retired the
+/// transitional `pre_rendered` field: the bundle carries only raw launch templates, schema,
+/// desired config and expected references.
 fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     let drel = format!("bridges/{bridge}/desired.toml");
     let d: toml::Value = store.read_str(&drel)?.parse()?;
@@ -570,7 +558,7 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     let definition_rev = store.definition_unit_rev(&def_name)?;
     let extraction_spec = store.read_str(&format!("definitions/{def_name}/extract.toml"))?;
 
-    // concrete desired launch (spike shape) → transitional pre_rendered + expected references
+    // concrete desired launch (spike shape) → expected references + cfg view for launch templates
     let concrete_exe = g(&["launch", "exe"]).ok_or("launch.exe missing")?;
     let concrete_cwd = g(&["launch", "cwd"]).unwrap_or_else(|| ".".into());
     let concrete_args: Vec<String> = d
@@ -607,12 +595,23 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
         ulimits: toml_ulimit_pairs(dl.and_then(|l| l.get("ulimits"))),
         pid_match: dl_str("pid_match"),
     };
-    let pre_rendered = RenderedLaunch {
-        exe: concrete_exe.clone(),
-        args: concrete_args.clone(),
-        cwd: concrete_cwd.clone(),
-        env_refs: concrete_env.clone(),
-    };
+    // T2: when the definition carries raw launch templates, the bundle's desired config also
+    // exposes the concrete desired-launch cfg view (`exe`/`cwd`/`args`/`env_file`/`user`) so the
+    // bridge-side renderer resolves `{{ cfg.exe }}`, `{{ each args }}`, ... against desired values.
+    // The desired.toml bytes / config_rev are untouched; this only shapes the bundle payload.
+    let mut desired_json = toml_to_json(Some(&d));
+    if dl.is_some() {
+        if let Some(obj) = desired_json.as_object_mut() {
+            obj.insert("exe".into(), concrete_exe.clone().into());
+            obj.insert("cwd".into(), concrete_cwd.clone().into());
+            obj.insert("args".into(), serde_json::json!(concrete_args.clone()));
+            obj.insert(
+                "env_file".into(),
+                g(&["launch", "env_file"]).unwrap_or_default().into(),
+            );
+            obj.insert("user".into(), g(&["launch", "user"]).unwrap_or_default().into());
+        }
+    }
     // expected argv/env as REFERENCES only (secret:<name> / env_file:<path>) for §4.4 drift.
     let expected_rendered = serde_json::json!({
         "exe": concrete_exe,
@@ -681,9 +680,8 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
         definition_rev,
         config_rev: store.revision_of(&drel)?,
         launch,
-        pre_rendered,
         schema: toml_to_json(def_v.get("schema")),
-        desired: toml_to_json(Some(&d)),
+        desired: desired_json,
         extraction_spec,
         model: ModelRef {
             name: g(&["model", "name"]).unwrap_or_else(|| "unknown".into()),
@@ -740,6 +738,9 @@ fn c_bridge_run(a: &[String]) -> R<()> {
         validate_commit_meta("run record", &actor, &reason)?;
     }
     let started_at = now_utc();
+    // Render bridge-side before spawning (same §11 renderer run_bridge applies); this also gives
+    // the run record its concrete engine_path without any pre-rendered bundle field.
+    let rendered = render_launch(&bundle)?;
     let outcome = run_bridge(&bundle, &paths, secrets.exists().then_some(secrets.as_path()))?;
     let ended_at = now_utc();
     let mut out = serde_json::json!({
@@ -766,7 +767,7 @@ fn c_bridge_run(a: &[String]) -> R<()> {
             definition_rev: bundle.definition_rev.clone(),
             model_sha256: bundle.model.sha256.clone(),
             started_at: started_at.clone(),
-            engine_path: bundle.pre_rendered.exe.clone(),
+            engine_path: rendered.exe.clone(),
         };
         let close = RunClose {
             kind: "close",
@@ -906,29 +907,30 @@ fn c_emit(out: serde_json::Value) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_code_for, is_bridge_name};
+    use super::exit_code_for;
+    use lem_proto::validate_bridge_name;
 
     #[test]
     fn bridge_name_accepts_spec_slug_shapes() {
-        assert!(is_bridge_name("ab"), "min length 2 must be accepted (§4.5)");
-        assert!(is_bridge_name("a.b_c-d"), "dot underscore dash allowed after first char");
+        assert!(validate_bridge_name("ab").is_ok(), "min length 2 must be accepted (§4.5)");
+        assert!(validate_bridge_name("a.b_c-d").is_ok(), "dot underscore dash allowed after first char");
         let len63 = format!("a{}", "b".repeat(62));
         assert_eq!(len63.len(), 63);
-        assert!(is_bridge_name(&len63), "len 63 max must be accepted");
+        assert!(validate_bridge_name(&len63).is_ok(), "len 63 max must be accepted");
     }
 
     #[test]
     fn bridge_name_rejects_bad_lengths_reserved_and_shape_violations() {
-        assert!(!is_bridge_name("a"), "len 1 must be rejected (min 2)");
+        assert!(validate_bridge_name("a").is_err(), "len 1 must be rejected (min 2)");
         let len64 = format!("a{}", "b".repeat(63));
         assert_eq!(len64.len(), 64);
-        assert!(!is_bridge_name(&len64), "len 64 must be rejected (max 63)");
-        assert!(!is_bridge_name("-ab"), "leading - must be rejected");
-        assert!(!is_bridge_name("Ab"), "uppercase must be rejected");
-        assert!(!is_bridge_name("AB"), "uppercase must be rejected");
+        assert!(validate_bridge_name(&len64).is_err(), "len 64 must be rejected (max 63)");
+        assert!(validate_bridge_name("-ab").is_err(), "leading - must be rejected");
+        assert!(validate_bridge_name("Ab").is_err(), "uppercase must be rejected");
+        assert!(validate_bridge_name("AB").is_err(), "uppercase must be rejected");
         for reserved in ["tune", "list", "new"] {
             assert!(
-                !is_bridge_name(reserved),
+                validate_bridge_name(reserved).is_err(),
                 "reserved word {reserved} (§4.5) must be rejected"
             );
         }
