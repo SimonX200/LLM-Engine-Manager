@@ -101,6 +101,13 @@ assert not bad, f"failing test harnesses: {bad}"
 # (replay_after_kill9_matches_live_stream — PLAN-02 exit #1 "replay by run id": post-SIGKILL
 # replay == physical complete lines, dupes_dropped == 0, then planted exact-dup + torn tail ->
 # dupes_dropped == 1, stream byte-identical). Total 198 -> 206 (replay harness +7, supervisor +1), rows 24 -> 25.
+# T6 replay adversarial wave: replay harness +7 (200 MiB eager-drain pin + the NO-cap REVIEWER
+# CANDIDATE for T8; DedupConflict preview bounds at multibyte/empty/control edges; cross-part
+# conflict error shape — logical coords only, no part positions, both sides previewed;
+# update_idx holes/non-monotonicity accepted, u32::MAX rides; replay_runs mid-file/conflict/
+# open-time attribution at position 1 + iterator continuation + true-laziness kill-pin; live
+# session mid-replay prefix semantics vs post-stop re-open; empty/torn-tail-only/blank-line
+# degenerate part sets). Total 206 -> 213 (replay harness +7), rows unchanged at 25.
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli_store": 2,     # crates/lem/tests/cli_store.rs (T4c domain split: interface-commit + extract/unit-rev drills)
@@ -115,7 +122,7 @@ EXPECTED = {
     "session_run": 12,  # crates/lem-bridge/tests/session_run.rs (one-shot run_bridge: seq/gap/truncation/secret-scrub/env_file/persist + T4 final-line race & WAL-orphan proofs)
     "validate": 20,     # crates/lem-bridge/tests/validate.rs (public validate-before-apply surface + policy ceilings/dry-run/shape + T4 ceiling/floor boundaries)
     "supervisor": 22,   # crates/lem-bridge/tests/supervisor.rs (T4b drills S1-S8 + T4 hardening S9 WAL-orphan / S10 SIGKILL lock-release / S11 status-shape cross-check / S12 status-stop doors / crash-floor pin + T4 review a_daemon_inheriting_the_pipe_cannot_hang_the_drain / s13 prepare-refusal terminal status / s14 symlinked state-site refusal + P2/T5 kill9 mid-stream durability drill / concurrent two-bridge no-collision drill + P2/T6 replay_after_kill9_matches_live_stream; driven through the real lem-bridge binary + P2/T5 tester wave: kill9-during-rotation crash window, live-reader mid-read snapshot vs post-stop completeness, rotation-open failure fatal path)
-    "replay": 7,        # crates/lem-bridge/tests/replay.rs (P2/T6 WAL replay driver: (run_id, seq, update_idx) dedup first-wins + retry-stamp observability, same-seq \r updates distinct keys, same-key payload conflict hard error + truncation, torn-tail/hole inheritance, cross-part/cross-run determinism + caller-slice order + byte-stability, refusal gates, real one-shot session CR-update replay == physical WAL)
+    "replay": 14,       # crates/lem-bridge/tests/replay.rs (P2/T6 WAL replay driver: (run_id, seq, update_idx) dedup first-wins + retry-stamp observability, same-seq \r updates distinct keys, same-key payload conflict hard error + truncation, torn-tail/hole inheritance, cross-part/cross-run determinism + caller-slice order + byte-stability, refusal gates, real one-shot session CR-update replay == physical WAL + T6 adversarial wave: 200 MiB eager-drain/no-cap pin, preview multibyte/empty/control bounds, cross-part conflict shape, update_idx holes/non-monotonic, replay_runs attribution + laziness, live mid-replay prefix, degenerate part sets)
     "wal": 14,         # crates/lem-bridge/tests/wal.rs (P2/T5 WAL reader surface: torn-tail recovery, corrupt mid-file hard errors, seq rewind within/across parts, run_id mismatch, symlink refusal, traversal refusal, runs/latest listing + the max_log_bytes rotation drill vs the real session + P2/T5 tester wave: numeric part-order 13 parts, torn-tail position matrix (multibyte/escaped-quote/empty parts), listing hygiene (garbage/part-shape fakes/symlink ELOOP-loud), seq corners (same-seq updates, boundary holes, equal-at-boundary))
     "lem_proto": 1,     # crates/lem-proto src/internal_tests/civil.rs (civil_from_days roundtrip — private-machinery unit test only after T4c)
     "wire": 14,         # crates/lem-proto/tests/wire.rs (public wire surface: bundle/record/frame serde, sha pinning, enum wire names; carries the deliberate W1 #[ignore] probe — see EXPECTED_IGNORED)
