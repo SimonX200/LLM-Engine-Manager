@@ -1944,15 +1944,23 @@ fn replay_after_kill9_matches_live_stream() {
     // (a double-write + a crash mid-append), then replay again.
     let last_line = complete.last().expect("≥ 5 lines were on disk before the kill");
     let planted_tail = b"{\"seq\":99,\"raw\":\"planted-torn";
+    // T6 review M3: the post-kill part may itself end in a torn tail — appending blindly
+    // would concatenate the planted line onto those torn bytes and mint a corrupt
+    // COMPLETE record (CorruptLine instead of the planted-dupe path under test).
+    // Normalize the part to its complete lines before planting.
+    let part_path = wal_dir.join(format!("{run_a}.jsonl"));
+    let mut normalized: Vec<u8> = Vec::new();
+    for l in &complete {
+        normalized.extend_from_slice(l);
+        normalized.push(b'\n');
+    }
+    std::fs::write(&part_path, &normalized).unwrap();
     let mut appended = Vec::new();
     appended.extend_from_slice(last_line);
     appended.push(b'\n');
     appended.extend_from_slice(planted_tail);
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(wal_dir.join(format!("{run_a}.jsonl")))
-        .unwrap();
+    let mut f = std::fs::OpenOptions::new().append(true).open(&part_path).unwrap();
     f.write_all(&appended).unwrap();
     f.flush().unwrap();
 

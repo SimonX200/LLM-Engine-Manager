@@ -92,7 +92,7 @@ assert not bad, f"failing test harnesses: {bad}"
 # torn-tail recovery x4, corrupt mid-file x4, seq rewind within/across parts, run_id mismatch,
 # symlink refusal, traversal refusal, runs/latest listing + the §6 max_log_bytes rotation drill
 # against the real one-shot session), supervisor +2 (kill9_mid_stream_leaves_no_phantom_records,
-# concurrent_two_bridges_no_collision — PLAN-02 exit #5). Total 179 -> 196 (T5 coder +10, T5 tester +7), rows 23 -> 24.
+# concurrent_two_bridges_no_collision — PLAN-02 exit #5). Total 179 -> 198 (T5 coder +10, T5 tester +7, T5 review +2), rows 23 -> 24.
 # P2/T6 (WAL replay driver): NEW harness `replay` +7 (dedup contract (run_id, seq, update_idx):
 # exact-dup first-wins incl. retry-stamp observability, same-seq \r updates as distinct keys,
 # same-key payload conflict hard error + truncation bound + cross-part, torn-tail/hole inheritance,
@@ -105,7 +105,7 @@ assert not bad, f"failing test harnesses: {bad}"
 # CANDIDATE for T8; DedupConflict preview bounds at multibyte/empty/control edges; cross-part
 # conflict error shape — logical coords only, no part positions, both sides previewed;
 # update_idx holes/non-monotonicity accepted, u32::MAX rides; replay_runs mid-file/conflict/
-# open-time attribution at position 1 + iterator continuation + true-laziness kill-pin; live
+# open-time attribution at position 1 + iterator continuation + run-level-laziness kill-pin (NOT record-level — T8 prereq); live
 # session mid-replay prefix semantics vs post-stop re-open; empty/torn-tail-only/blank-line
 # degenerate part sets). Total 206 -> 213 (replay harness +7), rows unchanged at 25.
 EXPECTED = {

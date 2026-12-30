@@ -99,7 +99,13 @@ fn preview(raw: &str) -> String {
     while !raw.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…(+{} bytes truncated)", &raw[..end], raw.len() - end)
+    let n = raw.len() - end;
+    format!(
+        "{}…(+{} byte{} truncated)",
+        &raw[..end],
+        n,
+        if n == 1 { "" } else { "s" }
+    )
 }
 
 /// Observability counters for ONE replayed run — the surface T8's transport and
@@ -187,7 +193,9 @@ pub fn replay(state_dir: &Path, bridge: &str, run_id: &str) -> Result<Replay, Wa
     // Key space: within ONE run, `run_id` is constant, so the live key is
     // (seq, update_idx). Cross-run collisions never reach this map: each replay
     // call owns its run (§6.2 — seq is per-run; see [`replay_runs`]).
-    let mut firsts: HashMap<(u64, u32), String> = HashMap::new();
+    // T6 review: map to the INDEX into `records`, not a cloned raw — exact comparison
+    // without duplicating every payload (~2× raw → ~1×).
+    let mut firsts: HashMap<(u64, u32), usize> = HashMap::new();
     let mut records: Vec<LogRecord> = Vec::new();
     let mut dupes_dropped = 0usize;
     while let Some(item) = reader.next() {
@@ -195,10 +203,11 @@ pub fn replay(state_dir: &Path, bridge: &str, run_id: &str) -> Result<Replay, Wa
         let key = (rec.seq, rec.update_idx);
         match firsts.get(&key) {
             None => {
-                firsts.insert(key, rec.raw.clone());
+                firsts.insert(key, records.len());
                 records.push(rec);
             }
-            Some(first_raw) => {
+            Some(&first_idx) => {
+                let first_raw = &records[first_idx].raw;
                 if first_raw != &rec.raw {
                     // One key = one line (provenance): two payloads under one key
                     // is a contradiction the data cannot resolve — hard error.

@@ -471,7 +471,6 @@ fn replay_across_parts_and_runs_deterministic() {
             .collect::<Vec<_>>()
             .join("|")
     };
-    assert_eq!(ser(&out), ser(&out));
     let out2: Vec<lem_bridge::Replay> = replay_runs(&state, bridge, &ids)
         .map(|r| r.unwrap())
         .collect();
@@ -894,7 +893,7 @@ fn dedup_conflict_preview_multibyte_and_control_bounds() {
         WalError::DedupConflict { first_raw, .. } => {
             assert_eq!(
                 first_raw,
-                &format!("{}x…(+1 bytes truncated)", "€".repeat(53))
+                &format!("{}x…(+1 byte truncated)", "€".repeat(53))
             );
         }
         other => panic!("expected DedupConflict: {other}"),
@@ -1359,7 +1358,7 @@ fn live_session_mid_replay_prefix_semantics() {
         config_rev: "deadbeefdeadbeef".into(),
         launch: LaunchTemplate {
             exe: "/bin/sh".into(),
-            args: vec!["-c".into(), script.clone().into()],
+            args: vec!["-c".into(), script.into()],
             cwd: "/".into(),
             env_file: None,
             user: None,
