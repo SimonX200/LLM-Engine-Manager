@@ -2,25 +2,29 @@
 //! rotation + degraded boot load), §4.4 secrets (`secrets.rs`: contained `secret:`/`env_file:`
 //! resolution, mode gate, conservative scrub set, `waiting_for_secret` refs), validate-before-
 //! apply (§4.4: `validate.rs`), §11 template render (`render.rs`), line reader with ingest
-//! ordering (§6), declarative extraction (§7 subset), spawn (§4.2). Depends on NO server crate
-//! — only lem-proto (§4.6/§19). All engine behaviour comes from the bundle; there is no engine
-//! knowledge here (§10/§11): grep this file for engine names and find none.
+//! ordering (§6), declarative extraction (§7 subset), spawn (§4.2), supervised lifecycle
+//! (`supervisor.rs`: single-instance lock, boot gate, waiting_for_secret retry, backoff /
+//! crash-loop, drain, pid adoption). Depends on NO server crate — only lem-proto (§4.6/§19).
+//! All engine behaviour comes from the bundle; there is no engine knowledge here (§10/§11):
+//! grep this file for engine names and find none.
 pub mod bundle_store;
 pub mod render;
 pub mod secrets;
 #[cfg(test)]
 pub mod test_fixtures;
+pub mod supervisor;
 pub mod validate;
 
 use crate::secrets::{scrub_json_text, scrub_secrets};
 use lem_proto::{now_utc, sha256_hex, BridgeState, Bundle, LogRecord, RecordKind, TsSource};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -630,11 +634,22 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
     });
 
     let wal_dir = paths.wal(&b.bridge);
-    std::fs::create_dir_all(&wal_dir)?;
-    let mut wal = std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(wal_dir.join(format!("{run_id}.jsonl")))?;
+    // The WAL is this session's durable record (§4.2): no WAL, no session. If the WAL cannot
+    // be opened AFTER the engine is up, the error path must not leak the child — kill + reap
+    // it, then fail (T4b repair: the spliced `?` here orphaned the engine on IO failure).
+    let mut wal = match std::fs::create_dir_all(&wal_dir).and_then(|()| {
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(wal_dir.join(format!("{run_id}.jsonl")))
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("open WAL for {run_id}: {e}").into());
+        }
+    };
     let mut artifact: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
     let mut records: u64 = 0;
@@ -790,9 +805,22 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
         if reaped.is_none() {
             if let Some(st) = child.try_wait().ok().flatten() {
                 reaped = Some(st);
-                if rx.recv().is_err() {
-                    break; // child gone and channel drained
+                // Child gone: drain EVERYTHING the reader threads still hold, then stop.
+                // T4b repair — the spliced `rx.recv().is_err()` probe CONSUMED (and dropped)
+                // one final line when it raced the readers: a log line may never be lost at
+                // session end. The readers disconnect once the child's pipe write-ends close
+                // (guaranteed post-exit), so Disconnected always terminates this drain.
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(buf) => handle_physical!(buf),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    }
                 }
+                // The drain loop's final `last_emit` update is intentionally never read: the
+                // child is gone and the session ends here (no further gap checks).
+                let _ = last_emit;
+                break;
             }
         }
         while let Ok(buf) = rx.try_recv() {
