@@ -126,7 +126,8 @@ fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 /// Drill bundle: literal launch templates (no `{{ }}` expressions), minimal schema/desired —
 /// the same shape the lib unit fixtures use (they pass the §4.4 boot gate). `policy` carries
-/// the drill's timing; `pid_match` opts into adoption identity.
+/// the drill's timing; `pid_match` opts into adoption identity. The §6 WAL cap is the
+/// default 64 MiB (rotation off in practice); `drill_bundle_cap` pins an explicit cap.
 fn drill_bundle(
     bridge: &str,
     args: Vec<String>,
@@ -134,6 +135,29 @@ fn drill_bundle(
     backoff: (f64, f64, f64, u32),
     drain_timeout_s: f64,
     pid_match: Option<&str>,
+) -> Bundle {
+    drill_bundle_cap(
+        bridge,
+        args,
+        heartbeat_s,
+        backoff,
+        drain_timeout_s,
+        pid_match,
+        64 * 1024 * 1024,
+    )
+}
+
+/// Like `drill_bundle`, but with an explicit `max_log_bytes` — rotation drills pin the
+/// smallest cap a validated bundle can carry (1 MiB, `PolicyLimits::min_max_log_bytes`).
+#[allow(clippy::too_many_arguments)]
+fn drill_bundle_cap(
+    bridge: &str,
+    args: Vec<String>,
+    heartbeat_s: f64,
+    backoff: (f64, f64, f64, u32),
+    drain_timeout_s: f64,
+    pid_match: Option<&str>,
+    max_log_bytes: u64,
 ) -> Bundle {
     let expected_args = args.clone();
     Bundle {
@@ -162,7 +186,7 @@ fn drill_bundle(
             start_delay_s: 0.0,
             heartbeat_s,
             max_line_bytes: 4096,
-            max_log_bytes: 64 * 1024 * 1024,
+            max_log_bytes,
             drain_timeout_s,
             restart_backoff: RestartBackoff {
                 initial_s: backoff.0,
@@ -1960,3 +1984,199 @@ fn concurrent_two_bridges_no_collision() {
         .unwrap();
     assert!(recs_b2.len() >= recs_b.len());
 }
+
+// ---------------------------------------------------------------- P2/T5 WAL rotation durability
+
+/// Scan the wal dir into `(part_no, path, size, bytes)` sorted by part number.
+/// Part numbers: 1 = base `<run>.jsonl`, n ≥ 2 = `<run>.jsonl.<n>` (the writer's
+/// only two shapes — anything else here is drill noise and ignored).
+fn wal_parts(dir: &Path) -> Vec<(u32, PathBuf, u64, Vec<u8>)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, PathBuf, u64, Vec<u8>)> = Vec::new();
+    for e in rd.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let no: u32 = if let Some(run) = name.strip_suffix(".jsonl") {
+            if run.is_empty() {
+                continue;
+            }
+            1
+        } else {
+            let Some(pos) = name.rfind(".jsonl.") else {
+                continue;
+            };
+            let num = &name[pos + ".jsonl.".len()..];
+            if !num.bytes().all(|b| b.is_ascii_digit()) || num.len() > 1 && num.starts_with('0') {
+                continue;
+            }
+            num.parse().unwrap_or(0)
+        };
+        if no < 1 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(e.path()) else {
+            continue;
+        };
+        let size = bytes.len() as u64;
+        out.push((no, e.path(), size, bytes));
+    }
+    out.sort_by_key(|(no, _, _, _)| *no);
+    out
+}
+
+/// Complete (newline-terminated) line count of one part's bytes: every `\n` byte
+/// terminates exactly one line; an unterminated trailing segment (torn tail) is
+/// not counted. (No trailing-newline adjustment: counting `\n` bytes is exact.)
+fn complete_lines_of(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|b| **b == b'\n').count()
+}
+
+/// P2/T5 target 1 — ROTATION CRASH WINDOW: SIGKILL the supervisor DURING heavy
+/// rotation (the 1 MiB §4.4 floor cap + a fast ~4 KiB-line stream ⇒ a part rotates
+/// every ~245 records). After the kill, `WalReader` over the interrupted run must:
+/// never yield a partial record (every line it yields is a complete, valid §6
+/// record), tolerate a torn tail ONLY in the CURRENT newest part (a torn tail
+/// anywhere else is a hard error the reader enforces at open), and never rewind
+/// seq. Part-shape invariants pinned here: numbers are contiguous 1..=N (rotation
+/// only ever opens `part+1`), every non-last part is ≥ cap and line-terminated
+/// (rotated parts are synced + closed complete by construction), and a ZERO-BYTE
+/// part can only be the NEWEST one — the writer's only open→first-write window
+/// (open creates the file, the crossing record is the next syscall) leaves the
+/// freshly opened part newest; a zero-byte part in the middle is unreachable and
+/// would be drill evidence of a writer bug.
+#[test]
+fn kill9_during_heavy_rotation_leaves_recoverable_parts() {
+    let tmp = TempDir::new("kill9rot");
+    let state = tmp.path().join("state");
+    let bridge = "sup-kill9rot";
+    const CAP: u64 = 1 << 20; // the §4.4 validation floor — the smallest enforceable cap
+    // ~4 KiB raw per line (max_line_bytes 4096 keeps the raw intact), 2 ms cadence,
+    // 1200 lines ≈ 5 MiB of WAL ≈ 5 parts at the cap: rotation fires repeatedly
+    // while the kill lands, so the drill runs through several rotation windows.
+    let script = "pad=$(head -c 4000 /dev/zero | tr '\\0' 'x'); i=0; while [ $i -lt 1200 ]; do echo \"$pad\"; sleep 0.002; i=$((i+1)); done";
+    let b = drill_bundle_cap(bridge, sh_args(&script), 300.0, (0.1, 1.0, 2.0, 3), 2.0, None, CAP);
+    persist(&state, &b);
+
+    let dir = state.join("bridges").join(bridge);
+    let wal_dir = dir.join("wal");
+    let log_a = tmp.path().join("kill9rot.stderr");
+    let mut sup_a = ChildGuard::new(spawn_supervisor(&state, bridge, &log_a));
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor never became ready; stderr: {}", stderr_text(&log_a)));
+
+    // wait until at least TWO rotations happened: part 1 full (≥ cap) and ≥ 3 part
+    // files on disk — the kill then lands deep inside the rotation regime.
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            let parts = wal_parts(&wal_dir);
+            parts.len() >= 3 && parts.first().is_some_and(|(_, _, s, _)| *s >= CAP)
+        }),
+        "the WAL never reached 3 rotated parts; stderr: {}",
+        stderr_text(&log_a)
+    );
+
+    // SIGKILL (not TERM) mid-rotation: no userspace cleanup runs.
+    if let Some(p) = rustix::process::Pid::from_raw(sup_a.pid() as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+    }
+    let a_exit = sup_a
+        .wait(Duration::from_secs(5))
+        .expect("A did not exit after SIGKILL");
+    assert_eq!(a_exit.signal(), Some(9), "A must have died by SIGKILL: {a_exit:?}");
+
+    // the orphaned engine: its pipe read-end died with the supervisor (next echo →
+    // SIGPIPE), but do not rely on that: TERM + bounded wait (kill9/s10 pattern).
+    if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || proc_gone(engine_pid)),
+        "the orphaned engine did not die"
+    );
+
+    let run_ids = lem_bridge::wal::runs(&state, bridge);
+    assert_eq!(run_ids.len(), 1, "expected exactly one run: {run_ids:?}");
+    let run = run_ids[0].clone();
+
+    // the reader over the interrupted run: open must SUCCEED (a torn tail outside
+    // the last part is a hard error the reader enforces at open — so a successful
+    // open already pins "torn tail only in the newest part"), and the scan must
+    // yield every complete line and nothing else (no partial record, ever).
+    let reader =
+        lem_bridge::wal::WalReader::open(&state, bridge, &run).expect("the interrupted WAL must open");
+    // the tail flag/bytes are an OPEN-time snapshot — read them before `records()`
+    // consumes the reader (they stay valid across iteration by contract)
+    let tail_flag = reader.truncated_tail();
+    let tail_bytes = reader.truncated_tail_bytes();
+    let recs = reader
+        .records()
+        .expect("the interrupted run must never yield a partial record or rewind seq");
+
+    // part-shape invariants
+    let parts = wal_parts(&wal_dir);
+    assert!(!parts.is_empty());
+    for (i, (no, _, _, _)) in parts.iter().enumerate() {
+        assert_eq!(
+            *no,
+            i as u32 + 1,
+            "part numbers must be contiguous 1..=N (rotation only opens part+1)"
+        );
+    }
+    let last_no = parts.last().unwrap().0;
+    let mut complete_total = 0usize;
+    for (no, _path, size, bytes) in &parts {
+        complete_total += complete_lines_of(bytes);
+        if *no != last_no {
+            assert!(
+                *size >= CAP,
+                "rotated part {no} closed below the cap: {size}"
+            );
+            assert_eq!(
+                bytes.last(),
+                Some(&b'\n'),
+                "rotated part {no} must be line-terminated (closed complete by construction)"
+            );
+        }
+        if bytes.is_empty() {
+            assert_eq!(
+                *no, last_no,
+                "a zero-byte part can only be the NEWEST one (the open→first-write window); a zero-byte part {no} in the middle is a writer bug"
+            );
+        }
+    }
+
+    // the torn-tail flag must match the physical last part — and nothing else
+    let last_bytes = &parts.last().unwrap().3;
+    let ends_nl = last_bytes.last() == Some(&b'\n');
+    assert_eq!(
+        tail_flag,
+        !ends_nl,
+        "the torn-tail flag must match the physical newest part"
+    );
+    if !ends_nl {
+        let torn = last_bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(last_bytes.len(), |i| last_bytes.len() - i - 1);
+        assert_eq!(tail_bytes, torn as u64);
+    }
+
+    // every complete physical line was recovered, seq contiguous from 1 (no
+    // phantoms, no holes, no rewind — heartbeat 300 s rules out gap markers)
+    assert_eq!(
+        recs.len(),
+        complete_total,
+        "the reader recovers exactly the complete lines on disk"
+    );
+    for (i, r) in recs.iter().enumerate() {
+        assert_eq!(r.seq, i as u64 + 1, "seq contiguous from 1 at record {i}");
+        assert_eq!(r.run_id, run);
+    }
+    assert!(
+        recs.len() >= 2 * 245,
+        "the drill must have streamed through ≥ 2 full parts before the kill, got {}",
+        recs.len()
+    );
+}
+

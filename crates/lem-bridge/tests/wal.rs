@@ -528,3 +528,147 @@ fn rotation_keeps_seq_monotonic_and_loses_nothing() {
         }
     }
 }
+
+/// Numeric part-order drill (P2/T5 target 2): a run with 13 parts (base + `.2`…`.13`)
+/// must read `.10` AFTER `.9` and AFTER `.2` — numeric order, never lexicographic.
+/// Hand-crafted is safe here: the reader validates RECORD provenance (run_id match,
+/// seq monotonicity) but not file provenance — every record below is a valid §6
+/// line, so the drill exercises the reader's ORDER, not its leniency. A
+/// lexicographic sort would read `.jsonl.10` (seq 91–100) between `.1` and `.2`
+/// (seq 11–20) and trip the cross-part seq check; the full ordered-vector assertion
+/// kills that regression independently of any writer-side pin.
+#[test]
+fn part_order_numeric_across_twelve_plus_parts() {
+    let run = "wal-order-0123456789";
+    let bridge = "wal-order";
+    let (_tmp, state) = fresh("order", bridge);
+    let dir = state.join("bridges").join(bridge).join("wal");
+
+    // part k (k = 1 base, 2…13 numbered) carries seqs (k-1)*10+1 … k*10, each raw
+    // encoding its own part number so a mis-order shows up in the DATA, not just
+    // in the seq gate.
+    let mut expected_seqs: Vec<u64> = Vec::new();
+    for k in 1..=13u32 {
+        let mut part = String::new();
+        for j in 1..=10u64 {
+            let seq = (k as u64 - 1) * 10 + j;
+            expected_seqs.push(seq);
+            part.push_str(&rec(run, seq, &format!("part-{k:02}-line-{j:02}")));
+            part.push('\n');
+        }
+        let name = if k == 1 {
+            format!("{run}.jsonl")
+        } else {
+            format!("{run}.jsonl.{k}")
+        };
+        std::fs::write(dir.join(name), part.as_bytes()).unwrap();
+    }
+
+    let reader = WalReader::open(&state, bridge, run).expect("13 valid parts must open");
+    assert_eq!(reader.parts(), 13, "every numbered part must be discovered");
+    let recs = reader
+        .records()
+        .expect("numeric part order must not trip the seq gate");
+    let seqs: Vec<u64> = recs.iter().map(|r| r.seq).collect();
+    assert_eq!(
+        seqs, expected_seqs,
+        "parts must read in NUMERIC order: .10 after .9 and after .2"
+    );
+    // the data agrees: record i carries the part encoded in its seq range
+    for (i, r) in recs.iter().enumerate() {
+        let k = (i as u64 / 10) + 1;
+        assert!(
+            r.raw.starts_with(&format!("part-{k:02}-")),
+            "record {i} (seq {}) carries foreign part data: {}",
+            r.seq,
+            r.raw
+        );
+    }
+}
+
+/// Torn-tail POSITION matrix (P2/T5 target 3): the only damage a crash may leave
+/// that the reader accepts is an unterminated final segment in the LAST part.
+/// (a) torn mid-multibyte-UTF8 tail, (b) torn inside a nested JSON string with
+/// escaped quotes, (c) empty (0-byte) LAST part, (d) empty single part (session
+/// killed before the first record), (e) an empty FIRST part with content after —
+/// writer-UNREACHABLE (rotation opens the next part and the crossing record is
+/// written to it immediately; the only zero-byte window is open→first-write, which
+/// leaves the NEW part newest), pinned here as reader-legal anyway: an empty part
+/// is "no records, no tail", never an error.
+#[test]
+fn torn_tail_matrix_positions_and_empty_parts() {
+    let run = "wal-matrix-0123456789";
+    let bridge = "wal-matrix";
+
+    // (a) torn mid-multibyte-UTF8: the tail ends on the LEAD byte 0xC3 of "ä"
+    // (0xC3 0xA4) — the recovery must not mistake the dangling lead byte for a
+    // record, and the byte count must be exact.
+    let (_tmp, state) = fresh("matrix-a", bridge);
+    let tail: &[u8] = b"{\"run_id\":\"x\",\"raw\":\"w\xc3";
+    let mut bytes =
+        format!("{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b")).into_bytes();
+    bytes.extend_from_slice(tail);
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let reader = WalReader::open(&state, bridge, run).expect("a torn tail must not error");
+    assert!(reader.truncated_tail());
+    assert_eq!(reader.truncated_tail_bytes(), tail.len() as u64);
+    let recs = reader.records().expect("complete lines must scan cleanly");
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
+
+    // (b) torn INSIDE a nested JSON string carrying escaped quotes: the tail is
+    // mid-string (`\"bye` cut after the backslash-escaped quote) — still only a
+    // torn tail, still recovered-without-error.
+    let (_tmp, state) = fresh("matrix-b", bridge);
+    let tail: &[u8] = b"{\"run_id\":\"x\",\"raw\":\"he said \\\"bye";
+    let mut bytes = format!("{}\n", rec(run, 1, "a")).into_bytes();
+    bytes.extend_from_slice(tail);
+    write_part(&state, bridge, &format!("{run}.jsonl"), &bytes);
+    let reader = WalReader::open(&state, bridge, run).expect("a torn tail must not error");
+    assert!(reader.truncated_tail());
+    assert_eq!(reader.truncated_tail_bytes(), tail.len() as u64);
+    let recs = reader.records().expect("complete lines must scan cleanly");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].seq, 1);
+
+    // (c) empty LAST part (0 bytes): legal — the rotation opened it, the crash
+    // landed before the first write. Recovery = part 1's records, no tail flag.
+    let (_tmp, state) = fresh("matrix-c", bridge);
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl"),
+        format!("{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b")).as_bytes(),
+    );
+    write_part(&state, bridge, &format!("{run}.jsonl.2"), b"");
+    let reader = WalReader::open(&state, bridge, run).expect("an empty last part must open");
+    assert_eq!(reader.parts(), 2);
+    assert!(!reader.truncated_tail());
+    assert_eq!(reader.truncated_tail_bytes(), 0);
+    let recs = reader.records().expect("part 1 must scan cleanly");
+    assert_eq!(recs.len(), 2);
+
+    // (d) a single EMPTY part (session killed before the first record): zero
+    // records, no tail, never an error and never NoParts (the part EXISTS).
+    let (_tmp, state) = fresh("matrix-d", bridge);
+    write_part(&state, bridge, &format!("{run}.jsonl"), b"");
+    let reader = WalReader::open(&state, bridge, run).expect("an empty part must open");
+    assert!(!reader.truncated_tail());
+    assert!(reader.records().unwrap().is_empty());
+
+    // (e) empty FIRST part + content after: writer-unreachable (see doc), but the
+    // reader's rule is uniform — an empty part contributes no records and no tail.
+    let (_tmp, state) = fresh("matrix-e", bridge);
+    write_part(&state, bridge, &format!("{run}.jsonl"), b"");
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl.2"),
+        format!("{}\n{}\n", rec(run, 1, "a"), rec(run, 2, "b")).as_bytes(),
+    );
+    let reader = WalReader::open(&state, bridge, run).expect("empty parts must open");
+    assert!(!reader.truncated_tail());
+    let recs = reader.records().expect("part 2 must scan cleanly");
+    assert_eq!(recs.len(), 2);
+}
+
