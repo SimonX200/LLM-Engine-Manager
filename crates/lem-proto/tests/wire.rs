@@ -1,0 +1,818 @@
+//! lem-proto wire-type tests — integration tests moved verbatim out of the inline `mod tests`
+//! (T4c). They exercise the public wire surface (bundle/record/frame serde, sha pinning, enum
+//! wire names, time helpers), so they live in the crate's `tests/` directory (cargo-test harness
+//! `wire`). Test bodies are unchanged; only the `use` header is re-pointed at the public crate
+//! paths. The deliberate W1 `#[ignore]` probe moves with them (see verify.sh EXPECTED_IGNORED).
+use lem_proto::*;
+use serde_json::json;
+
+const TEST_DEF_REV: &str = "0123456789abcdef";
+
+/// Inverse of `civil_from_days` (Howard Hinnant, public domain) — test-only helper so
+/// assertions are independent of the implementation under test.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn digits(s: &str, range: &std::ops::Range<usize>) -> bool {
+    s[range.clone()].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sample_policy() -> Policy {
+    Policy {
+        start_delay_s: 0.0,
+        heartbeat_s: 1.5,
+        max_line_bytes: 4096,
+        max_log_bytes: 64 * 1024 * 1024,
+        drain_timeout_s: 30.0,
+        restart_backoff: RestartBackoff {
+            initial_s: 1.0,
+            max_s: 60.0,
+            factor: 2.0,
+            crash_loop_limit: 5,
+        },
+        apply: ApplyPolicy::OnRestart,
+    }
+}
+
+fn sample_bundle() -> Bundle {
+    Bundle {
+        bridge: "unit-bridge".into(),
+        definition: "unit-def".into(),
+        definition_rev: TEST_DEF_REV.into(),
+        config_rev: "0123456789abcdef".into(),
+        launch: LaunchTemplate {
+            exe: "{{ cfg.exe }}".into(),
+            args: vec!["--serve".into(), "{{ each args }}".into()],
+            cwd: "{{ cfg.cwd }}".into(),
+            env_file: Some("{{ cfg.env_file }}".into()),
+            user: Some("{{ cfg.user }}".into()),
+            ulimits: vec![("nofile".into(), "65536".into())],
+            pid_match: Some("unit-engine --serve".into()),
+        },
+        schema: json!({"args": [{"name": "--max-context", "type": "int"}]}),
+        desired: json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "b"]}}),
+        extraction_spec: "[level.default]\nregex = 'x'\n".into(),
+        model: ModelRef {
+            name: "unit-model".into(),
+            sha256: "deadbeef".into(),
+            path: None,
+        },
+        policy: sample_policy(),
+        capabilities: json!({"supports_load": true}),
+        actions_toml: None,
+        probe_toml: None,
+        expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": {"MODE": "safe"}}),
+        grant: None,
+    }
+}
+
+/// Second, independent construction (every field written literally, not cloned) with the
+/// same content as `sample_bundle` — proves serialization field order is stable.
+fn independently_constructed_bundle() -> Bundle {
+    Bundle {
+        bridge: "unit-bridge".into(),
+        definition: "unit-def".into(),
+        definition_rev: TEST_DEF_REV.into(),
+        config_rev: "0123456789abcdef".into(),
+        launch: LaunchTemplate {
+            exe: "{{ cfg.exe }}".into(),
+            args: vec!["--serve".into(), "{{ each args }}".into()],
+            cwd: "{{ cfg.cwd }}".into(),
+            env_file: Some("{{ cfg.env_file }}".into()),
+            user: Some("{{ cfg.user }}".into()),
+            ulimits: vec![("nofile".into(), "65536".into())],
+            pid_match: Some("unit-engine --serve".into()),
+        },
+        schema: json!({"args": [{"name": "--max-context", "type": "int"}]}),
+        desired: json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "b"]}}),
+        extraction_spec: "[level.default]\nregex = 'x'\n".into(),
+        model: ModelRef {
+            name: "unit-model".into(),
+            sha256: "deadbeef".into(),
+            path: None,
+        },
+        policy: sample_policy(),
+        capabilities: json!({"supports_load": true}),
+        actions_toml: None,
+        probe_toml: None,
+        expected_rendered: json!({"exe": "/bin/true", "args": ["a", "b"], "cwd": "/tmp", "env": {"MODE": "safe"}}),
+        grant: None,
+    }
+}
+
+fn base_record() -> LogRecord {
+    LogRecord {
+        run_id: "unit-run".into(),
+        engine_id: "unit-bridge".into(),
+        config_rev: "0123456789abcdef".into(),
+        definition_rev: TEST_DEF_REV.into(),
+        seq: 1,
+        update_idx: 0,
+        ingest_ts: "2026-12-29T00:00:00.000Z".into(),
+        mono_ns: 1,
+        kind: RecordKind::Line,
+        ts_native: None,
+        ts_source: TsSource::Ingest,
+        level: "info".into(),
+        raw: "raw line".into(),
+        event: None,
+        fields: serde_json::Map::new(),
+        idle_s: None,
+    }
+}
+
+fn sample_record(seq: u64, update_idx: u32) -> LogRecord {
+    let mut r = base_record();
+    r.seq = seq;
+    r.update_idx = update_idx;
+    r
+}
+
+fn assert_hash_mutation_changes(
+    b: &Bundle,
+    base: &str,
+    label: &str,
+    mutate: impl FnOnce(&mut Bundle),
+) {
+    let mut m = b.clone();
+    mutate(&mut m);
+    assert_ne!(m.content_sha256(), base, "{label} must change content_sha256");
+}
+
+fn sample_frames() -> Vec<(Frame, &'static str)> {
+    vec![
+        (
+            Frame::Hello(Hello {
+                bridge: "unit-bridge".into(),
+                proto_version: 2,
+                token: "tok".into(),
+            }),
+            "hello",
+        ),
+        (Frame::AuthOk(AuthOk { epoch: Some(7) }), "auth_ok"),
+        (Frame::AuthOk(AuthOk { epoch: None }), "auth_ok"),
+        (
+            Frame::AuthErr(AuthErr {
+                reason: "bad token".into(),
+            }),
+            "auth_err",
+        ),
+        (
+            Frame::PullReq(PullReq {
+                bridge: "unit-bridge".into(),
+            }),
+            "pull_req",
+        ),
+        (
+            Frame::BundleOffer(BundleOffer {
+                bundle: sample_bundle(),
+            }),
+            "bundle_offer",
+        ),
+        (
+            Frame::BundleAck(BundleAck {
+                bundle_sha256: "abc".into(),
+            }),
+            "bundle_ack",
+        ),
+        (
+            Frame::BundleReject(BundleReject {
+                bundle_sha256: "abc".into(),
+                reason: "bad schema".into(),
+            }),
+            "bundle_reject",
+        ),
+        (
+            Frame::StatusFrame(StatusFrame {
+                bridge: "unit-bridge".into(),
+                bundle_sha256: "abc".into(),
+                config_rev: "0123456789abcdef".into(),
+                definition_rev: TEST_DEF_REV.into(),
+                state: BridgeState::WaitingForSecret,
+                drift: Some(DriftReport {
+                    field: "launch.args".into(),
+                    expected: "{{ cfg.args }}".into(),
+                    actual: "secret:unit_key".into(),
+                }),
+                telemetry: TelemetrySample {
+                    own_cpu_s: 1.5,
+                    rss_bytes: 1024,
+                    vram_held_mib: Some(512.0),
+                    vram_source: Some("nvml".into()),
+                },
+                grant: Some(json!({"gpu": 0})),
+                ts: "2026-12-29T00:00:00.000Z".into(),
+            }),
+            "status_frame",
+        ),
+        (
+            Frame::LogBatch(LogBatch {
+                records: vec![sample_record(1, 0), sample_record(1, 1)],
+            }),
+            "log_batch",
+        ),
+        (
+            Frame::LogAck(LogAck {
+                run_id: "unit-run".into(),
+                last_seq: 1,
+            }),
+            "log_ack",
+        ),
+        (
+            Frame::Command(Command {
+                name: "load".into(),
+                args: json!({"force": true}),
+            }),
+            "command",
+        ),
+        (
+            Frame::CommandResult(CommandResult {
+                ok: true,
+                detail: json!({"applied": true}),
+            }),
+            "command_result",
+        ),
+        (
+            Frame::Reconcile(Reconcile {
+                bridge: BridgeSync::BridgeBehind,
+            }),
+            "reconcile",
+        ),
+    ]
+}
+
+#[test]
+fn strip_utf8_bom_removes_only_one_leading_bom() {
+    // the AGENTS.md user-config rule: ONE leading BOM is stripped on read …
+    assert_eq!(strip_utf8_bom("\u{feff}KEY=VALUE\n"), "KEY=VALUE\n");
+    assert_eq!(strip_utf8_bom("\u{feff}"), "");
+    // … anything else is data and stays untouched
+    assert_eq!(strip_utf8_bom("plain text"), "plain text");
+    assert_eq!(strip_utf8_bom(""), "");
+    assert_eq!(strip_utf8_bom("A\u{feff}B"), "A\u{feff}B", "mid-text BOM is data");
+    assert_eq!(
+        strip_utf8_bom("\u{feff}\u{feff}X"),
+        "\u{feff}X",
+        "only ONE leading BOM is removed"
+    );
+}
+
+#[test]
+fn utc_now_shape_and_sanity_window() {
+    let before_d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let before = before_d.as_secs() as i64;
+    let before_ms = before_d.as_millis() as i64;
+    let s = now_utc();
+    let after_d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let after = after_d.as_secs() as i64;
+    let after_ms = after_d.as_millis() as i64;
+
+    // Exact RFC 3339 with ms shape: YYYY-MM-DDTHH:MM:SS.mmmZ (24 chars).
+    assert_eq!(s.len(), 24, "{s}");
+    assert_eq!(s.as_bytes()[4], b'-', "{s}");
+    assert_eq!(s.as_bytes()[7], b'-', "{s}");
+    assert_eq!(s.as_bytes()[10], b'T', "{s}");
+    assert_eq!(s.as_bytes()[13], b':', "{s}");
+    assert_eq!(s.as_bytes()[16], b':', "{s}");
+    assert_eq!(s.as_bytes()[19], b'.', "{s}");
+    assert_eq!(s.as_bytes()[23], b'Z', "{s}");
+    for r in [0..4, 5..7, 8..10, 11..13, 14..16, 17..19, 20..23] {
+        assert!(digits(&s, &r), "non-digit at {r:?} in {s}");
+    }
+
+    let y: i64 = s[0..4].parse().unwrap();
+    let m: i64 = s[5..7].parse().unwrap();
+    let d: i64 = s[8..10].parse().unwrap();
+    let hh: i64 = s[11..13].parse().unwrap();
+    let mm: i64 = s[14..16].parse().unwrap();
+    let ss: i64 = s[17..19].parse().unwrap();
+    let ms: i64 = s[20..23].parse().unwrap();
+
+    assert!(y >= 2025 && y <= 2100, "year out of sanity window: {y}");
+    assert!((1..=12).contains(&m), "month: {m}");
+    assert!((1..=31).contains(&d), "day: {d}");
+    assert!((0..=23).contains(&hh), "hour: {hh}");
+    assert!((0..=59).contains(&mm), "minute: {mm}");
+    assert!((0..=59).contains(&ss), "second: {ss}");
+    assert!((0..=999).contains(&ms), "millis: {ms}");
+
+    // The parsed fields reproduce the wall clock between the two probes — and the parsed
+    // milliseconds are compared against the actual sub-millisecond wall-clock window.
+    let secs = days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss;
+    assert!(
+        secs >= before && secs <= after,
+        "now_utc={s} parsed epoch secs {secs} outside [{before}, {after}]"
+    );
+    let parsed_ms = secs * 1000 + ms;
+    assert!(
+        parsed_ms >= before_ms && parsed_ms <= after_ms,
+        "now_utc={s} parsed epoch ms {parsed_ms} outside probe window [{before_ms}, {after_ms}]"
+    );
+}
+
+#[test]
+fn sha_stable() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn bundle_content_sha256_stable_and_sensitive_to_launch_desired_and_spec() {
+    let b = sample_bundle();
+    let base = b.content_sha256();
+    assert_eq!(base.len(), 64);
+    assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
+    // identical content ⇒ identical hash
+    assert_eq!(b.clone().content_sha256(), base);
+
+    // launch template mutation (exe template)
+    let mut launch_changed = b.clone();
+    launch_changed.launch.exe = "{{ cfg.other }}".into();
+    assert_ne!(launch_changed.content_sha256(), base);
+    // launch args template mutation
+    let mut args_changed = b.clone();
+    args_changed.launch.args.push("{{ each extra }}".into());
+    assert_ne!(args_changed.content_sha256(), base);
+
+    // desired config mutation changes the content hash
+    let mut desired_changed = b.clone();
+    desired_changed.desired = json!({"bridge": "unit-bridge", "launch": {"argv": ["a", "c"]}});
+    assert_ne!(desired_changed.content_sha256(), base);
+
+    // extraction spec mutation changes the content hash
+    let mut spec_changed = b.clone();
+    spec_changed.extraction_spec.push_str("\n# changed rule\n");
+    assert_ne!(spec_changed.content_sha256(), base);
+
+    // policy mutation also participates
+    let mut policy_changed = b.clone();
+    policy_changed.policy.heartbeat_s = 2.5;
+    assert_ne!(policy_changed.content_sha256(), base);
+}
+
+#[test]
+fn bundle_content_sha256_field_order_stable_two_constructions() {
+    let a = sample_bundle();
+    let b = independently_constructed_bundle();
+    assert_eq!(a, b, "two constructions must carry identical content");
+    assert_eq!(
+        serde_json::to_vec(&a).unwrap(),
+        serde_json::to_vec(&b).unwrap(),
+        "serialized bytes / field order must be identical across constructions"
+    );
+    assert_eq!(a.content_sha256(), b.content_sha256());
+    assert_eq!(a.content_sha256(), a.clone().content_sha256());
+
+    // JSON object key insertion order must not affect serialized bytes/hash: serde_json's
+    // Map is a BTreeMap by default (no preserve_order feature), so reverse insertion order
+    // still canonicalizes to sorted keys.
+    let mut desired_map = serde_json::Map::new();
+    desired_map.insert("launch".into(), json!({"argv": ["a", "b"]}));
+    desired_map.insert("bridge".into(), json!("unit-bridge"));
+    let mut c = independently_constructed_bundle();
+    c.desired = serde_json::Value::Object(desired_map);
+    assert_eq!(a.desired, c.desired, "same object content despite reversed insertion order");
+    assert_eq!(
+        serde_json::to_vec(&a).unwrap(),
+        serde_json::to_vec(&c).unwrap(),
+        "JSON map order canonicalizes regardless of construction order"
+    );
+    assert_eq!(a.content_sha256(), c.content_sha256());
+}
+
+#[test]
+fn log_record_serde_omits_empty_options_and_lowercases_enums() {
+    let v = serde_json::to_value(base_record()).unwrap();
+    let obj = v.as_object().unwrap();
+    assert!(!obj.contains_key("ts_native"), "omitted Option leaked: {v}");
+    assert!(!obj.contains_key("event"), "omitted Option leaked: {v}");
+    assert!(!obj.contains_key("idle_s"), "omitted Option leaked: {v}");
+    assert!(!obj.contains_key("fields"), "empty fields leaked: {v}");
+    assert!(!obj.contains_key("update_idx"), "update_idx 0 leaked: {v}");
+    assert_eq!(obj["kind"], json!("line"));
+    assert_eq!(obj["ts_source"], json!("ingest"));
+    assert_eq!(obj["definition_rev"], json!(TEST_DEF_REV));
+    assert!(obj["definition_rev"].is_string(), "definition_rev must be a hash16 string: {v}");
+
+    for (kind, expected) in [
+        (RecordKind::Line, "line"),
+        (RecordKind::Update, "update"),
+        (RecordKind::Gap, "gap"),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            format!("\"{expected}\"")
+        );
+    }
+    for (src, expected) in [(TsSource::Native, "native"), (TsSource::Ingest, "ingest")] {
+        assert_eq!(
+            serde_json::to_string(&src).unwrap(),
+            format!("\"{expected}\"")
+        );
+    }
+
+    // Present options / fields serialize and survive a roundtrip.
+    let mut full = base_record();
+    full.kind = RecordKind::Gap;
+    full.ts_source = TsSource::Native;
+    full.ts_native = Some("2026-10-07T21:43:08Z".into());
+    full.event = Some("oom".into());
+    full.idle_s = Some(1.2);
+    full.fields.insert("seconds".into(), json!(1.8));
+    let s = serde_json::to_string(&full).unwrap();
+    let back: LogRecord = serde_json::from_str(&s).unwrap();
+    assert_eq!(back.kind, RecordKind::Gap);
+    assert_eq!(back.ts_source, TsSource::Native);
+    assert_eq!(back.ts_native.as_deref(), Some("2026-10-07T21:43:08Z"));
+    assert_eq!(back.event.as_deref(), Some("oom"));
+    assert_eq!(back.idle_s, Some(1.2));
+    assert_eq!(back.fields["seconds"], json!(1.8));
+    assert_eq!(back.definition_rev, TEST_DEF_REV);
+    // omitted options deserialize back to None (not required keys)
+    let sparse = serde_json::to_string(&base_record()).unwrap();
+    let back_sparse: LogRecord = serde_json::from_str(&sparse).unwrap();
+    assert!(back_sparse.ts_native.is_none() && back_sparse.event.is_none() && back_sparse.idle_s.is_none());
+    assert!(back_sparse.fields.is_empty());
+    assert_eq!(back_sparse.update_idx, 0, "missing update_idx defaults to 0");
+}
+
+#[test]
+fn log_record_update_idx_omitted_at_zero_and_roundtrips_when_nonzero() {
+    let first = base_record();
+    let v = serde_json::to_value(&first).unwrap();
+    assert!(!v.as_object().unwrap().contains_key("update_idx"), "{v}");
+
+    let mut update = base_record();
+    update.kind = RecordKind::Update;
+    update.seq = 7;
+    update.update_idx = 2;
+    let s = serde_json::to_string(&update).unwrap();
+    assert!(s.contains("\"update_idx\":2"), "{s}");
+    let back: LogRecord = serde_json::from_str(&s).unwrap();
+    assert_eq!(back.update_idx, 2);
+    assert_eq!(back.seq, 7);
+    assert_eq!(back.kind, RecordKind::Update);
+    assert_eq!(back.definition_rev, TEST_DEF_REV);
+    // two constructions of the same record serialize identically (field order stable)
+    assert_eq!(s, serde_json::to_string(&update.clone()).unwrap());
+}
+
+#[test]
+fn wire_enums_use_plan_4_4_lowercase_names() {
+    for (state, wire) in [
+        (BridgeState::Stopped, "stopped"),
+        (BridgeState::Starting, "starting"),
+        (BridgeState::Ready, "ready"),
+        (BridgeState::Draining, "draining"),
+        (BridgeState::CrashLoop, "crash_loop"),
+        (BridgeState::WaitingForSecret, "waiting_for_secret"),
+        (BridgeState::Unloaded, "unloaded"),
+    ] {
+        assert_eq!(serde_json::to_string(&state).unwrap(), format!("\"{wire}\""));
+        let back: BridgeState = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+        assert_eq!(back, state);
+    }
+    for (policy, wire) in [
+        (ApplyPolicy::Hot, "hot"),
+        (ApplyPolicy::OnRestart, "on_restart"),
+        (ApplyPolicy::Manual, "manual"),
+    ] {
+        assert_eq!(serde_json::to_string(&policy).unwrap(), format!("\"{wire}\""));
+        let back: ApplyPolicy = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+        assert_eq!(back, policy);
+    }
+    for (sync, wire) in [
+        (BridgeSync::BridgeBehind, "bridge_behind"),
+        (BridgeSync::BridgeAhead, "bridge_ahead"),
+        (BridgeSync::InSync, "in_sync"),
+    ] {
+        assert_eq!(serde_json::to_string(&sync).unwrap(), format!("\"{wire}\""));
+        let back: BridgeSync = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+        assert_eq!(back, sync);
+    }
+}
+
+#[test]
+fn bundle_content_sha256_covers_grant_actions_probe_and_all_bundle_fields() {
+    let b = sample_bundle();
+    let base = b.content_sha256();
+
+    // grant: None vs Some, and the chosen Some value participates
+    let mut grant_some = b.clone();
+    grant_some.grant = Some(json!({"gpu": 0, "cores": [1, 2], "epoch": 7}));
+    assert_ne!(grant_some.content_sha256(), base, "grant Some vs None must change hash");
+    let mut grant_none = grant_some.clone();
+    grant_none.grant = None;
+    assert_eq!(grant_none.content_sha256(), base, "grant None returns to the base hash");
+    assert_hash_mutation_changes(&grant_some, &grant_some.content_sha256(), "grant value", |x| {
+        x.grant = Some(json!({"gpu": 1, "cores": [1, 2], "epoch": 7}));
+    });
+
+    // actions_toml: Some vs None and raw bytes content sensitivity
+    let mut actions = b.clone();
+    actions.actions_toml = Some("[load]\nkind = \"reload\"\n".into());
+    assert_ne!(actions.content_sha256(), base, "actions_toml Some vs None must change hash");
+    let actions_reload = actions.content_sha256();
+    actions.actions_toml = Some("[load]\nkind = \"signal\"\n".into());
+    assert_ne!(actions.content_sha256(), actions_reload, "actions_toml value must change hash");
+    actions.actions_toml = None;
+    assert_eq!(actions.content_sha256(), base, "actions_toml None returns to the base hash");
+
+    // probe_toml: Some vs None
+    let mut probe = b.clone();
+    probe.probe_toml = Some("[health]\nregex = 'ok'\n".into());
+    assert_ne!(probe.content_sha256(), base, "probe_toml Some vs None must change hash");
+    probe.probe_toml = None;
+    assert_eq!(probe.content_sha256(), base, "probe_toml None returns to the base hash");
+
+    // launch template fields beyond exe/args (cwd/env_file/user/ulimits/pid_match)
+    assert_hash_mutation_changes(&b, &base, "launch.cwd", |x| x.launch.cwd = "{{ cfg.other_cwd }}".into());
+    assert_hash_mutation_changes(&b, &base, "launch.env_file", |x| x.launch.env_file = None);
+    assert_hash_mutation_changes(&b, &base, "launch.user", |x| x.launch.user = None);
+    assert_hash_mutation_changes(&b, &base, "launch.ulimits", |x| {
+        x.launch.ulimits.push(("nproc".into(), "4096".into()));
+    });
+    assert_hash_mutation_changes(&b, &base, "launch.pid_match", |x| x.launch.pid_match = None);
+
+    // schema / desired / extraction / model / capabilities / expected_rendered
+    assert_hash_mutation_changes(&b, &base, "schema", |x| x.schema = json!({"args": []}));
+    assert_hash_mutation_changes(&b, &base, "model.path", |x| x.model.path = Some("/models/x".into()));
+    assert_hash_mutation_changes(&b, &base, "model.sha256", |x| x.model.sha256 = "feedface".into());
+    assert_hash_mutation_changes(&b, &base, "capabilities", |x| {
+        x.capabilities = json!({"supports_load": false});
+    });
+    assert_hash_mutation_changes(&b, &base, "expected_rendered", |x| {
+        x.expected_rendered = json!({"exe": "/bin/true", "args": ["z"], "cwd": "/tmp", "env": {}});
+    });
+
+    // identity/revision fields all participate too
+    assert_hash_mutation_changes(&b, &base, "bridge", |x| x.bridge = "unit-bridge-2".into());
+    assert_hash_mutation_changes(&b, &base, "definition", |x| x.definition = "unit-def-2".into());
+    assert_hash_mutation_changes(&b, &base, "definition_rev", |x| x.definition_rev = "fedcba9876543210".into());
+    assert_hash_mutation_changes(&b, &base, "config_rev", |x| x.config_rev = "fedcba9876543210".into());
+
+    // policy: every field incl. restart_backoff + apply
+    assert_hash_mutation_changes(&b, &base, "policy.apply", |x| x.policy.apply = ApplyPolicy::Manual);
+    assert_hash_mutation_changes(&b, &base, "policy.start_delay_s", |x| x.policy.start_delay_s = 9.5);
+    assert_hash_mutation_changes(&b, &base, "policy.max_line_bytes", |x| x.policy.max_line_bytes = 8192);
+    assert_hash_mutation_changes(&b, &base, "policy.max_log_bytes", |x| {
+        x.policy.max_log_bytes = 128 * 1024 * 1024;
+    });
+    assert_hash_mutation_changes(&b, &base, "policy.drain_timeout_s", |x| x.policy.drain_timeout_s = 60.0);
+    assert_hash_mutation_changes(&b, &base, "policy.restart_backoff.initial_s", |x| {
+        x.policy.restart_backoff.initial_s = 2.5;
+    });
+    assert_hash_mutation_changes(&b, &base, "policy.restart_backoff.max_s", |x| {
+        x.policy.restart_backoff.max_s = 120.0;
+    });
+    assert_hash_mutation_changes(&b, &base, "policy.restart_backoff.factor", |x| {
+        x.policy.restart_backoff.factor = 3.0;
+    });
+    assert_hash_mutation_changes(&b, &base, "policy.restart_backoff.crash_loop_limit", |x| {
+        x.policy.restart_backoff.crash_loop_limit = 9;
+    });
+}
+
+#[test]
+fn bundle_wire_shape_has_no_pre_rendered_key_after_t2_retirement() {
+    let v = serde_json::to_value(sample_bundle()).unwrap();
+    let obj = v.as_object().unwrap();
+    assert!(
+        !obj.contains_key("pre_rendered"),
+        "Bundle v2 after T2 must not carry retired pre_rendered: {v}"
+    );
+    assert_eq!(v["launch"]["exe"], json!("{{ cfg.exe }}"));
+    assert_eq!(v["launch"]["args"], json!(["--serve", "{{ each args }}"]));
+}
+
+#[test]
+fn log_record_gap_never_carries_update_idx_and_definition_rev_is_string() {
+    let mut gap = base_record();
+    gap.kind = RecordKind::Gap;
+    gap.raw.clear();
+    gap.level = "gap".into();
+    gap.idle_s = Some(1.4);
+    gap.update_idx = 0;
+    let v = serde_json::to_value(&gap).unwrap();
+    let obj = v.as_object().unwrap();
+    assert_eq!(v["kind"], json!("gap"));
+    assert!(
+        !obj.contains_key("update_idx"),
+        "gap record must omit update_idx 0: {v}"
+    );
+    let s = serde_json::to_string(&gap).unwrap();
+    assert!(!s.contains("update_idx"), "gap wire record must have no update_idx key: {s}");
+    assert_eq!(v["definition_rev"], json!(TEST_DEF_REV));
+    assert!(v["definition_rev"].is_string(), "definition_rev must be a hash16 string: {v}");
+    let back: LogRecord = serde_json::from_str(&s).unwrap();
+    assert_eq!(back.kind, RecordKind::Gap);
+    assert_eq!(back.update_idx, 0, "missing update_idx deserializes to 0");
+    assert_eq!(back.definition_rev, TEST_DEF_REV, "definition_rev string roundtrips");
+    assert_eq!(back.idle_s, Some(1.4));
+}
+
+#[test]
+fn wire_enums_reject_kebab_camel_capitalized_and_misspelled_spellings() {
+    // PLAN §4.4 wire names are verbatim snake_case/lowercase; kebab/camel/Capitalized and
+    // typo variants must NOT deserialize, so a rename to another convention fails loudly.
+    for bad in [
+        "stopped_x", "Stopped", "starting-state", "ready!", "Draining", "draining_out",
+        "crash-loop", "crashLoop", "CrashLoop", "waiting-for-secret", "waitingForSecret",
+        "WaitingForSecret", "waiting_for_secret ", "unloaded_x", "Unloaded",
+    ] {
+        assert!(
+            serde_json::from_str::<BridgeState>(&format!("\"{bad}\"")).is_err(),
+            "BridgeState must reject non-PLAN wire spelling {bad:?}"
+        );
+    }
+    for bad in ["hot!", "Hot", "on-restart", "OnRestart", "onrestart", "ON_RESTART", "Manual"] {
+        assert!(
+            serde_json::from_str::<ApplyPolicy>(&format!("\"{bad}\"")).is_err(),
+            "ApplyPolicy must reject non-PLAN wire spelling {bad:?}"
+        );
+    }
+    for bad in [
+        "bridge-behind", "bridgeBehind", "BridgeBehind", "bridgebehind",
+        "bridge-ahead", "BridgeAhead", "in-sync", "inSync", "InSync", "insync",
+    ] {
+        assert!(
+            serde_json::from_str::<BridgeSync>(&format!("\"{bad}\"")).is_err(),
+            "BridgeSync must reject non-PLAN wire spelling {bad:?}"
+        );
+    }
+    for bad in ["Line", "LINE", "Update", "UPDATE", "Gap", "GAP", "lines"] {
+        assert!(
+            serde_json::from_str::<RecordKind>(&format!("\"{bad}\"")).is_err(),
+            "RecordKind must reject non-PLAN wire spelling {bad:?}"
+        );
+    }
+    for bad in ["Native", "NATIVE", "Ingest", "INGEST", "native-ts", "ingest_ts"] {
+        assert!(
+            serde_json::from_str::<TsSource>(&format!("\"{bad}\"")).is_err(),
+            "TsSource must reject non-PLAN wire spelling {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn frame_envelopes_roundtrip_every_kind_with_lowercase_type_tag() {
+    let frames = sample_frames();
+    assert_eq!(frames.len(), 14, "13 frame kinds, AuthOk covered both epoch Some/None");
+    let mut seen_tags: Vec<&str> = Vec::new();
+    for (frame, tag) in frames {
+        if !seen_tags.contains(&tag) {
+            seen_tags.push(tag);
+        }
+        let json_str = serde_json::to_string(&frame).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["type"], json!(tag), "frame type tag: {json_str}");
+        // exact raw bytes pin: the type tag must serialize as `"type":"<tag>"` verbatim.
+        assert!(
+            json_str.contains(&format!("\"type\":\"{tag}\"")),
+            "raw JSON must carry exact type tag bytes `\"type\":\"{tag}\"`: {json_str}"
+        );
+        assert!(
+            tag.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+            "type tag must be a lowercase kind string: {tag}"
+        );
+        let back: Frame = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(back, frame, "roundtrip mismatch for {tag}: {json_str}");
+        assert_eq!(serde_json::to_string(&back).unwrap(), json_str);
+    }
+    seen_tags.sort_unstable();
+    let mut expected_tags = vec![
+        "hello", "auth_ok", "auth_err", "pull_req", "bundle_offer", "bundle_ack",
+        "bundle_reject", "status_frame", "log_batch", "log_ack", "command",
+        "command_result", "reconcile",
+    ];
+    expected_tags.sort_unstable();
+    assert_eq!(seen_tags, expected_tags, "all 13 frame kinds covered");
+}
+
+#[test]
+fn frame_envelope_wrong_type_payloads_fail_cleanly_for_every_kind() {
+    // Negative serde coverage for each of the 13 variants: wrong scalar types or missing
+    // required fields. Deserialization must return Err, never panic or silently pick a
+    // different variant. `status_frame` is checked both with an incomplete payload and
+    // explicitly with a fully valid BundleOffer payload retagged as status_frame (the
+    // W1 required example).
+    let negatives: [(&str, serde_json::Value); 13] = [
+        (
+            "hello",
+            json!({"type": "hello", "bridge": 123, "proto_version": "two", "token": false}),
+        ),
+        ("auth_ok", json!({"type": "auth_ok", "epoch": "not-a-u64"})),
+        ("auth_err", json!({"type": "auth_err", "reason": ["bad"]})),
+        ("pull_req", json!({"type": "pull_req", "bridge": false})),
+        ("bundle_offer", json!({"type": "bundle_offer", "bundle": "not-a-bundle"})),
+        ("bundle_ack", json!({"type": "bundle_ack", "bundle_sha256": 42})),
+        (
+            "bundle_reject",
+            json!({"type": "bundle_reject", "bundle_sha256": 42, "reason": []}),
+        ),
+        (
+            "status_frame",
+            json!({"type": "status_frame", "bridge": "unit-bridge", "state": "ready"}),
+        ),
+        ("log_batch", json!({"type": "log_batch", "records": [{"run_id": "r"}]})),
+        ("log_ack", json!({"type": "log_ack", "run_id": 123, "last_seq": "one"})),
+        ("command", json!({"type": "command", "name": false, "args": null})),
+        ("command_result", json!({"type": "command_result", "ok": "true", "detail": null})),
+        ("reconcile", json!({"type": "reconcile", "bridge": "unit-bridge"})),
+    ];
+    for (tag, payload) in negatives {
+        let raw = serde_json::to_string(&payload).unwrap();
+        let res = serde_json::from_str::<Frame>(&raw);
+        assert!(
+            res.is_err(),
+            "wrong-type payload for `{tag}` silently deserialized instead of erroring: {raw} -> {:?}",
+            res
+        );
+    }
+
+    // W1 explicit example: a complete BundleOffer frame JSON retagged `status_frame` must
+    // fail (missing StatusFrame required fields), not silently become another variant.
+    let offer_raw = serde_json::to_string(&Frame::BundleOffer(BundleOffer {
+        bundle: sample_bundle(),
+    }))
+    .unwrap();
+    let mut offer_obj: serde_json::Value = serde_json::from_str(&offer_raw).unwrap();
+    offer_obj.as_object_mut().unwrap().insert("type".into(), json!("status_frame"));
+    let retagged = serde_json::to_string(&offer_obj).unwrap();
+    let parsed = serde_json::from_str::<Frame>(&retagged);
+    assert!(
+        parsed.is_err(),
+        "BundleOffer payload parsed as status_frame must error: {retagged} -> {:?}",
+        parsed
+    );
+    let err_text = parsed.unwrap_err().to_string();
+    assert!(!err_text.is_empty(), "deserialize error must carry a diagnostic");
+
+    // Unknown / mis-spelled / missing tags and malformed JSON fail cleanly too.
+    for raw in [
+        r#"{"type":"unknown_frame"}"#,
+        r#"{"type":"StatusFrame","bridge":"b"}"#,
+        r#"{"type":"status-frame","bridge":"b"}"#,
+        r#"{"type":"bundle-offer","bundle":{}}"#,
+        r#"{"type":"AuthOk","epoch":7}"#,
+        r#"{"bridge":"unit-bridge","proto_version":2,"token":"tok"}"#,
+        r#""#,
+        r#"not-json"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Frame>(raw).is_err(),
+            "bad frame envelope must fail cleanly: {raw}"
+        );
+    }
+}
+
+/// W1 adversarial probe (current gap, #[ignore] so the passing gate stays honest): the
+/// frame structs are permissive serde structs — no `deny_unknown_fields`, and missing
+/// `Option` fields default to `None`. So a foreign frame payload retagged under some
+/// targets (auth_ok accepts any object; auth_err accepts bundle_reject's reason;
+/// pull_req accepts hello/status_frame/reconcile's bridge string; bundle_ack accepts
+/// bundle_reject/status_frame's bundle_sha256) silently deserializes instead of failing.
+/// A strict wire decoder would reject every foreign payload via `deny_unknown_fields`
+/// (and AuthOk's `epoch` presence pin). This probe asserts that strict behavior; running
+/// it with `--ignored` fails and lists every silently accepted pair (repro command:
+/// `cargo test -p lem-proto frame_envelope_probe_foreign_payloads -- --ignored --nocapture`).
+#[test]
+#[ignore = "W1 probe: wrong-type/foreign payloads silently accepted under lenient targets (no deny_unknown_fields + missing Option fields default None); strict cross-type rejection gap"]
+fn frame_envelope_probe_foreign_payloads_must_fail_under_every_target_tag() {
+    let frames = sample_frames();
+    let mut target_tags: Vec<&str> = frames.iter().map(|(_, tag)| *tag).collect();
+    target_tags.sort_unstable();
+    target_tags.dedup();
+    let mut accepted: Vec<(String, String, String)> = Vec::new();
+    for (src, src_tag) in &frames {
+        let raw = serde_json::to_string(src).unwrap();
+        for target_tag in &target_tags {
+            if src_tag == target_tag {
+                continue;
+            }
+            let mut obj: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            obj.as_object_mut().unwrap().insert("type".into(), json!(*target_tag));
+            let candidate = serde_json::to_string(&obj).unwrap();
+            if serde_json::from_str::<Frame>(&candidate).is_ok() {
+                accepted.push((src_tag.to_string(), target_tag.to_string(), candidate));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "foreign payloads silently accepted under other type tags (expected strict rejection): {accepted:#?}"
+    );
+}
