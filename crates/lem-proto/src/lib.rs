@@ -18,10 +18,11 @@
 //!
 //! ## Zero logic (§19)
 //!
-//! This crate is serde types, enum wire strings, `sha256_hex`, `content_sha256`, `now_utc` and
-//! tiny helpers only — plus the §4.5 bridge-name wire-contract validator (`validate_bridge_name`,
-//! a pure string predicate shared by CLI and bridge so the rule is single-sourced). Rendering,
-//! bundle validation, supervision and transport live in lem-bridge/later waves (T2/T4/T8).
+//! This crate is serde types, enum wire strings, `sha256_hex`, `content_sha256`, `now_utc`,
+//! `strip_utf8_bom` and tiny helpers only — plus the §4.5 bridge-name wire-contract validator
+//! (`validate_bridge_name`, a pure string predicate shared by CLI and bridge so the rule is
+//! single-sourced). Rendering, bundle validation, supervision and transport live in
+//! lem-bridge/later waves (T2/T4/T8).
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -445,6 +446,15 @@ pub fn now_utc() -> String {
     )
 }
 
+/// AGENTS.md rule (user-editable config files): strip ONE leading UTF-8 BOM (U+FEFF) when
+/// READING such a file — single source for the CLI loaders (desired.toml / definition.toml /
+/// extract.toml), the registry `config.get` door and the bridge `env_file` reader. Only the
+/// LEADING BOM is removed; a BOM anywhere else in the text is data and is never stripped
+/// (tool/model inputs keep their BOMs — this helper is for user-edited config files only).
+pub fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 /// Howard Hinnant's civil_from_days (public domain).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -478,6 +488,22 @@ mod tests {
 
     fn digits(s: &str, range: &std::ops::Range<usize>) -> bool {
         s[range.clone()].bytes().all(|b| b.is_ascii_digit())
+    }
+
+    #[test]
+    fn strip_utf8_bom_removes_only_one_leading_bom() {
+        // the AGENTS.md user-config rule: ONE leading BOM is stripped on read …
+        assert_eq!(strip_utf8_bom("\u{feff}KEY=VALUE\n"), "KEY=VALUE\n");
+        assert_eq!(strip_utf8_bom("\u{feff}"), "");
+        // … anything else is data and stays untouched
+        assert_eq!(strip_utf8_bom("plain text"), "plain text");
+        assert_eq!(strip_utf8_bom(""), "");
+        assert_eq!(strip_utf8_bom("A\u{feff}B"), "A\u{feff}B", "mid-text BOM is data");
+        assert_eq!(
+            strip_utf8_bom("\u{feff}\u{feff}X"),
+            "\u{feff}X",
+            "only ONE leading BOM is removed"
+        );
     }
 
     #[test]

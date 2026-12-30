@@ -837,7 +837,18 @@ fn validate_shapes(b: &Bundle, reports: &mut Vec<ValidationReport>) {
             for prefix in ["secret:", "env_file:"] {
                 if let Some(rest) = s.strip_prefix(prefix) {
                     let path = format!("desired.env.{k}");
-                    if rest.contains("..") || rest.starts_with('/') {
+                    if rest.is_empty() {
+                        // E7 pin: a bare prefix is never a valid reference — refused at
+                        // validate time (the secrets layer refuses it defensively too).
+                        reports.push(ValidationReport::new(
+                            &path,
+                            "desired.ref_empty",
+                            format!(
+                                "{prefix} reference has an empty name/path (§4.4 pin: a missing \
+                                 secret is a refusal, never an empty string)"
+                            ),
+                        ));
+                    } else if rest.contains("..") || rest.starts_with('/') {
                         reports.push(ValidationReport::new(
                             &path,
                             "desired.ref_escape",
@@ -1184,6 +1195,32 @@ mod tests {
         let arr = negative_bundle(|b| b.desired = Value::Array(vec![]));
         let reps2 = reports_for(&arr);
         assert!(has_report(&reps2, "desired", "desired.decode"), "{reps2:?}");
+    }
+
+    /// E7 pin: a bare `secret:` / `env_file:` prefix with an empty name/path is refused at
+    /// validate time with `desired.ref_empty` (the secrets layer refuses it defensively too —
+    /// see secrets.rs `empty_secret_and_env_file_refs_refuse_defensively_at_secrets_layer`).
+    #[test]
+    fn empty_secret_and_env_file_refs_are_refused_at_validate_time() {
+        let b = negative_bundle(|b| b.desired["env"]["TEST_NAME"] = json!("secret:"));
+        let reps = reports_for(&b);
+        assert!(
+            has_report(&reps, "desired.env.TEST_NAME", "desired.ref_empty"),
+            "bare secret: prefix must report desired.ref_empty: {reps:?}"
+        );
+        assert_eq!(reps.len(), 1, "only the empty-ref report: {reps:?}");
+        assert!(
+            reps.iter().all(|r| r.message.contains("empty name/path")),
+            "{reps:?}"
+        );
+
+        let b2 = negative_bundle(|b| b.desired["env"]["TEST_NAME"] = json!("env_file:"));
+        let reps2 = reports_for(&b2);
+        assert!(
+            has_report(&reps2, "desired.env.TEST_NAME", "desired.ref_empty"),
+            "bare env_file: prefix must report desired.ref_empty: {reps2:?}"
+        );
+        assert_eq!(reps2.len(), 1, "{reps2:?}");
     }
 
     #[test]

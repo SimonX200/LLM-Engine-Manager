@@ -152,9 +152,11 @@ fn invoke(name: &str, args: &serde_json::Value, store: &Store, artifacts: &Path)
                 ));
             };
             let rel = format!("bridges/{b}/desired.toml");
+            // BOM-stripped on read (AGENTS.md user-editable-config rule; single-source helper
+            // in lem_proto) — the door never hands a BOM back to CLI/MCP callers.
             match (store.read_str(&rel), store.revision_of(&rel)) {
-                (Ok(toml), Ok(rev)) => ToolOutcome::Data(
-                    serde_json::json!({"bridge": b, "revision": rev, "desired_toml": toml}),
+                (Ok(desired_src), Ok(rev)) => ToolOutcome::Data(
+                    serde_json::json!({"bridge": b, "revision": rev, "desired_toml": lem_proto::strip_utf8_bom(&desired_src)}),
                 ),
                 _ => ToolOutcome::Error(err_record(
                     "no_such_bridge",

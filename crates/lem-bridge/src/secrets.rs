@@ -4,22 +4,57 @@
 //!
 //! Rules (§4.4):
 //! - `bundle.json` never carries a resolved value — only `secret:<name>` or `env_file:<path>`.
-//! - `secret:<name>` resolves locally from the read-only secrets dir `<root>/<name>`; each entry
-//!   in that dir must be a regular file, group/other permissions clear (`mode & 0o077 == 0`,
-//!   0400/0600 accepted), owner-readable and at most 64 KiB — otherwise fail closed with code
-//!   `secret_mode` / `secret_not_regular` / `secret_size`.
+//! - `secret:<name>` resolves locally from the read-only secrets dir `<root>/<name>`. The mode
+//!   gate is the PINNED §4.4 interpretation (review M13/M15 matrix): a secret file is accepted
+//!   only when ALL of these hold —
+//!   - `mode & 0o077 == 0`  (owner-only: no group/other bits at all — 0040 group-readable REJECTED)
+//!   - `mode & 0o111 == 0`  (no exec bits — 0700/0707/0100 rejected)
+//!   - `mode & 0o7000 == 0` (no setuid/setgid/sticky — 4600/2600/1600 rejected)
+//!   - `mode & 0o400 != 0`  (owner must be able to read — 0200 write-only rejected)
+//!   ⇒ the accepted set is exactly {0400, 0600} (the "0400/0600 class"); everything else fails
+//!   closed with `secret_mode`. The size cap is 64 KiB (`secret_size`), and entries must be
+//!   regular files (`secret_not_regular`).
+//! - Reads are fd-based (review M14, TOCTOU mitigation): after containment canonicalization the
+//!   file is opened with O_NOFOLLOW, the OPEN fd is fstat'ed for the regular/mode/size gates and
+//!   the content is read from that SAME fd capped at 64 KiB + 1 bytes — a path swapped after
+//!   canonicalization fails at open, and growth past the cap fails closed instead of being read.
+//!   The residual race window (content changing between fstat and read) is mitigated, not
+//!   unit-testable; the cap bounds the damage either way.
 //! - Containment: path resolution canonicalizes both the root and the target and requires the
 //!   canonical target to stay under the root. Any symlink escape, absolute/`..` secret reference
 //!   or contained-root escape fails closed (`secret_escape` / `env_file_escape`) rather than
 //!   becoming a path-traversal surprise at spawn.
+//! - K8s projected-volume layout (review M13): the secrets-dir scan SKIPS entries whose file NAME
+//!   starts with '.' (volume-internal `..data` symlinks and `..2024_01_01_00_00_00` timestamp
+//!   dirs) instead of failing the whole scan; every non-dot entry still gets the full fail-closed
+//!   scan (containment, regular, mode, size). A referenced secret may legitimately be a symlink
+//!   THROUGH `..data` into a timestamp dir — canonical containment still applies, and the mode
+//!   gate applies to the referenced file wherever it resolves.
 //! - A missing secret or env_file is a refusal, never an empty string: `missing_secret` (the
-//!   supervisor maps it to `waiting_for_secret`, §4.4 boot policy).
-//! - `env_file:<path>` parses `KEY=VALUE` lines (blank lines and `#` comments skipped; first
-//!   occurrence of a KEY wins; values verbatim, trimmed only of trailing `\r\n`, so trailing
-//!   spaces survive). Parsed keys merge into the resolved env map. Precedence, documented:
-//!   an explicit env entry — `secret:` or plain literal — wins over an `env_file` value for the
-//!   same key; env_file keys are merged only where the env map does not already define that
-//!   key. The env_file directive's carrier key itself is consumed (not passed literally).
+//!   supervisor maps it to `waiting_for_secret`, §4.4 boot policy). EVERY `missing` entry is
+//!   prefixed — `secret:<name>` for secret refs, `env_file:<path>` for env_file refs (review E5
+//!   unified shape) — sorted and deduped, in both the error type and the `status.json` the
+//!   waiting_for_secret path writes. Containment violations (escapes) and non-regular targets are
+//!   ERROR class (`secret_escape` / `env_file_escape` / `*_not_regular`), NEVER missing/waiting.
+//! - `env_file:<path>` grammar (pinned, review M13/W3): a leading UTF-8 BOM is stripped on read
+//!   (AGENTS.md user-config rule); a NUL byte ANYWHERE rejects the file (`env_file.nul` — env
+//!   files are KEY=VALUE text, never binary); blank lines and `#` comment lines are skipped; a
+//!   non-blank non-comment line without '=' rejects with its 1-based line number
+//!   (`env_file.malformed`); a key containing ANY whitespace (leading, trailing or interior)
+//!   rejects with its line number; an empty key (`=VALUE`) is skipped (no key to merge); lines
+//!   split on the FIRST '=' and values are kept verbatim (only trailing `\r\n` trimmed, so
+//!   trailing spaces and any '=' inside the value survive); a last line without a trailing
+//!   newline is accepted; first occurrence of a KEY wins. Parsed keys merge into the resolved env
+//!   map. Precedence, documented: an explicit env entry — `secret:` or plain literal — wins over
+//!   an `env_file` value for the same key; env_file keys are merged only where the env map does
+//!   not already define that key. The env_file directive's carrier key itself is consumed (not
+//!   passed literally). TWO env_file directives merge in CARRIER-KEY order: `desired.env` is a
+//!   JSON object and serde_json::Map's default is a BTreeMap, so iteration — and therefore the
+//!   env_file load order — is alphabetical by env KEY, never declaration order; when two files
+//!   set the same KEY, the alphabetically-first carrier's file wins (first-wins).
+//! - A bare `secret:` / `env_file:` prefix with an empty name/path is refused at validate time
+//!   (`desired.ref_empty`, validate.rs) AND refused defensively here (`secret_escape` /
+//!   `env_file_escape`) — a missing name is never an empty string (review E7).
 //! - Conservative v1 scrub rule (documented): EVERY value resolved from a `secret:` ref or an
 //!   `env_file:` source enters the scrub set (even an env_file value overridden by a secret or
 //!   plain entry — env_file may carry secrets), while plain literal env values NEVER do.
@@ -38,13 +73,48 @@ use std::path::{Component, Path, PathBuf};
 
 /// §4.4 secret size cap: 64 KiB per secret / env_file source.
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
-/// Group/other permission bits must all be clear (mode & 0o077 == 0).
+/// Group/other permission bits must all be clear (mode & 0o077 == 0) — owner-only secrets.
 pub const SECRET_MODE_FORBIDDEN_MASK: u32 = 0o077;
-/// Owner must at least be able to read the secret file (0400/0600 ok).
+/// Owner must at least be able to read the secret file (0400/0600 ok; 0200 write-only refused).
 pub const SECRET_OWNER_READ_BIT: u32 = 0o400;
+/// Exec bits must be clear (mode & 0o111 == 0) — a secret file is never executable (pinned §4.4
+/// interpretation, review M13/M15: 0700/0707/0100 refused).
+pub const SECRET_MODE_EXEC_MASK: u32 = 0o111;
+/// setuid/setgid/sticky must be clear (mode & 0o7000 == 0) — special bits refused (4600/2600/1600).
+pub const SECRET_MODE_SPECIAL_MASK: u32 = 0o7000;
+
+/// The PINNED §4.4 mode interpretation (review M13/M15 matrix), single source for the open-time
+/// dir scan, the declared-name check and the resolve-time fd gate: accepted ⇔ owner-only
+/// (`0o077` clear — 0040 group-readable is REJECTED), no exec bits (`0o111` clear), no
+/// setuid/setgid/sticky (`0o7000` clear) and owner-readable (`0o400` set). The accepted set is
+/// therefore exactly {0400, 0600} — the "0400/0600 class".
+pub fn secret_mode_ok(mode: u32) -> bool {
+    mode & SECRET_MODE_FORBIDDEN_MASK == 0
+        && mode & SECRET_MODE_EXEC_MASK == 0
+        && mode & SECRET_MODE_SPECIAL_MASK == 0
+        && mode & SECRET_OWNER_READ_BIT != 0
+}
+
+/// The fail-closed `secret_mode` message naming every rule of the pinned matrix (kept in one
+/// place so the open scan, the declared-name check and the fd gate report identically).
+fn secret_mode_message(path: &Path, mode: u32) -> SecretError {
+    SecretError::new(
+        "secret_mode",
+        format!(
+            "secret file {} mode {:04o}: §4.4 owner-only class required — mode & 0o077 == 0 \
+             (no group/other bits), mode & 0o111 == 0 (no exec bits), mode & 0o7000 == 0 \
+             (no setuid/setgid/sticky), owner-readable (0400/0600 accepted)",
+            path.display(),
+            mode
+        ),
+    )
+}
 
 /// Typed fail-closed error with a stable code. `missing_secret` carries the missing refs list
-/// (`missing`) so `waiting_for_secret` status and the error message stay one source.
+/// (`missing`) so `waiting_for_secret` status and the error message stay one source. EVERY entry
+/// of `missing` is prefixed — `secret:<name>` for secret refs, `env_file:<path>` for env_file
+/// refs (review E5 unified shape) — sorted and deduped; escapes are ERROR class and never ride
+/// `missing`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretError {
     pub code: &'static str,
@@ -83,7 +153,8 @@ impl std::fmt::Display for SecretError {
 impl std::error::Error for SecretError {}
 
 fn missing_secret_name(name: &str) -> SecretError {
-    SecretError::missing_refs(vec![name.to_string()])
+    // E5 unified shape: secret refs are ALWAYS prefixed `secret:<name>` in `missing`
+    SecretError::missing_refs(vec![format!("secret:{name}")])
 }
 fn missing_env_file_ref(path: &str) -> SecretError {
     SecretError::missing_refs(vec![format!("env_file:{path}")])
@@ -118,16 +189,8 @@ fn check_secret_file_meta(path: &Path, meta: &fs::Metadata) -> Result<(), Secret
         ));
     }
     let mode = meta.permissions().mode() & 0o7777;
-    if mode & SECRET_MODE_FORBIDDEN_MASK != 0 || mode & SECRET_OWNER_READ_BIT == 0 {
-        return Err(SecretError::new(
-            "secret_mode",
-            format!(
-                "secret file {} mode {:04o}: group/other bits must be clear and owner-readable \
-                 (mode & 0o077 == 0; 0400/0600 ok)",
-                path.display(),
-                mode
-            ),
-        ));
+    if !secret_mode_ok(mode) {
+        return Err(secret_mode_message(path, mode));
     }
     if meta.len() > MAX_SECRET_BYTES as u64 {
         return Err(SecretError::new(
@@ -189,8 +252,143 @@ fn canonical_under(path: &Path, root: &Path, code: &'static str, what: &str) -> 
     Ok(canon)
 }
 
+// ------------------------------------------------------------------ fd-based gated read (E4)
+
+/// Which kind of gated file is being read — drives the error-code family and whether the
+/// §4.4 mode matrix applies (secrets: yes; env_file: no — env files carry no mode gate, only
+/// regular-file + size + containment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatedFile {
+    Secret,
+    EnvFile,
+}
+
+impl GatedFile {
+    fn label(&self) -> &'static str {
+        match self {
+            GatedFile::Secret => "secret",
+            GatedFile::EnvFile => "env_file",
+        }
+    }
+    fn read_code(&self) -> &'static str {
+        match self {
+            GatedFile::Secret => "secret_read",
+            GatedFile::EnvFile => "env_file_read",
+        }
+    }
+    fn not_regular_code(&self) -> &'static str {
+        match self {
+            GatedFile::Secret => "secret_not_regular",
+            GatedFile::EnvFile => "env_file_not_regular",
+        }
+    }
+    fn size_code(&self) -> &'static str {
+        match self {
+            GatedFile::Secret => "secret_size",
+            GatedFile::EnvFile => "env_file_size",
+        }
+    }
+}
+
+/// S_IFREG / file-type bits of an `st_mode` word (the crate has no S_IFREG constant exposed).
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+
+/// Open `path` read-only with O_NOFOLLOW (same pattern as the bundle_store state reader: a
+/// planted symlink can never be followed even if it appeared after canonicalization).
+fn open_nofollow(path: &Path, kind: GatedFile) -> Result<std::fs::File, SecretError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| {
+            SecretError::new(
+                kind.read_code(),
+                format!("open {} (O_NOFOLLOW): {e}", path.display()),
+            )
+        })
+}
+
+/// fstat the OPEN fd (review M14): the regular/mode/size gates see the SAME inode the read
+/// below consumes — no path-based stat between open and read. `kind == Secret` additionally
+/// enforces the pinned §4.4 mode matrix (`secret_mode_ok`).
+fn gate_opened_fd(file: &std::fs::File, path: &Path, kind: GatedFile) -> Result<(), SecretError> {
+    let st = rustix::fs::fstat(file).map_err(|e| {
+        SecretError::new(
+            kind.read_code(),
+            format!("fstat {}: {e}", path.display()),
+        )
+    })?;
+    if st.st_mode & S_IFMT != S_IFREG {
+        return Err(SecretError::new(
+            kind.not_regular_code(),
+            format!("{} path {} is not a regular file", kind.label(), path.display()),
+        ));
+    }
+    let mode = (st.st_mode & 0o7777) as u32;
+    if kind == GatedFile::Secret && !secret_mode_ok(mode) {
+        return Err(secret_mode_message(path, mode));
+    }
+    if st.st_size < 0 || st.st_size as u64 > MAX_SECRET_BYTES as u64 {
+        return Err(SecretError::new(
+            kind.size_code(),
+            format!(
+                "{} {} is {} bytes, cap is {} bytes",
+                kind.label(),
+                path.display(),
+                st.st_size,
+                MAX_SECRET_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Read from the SAME fd, capped at 64 KiB + 1 bytes. The +1 is the tripwire: a file that grew
+/// past the fstat gate can never ingest more than MAX+1 bytes, and the extra byte fails the
+/// size gate closed (review M14: the race is mitigated, not unit-testable; the cap bounds it).
+fn read_capped_fd(file: &std::fs::File, path: &Path, kind: GatedFile) -> Result<Vec<u8>, SecretError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let mut capped = (&*file).take((MAX_SECRET_BYTES as u64) + 1);
+    capped.read_to_end(&mut bytes).map_err(|e| {
+        SecretError::new(
+            kind.read_code(),
+            format!("read {}: {e}", path.display()),
+        )
+    })?;
+    if bytes.len() > MAX_SECRET_BYTES {
+        return Err(SecretError::new(
+            kind.size_code(),
+            format!(
+                "{} {} grew past the {}-byte cap between fstat and read (capped read \
+                 returned {} bytes)",
+                kind.label(),
+                path.display(),
+                MAX_SECRET_BYTES,
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The whole gated read in one call: O_NOFOLLOW open → fstat the fd (regular + mode + size)
+/// → capped read from the same fd. Replaces the old stat-then-read pair (review M14).
+fn read_gated_file(path: &Path, kind: GatedFile) -> Result<Vec<u8>, SecretError> {
+    let file = open_nofollow(path, kind)?;
+    gate_opened_fd(&file, path, kind)?;
+    read_capped_fd(&file, path, kind)
+}
+
 /// Validate every entry in the secrets root: canonical containment (rejecting any symlink/`..`
-/// escape), regular file, mode & 0o077 == 0, owner-readable, size <= 64 KiB.
+/// escape), regular file, the pinned mode matrix (`secret_mode_ok`: owner-only 0400/0600 class,
+/// no exec, no specials), and size <= 64 KiB. K8s projected-volume layout (review M13): entries
+/// whose FILE NAME starts with '.' are volume-internal (`..data` symlink, `..2024_01_01_00_00_00`
+/// timestamp dirs) and are SKIPPED instead of failing the whole scan; every non-dot entry still
+/// gets the full fail-closed scan. A referenced secret may be a symlink THROUGH `..data` into a
+/// timestamp dir — canonical containment below still applies to it.
 fn scan_secret_dir_entries(root: &Path) -> Result<(), SecretError> {
     let rd = fs::read_dir(root).map_err(|e| {
         SecretError::new(
@@ -210,6 +408,15 @@ fn scan_secret_dir_entries(root: &Path) -> Result<(), SecretError> {
     }
     entries.sort();
     for path in entries {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if name.starts_with('.') {
+            // K8s projected-volume internal entry — skipped, never scanned (review M13).
+            continue;
+        }
         let canon = canonical_under(&path, root, "secret_escape", "secret entry")?;
         let meta = fs::metadata(&canon).map_err(|e| {
             SecretError::new(
@@ -248,34 +455,79 @@ fn check_declared_name(root: &Path, name: &str) -> Result<(), SecretError> {
     }
 }
 
-/// Parse an `env_file` body: skip blank lines and `#` comments; split on the first `=`;
-/// first occurrence of a key wins; values are kept verbatim, trimming ONLY trailing `\r\n`
-/// characters (trailing spaces survive); keys are trimmed. Lines without `=` are skipped.
-fn parse_env_file(text: &str) -> BTreeMap<String, String> {
+/// Parse an `env_file` body (pinned grammar, review M13/W3):
+/// - a leading UTF-8 BOM is stripped on read (AGENTS.md user-config rule);
+/// - a NUL byte ANYWHERE rejects the whole file (`env_file.nul` — env files are KEY=VALUE text,
+///   never binary);
+/// - blank lines and `#` comment lines are skipped;
+/// - a non-blank non-comment line WITHOUT '=' rejects with its 1-based line number
+///   (`env_file.malformed`);
+/// - a key containing ANY whitespace (leading, trailing or interior) rejects with its line number
+///   — keys are written verbatim, never padded;
+/// - an empty key (`=VALUE`) is skipped (no key to merge — documented, not an error);
+/// - lines split on the FIRST '='; values are kept verbatim (only trailing `\r\n` trimmed, so
+///   trailing spaces and any '=' inside the value survive);
+/// - a last line without a trailing newline is accepted;
+/// - first occurrence of a KEY wins.
+fn parse_env_file(text: &str) -> Result<BTreeMap<String, String>, SecretError> {
+    let text = lem_proto::strip_utf8_bom(text);
+    if text.contains('\0') {
+        return Err(SecretError::new(
+            "env_file.nul",
+            "env_file contains a NUL byte (env files are KEY=VALUE text, never binary)",
+        ));
+    }
     let mut out = BTreeMap::new();
-    for raw_line in text.split('\n') {
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let lineno = idx + 1;
         let line = raw_line.trim_end_matches('\r');
         let trimmed_start = line.trim_start();
         if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
         let Some((key_raw, value)) = line.split_once('=') else {
-            continue;
+            return Err(SecretError::new(
+                "env_file.malformed",
+                format!(
+                    "env_file line {lineno}: missing '=' (expected KEY=VALUE; blank lines and \
+                     # comments are the only other legal lines)"
+                ),
+            ));
         };
-        let key = key_raw.trim();
-        if key.is_empty() {
+        if key_raw.chars().any(char::is_whitespace) {
+            return Err(SecretError::new(
+                "env_file.malformed",
+                format!(
+                    "env_file line {lineno}: key contains whitespace (keys are verbatim, no \
+                     padding): {key_raw:?}"
+                ),
+            ));
+        }
+        if key_raw.is_empty() {
+            // "=VALUE" — no key to merge (documented skip, review E7 sibling of the empty-ref pin)
             continue;
         }
-        if !out.contains_key(key) {
-            out.insert(key.to_string(), value.to_string());
+        if !out.contains_key(key_raw) {
+            out.insert(key_raw.to_string(), value.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Trim trailing newline characters only (CR/LF); never trims other whitespace (§4.4).
 fn trim_trailing_newline(s: &str) -> String {
     s.trim_end_matches(|c| c == '\r' || c == '\n').to_string()
+}
+
+/// Probe classification for the `waiting_for_secret` channel (review E5): only a genuinely
+/// ABSENT ref is `Missing` (a waiting state); containment violations, dangling symlinks and
+/// non-regular targets are `Rejected` (ERROR class — `secret_escape` / `env_file_escape` /
+/// `*_not_regular` at resolve time) and are NEVER listed as missing/waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefProbe {
+    Resolvable,
+    Missing,
+    Rejected,
 }
 
 /// The §4.4 resolver. Holds the canonical secrets root (or `None` when no secrets dir is
@@ -325,15 +577,22 @@ impl SecretResolver {
     /// Resolve bundle env entries as written:
     /// - `secret:<name>` → secret file content (trailing newline(s) trimmed only), missing ⇒
     ///   refusal (`missing_secret`);
-    /// - `env_file:<path>` → parse KEY=VALUE lines, keys merge into env; the directive carrier
-    ///   key is consumed; explicit `secret:` / plain env entries win over env_file values for
-    ///   the same key; missing / escaping path ⇒ refusal;
+    /// - `env_file:<path>` → parse KEY=VALUE lines (pinned grammar: BOM stripped, NUL/malformed
+    ///   lines refused), keys merge into env; the directive carrier key is consumed; explicit
+    ///   `secret:` / plain env entries win over env_file values for the same key; missing ⇒
+    ///   refusal, escaping path ⇒ `env_file_escape` error;
     /// - plain values pass through untouched.
+    ///
+    /// TWO env_file directives merge in CARRIER-KEY order (review E6): `desired.env` is a JSON
+    /// object and serde_json::Map's default is a BTreeMap, so iteration — and therefore the
+    /// env_file load order below — is alphabetical by env KEY, never declaration order. When two
+    /// files set the same KEY, the alphabetically-first carrier's file wins (first-wins).
     ///
     /// Every resolved `secret:` and `env_file:` value is recorded for the conservative scrub
     /// set; plain literal values never are. On missing refs (secret or env_file) the returned
-    /// error has code `missing_secret` and `missing` lists legacy bare secret names plus
-    /// `env_file:<path>` entries (sorted, deduped).
+    /// error has code `missing_secret` and EVERY `missing` entry is prefixed — `secret:<name>`
+    /// or `env_file:<path>` (review E5 unified shape) — sorted and deduped. Escapes are ERROR
+    /// class and never ride `missing`.
     pub fn resolve_env(
         &mut self,
         env: &BTreeMap<String, String>,
@@ -341,7 +600,11 @@ impl SecretResolver {
         let mut missing: Vec<String> = Vec::new();
         let mut from_files: BTreeMap<String, String> = BTreeMap::new();
 
-        // Pass 1: env_file directives (BTreeMap key order deterministic; first file wins a key)
+        // Pass 1: env_file directives. Merge order (review E6): `env` is a BTreeMap fed from the
+        // bundle's desired.env JSON object (serde_json::Map default = BTreeMap), so carriers are
+        // visited in ALPHABETICAL KEY order — never declaration order. `entry().or_insert()`
+        // therefore gives FIRST-WINS per file key in carrier-key order: with carriers A and B
+        // both setting X, A's file wins.
         for (_carrier, value) in env {
             if let Some(path) = value.strip_prefix("env_file:") {
                 match self.load_env_file(path) {
@@ -396,26 +659,28 @@ impl SecretResolver {
     }
 
     /// `waiting_for_secret` support on an already-open resolver: `missing_secret_refs(&Bundle)`
-    /// against this resolver's roots. Lists both kinds — `secret:<name>` refs with no resolvable
-    /// file (+ escaping symlink/`..`) and `env_file:<path>` paths missing/escaping — prefixed,
-    /// sorted and deduped. T4's supervisor maps a non-empty result to WaitingForSecret.
+    /// against this resolver's roots. Lists BOTH kinds — `secret:<name>` and `env_file:<path>`
+    /// refs whose file is genuinely ABSENT — prefixed, sorted and deduped (review E5 unified
+    /// shape). Containment violations (escapes) and non-regular targets are ERROR class and are
+    /// NEVER listed as missing/waiting. T4's supervisor maps a non-empty result to
+    /// WaitingForSecret.
     pub fn missing_secret_refs(&self, b: &Bundle) -> Vec<String> {
         self.missing_refs(&desired_env_refs(b))
     }
 
-    /// Pre-check which refs in a bundle env map are unresolvable against this resolver's roots
-    /// (missing file / escaping path); result entries are prefixed `secret:<name>` /
-    /// `env_file:<path>`, sorted and deduped. Does NOT fail on mode/size — those are fail-closed
-    /// resolution errors, not waiting_for_secret refs.
+    /// Pre-check which refs in a bundle env map are genuinely MISSING (no file) against this
+    /// resolver's roots; result entries are prefixed `secret:<name>` / `env_file:<path>`
+    /// (review E5), sorted and deduped. Escapes, non-regular targets, mode and size violations
+    /// are fail-closed RESOLUTION errors, never waiting_for_secret refs, and are not listed.
     pub fn missing_refs(&self, env: &BTreeMap<String, String>) -> Vec<String> {
         let mut out = Vec::new();
         for value in env.values() {
             if let Some(name) = value.strip_prefix("secret:") {
-                if !self.secret_resolvable(name) {
+                if self.probe_secret(name) == RefProbe::Missing {
                     out.push(format!("secret:{name}"));
                 }
             } else if let Some(path) = value.strip_prefix("env_file:") {
-                if !self.env_file_resolvable(path) {
+                if self.probe_env_file(path) == RefProbe::Missing {
                     out.push(format!("env_file:{path}"));
                 }
             }
@@ -425,30 +690,51 @@ impl SecretResolver {
         out
     }
 
-    fn secret_resolvable(&self, name: &str) -> bool {
-        let Some(root) = &self.root else {
-            return false;
-        };
+    fn probe_secret(&self, name: &str) -> RefProbe {
+        // lexical violations (empty / .. / absolute) are ERROR class regardless of any root
         if check_secret_ref_lexical(name).is_err() {
-            return false;
+            return RefProbe::Rejected;
         }
+        let Some(root) = &self.root else {
+            // no secrets root configured: the ref can never resolve — a waiting state, not an error
+            return RefProbe::Missing;
+        };
         let candidate = root.join(name);
         let Ok(sym) = fs::symlink_metadata(&candidate) else {
-            return false;
+            return RefProbe::Missing;
         };
         if sym.is_dir() {
-            return false;
+            // a directory at the secret name is a hard error (secret_not_regular), not waiting
+            return RefProbe::Rejected;
         }
         match fs::canonicalize(&candidate) {
-            Ok(canon) => canon != *root
-                && canon.starts_with(root)
-                && fs::metadata(&canon).map(|m| m.is_file()).unwrap_or(false),
-            Err(_) => false,
+            Ok(canon) if canon != *root && canon.starts_with(root) => {
+                if fs::metadata(&canon).map(|m| m.is_file()).unwrap_or(false) {
+                    RefProbe::Resolvable
+                } else {
+                    RefProbe::Rejected
+                }
+            }
+            // dangling symlink / escape / canonicalization failure — ERROR class, never waiting
+            _ => RefProbe::Rejected,
         }
     }
 
-    fn env_file_resolvable(&self, ref_path: &str) -> bool {
-        matches!(self.locate_env_file(ref_path), Ok(Some(_)))
+    fn probe_env_file(&self, ref_path: &str) -> RefProbe {
+        // lexical violations (empty / ..) are ERROR class regardless of any root
+        if ref_path.is_empty()
+            || Path::new(ref_path)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return RefProbe::Rejected;
+        }
+        match self.locate_env_file(ref_path) {
+            Ok(Some(_)) => RefProbe::Resolvable,
+            Ok(None) => RefProbe::Missing,
+            // escape / non-regular / size violation — ERROR class, never waiting
+            Err(_) => RefProbe::Rejected,
+        }
     }
 
     fn resolve_secret(&mut self, name: &str) -> Result<String, SecretError> {
@@ -469,21 +755,12 @@ impl SecretResolver {
                 ));
             }
         }
-        // resolve-time containment (catches symlinks created after open) + mode/size gate
+        // resolve-time containment (catches symlinks created after open)
         let canon = canonical_under(&candidate, &root, "secret_escape", "secret reference")?;
-        let meta = fs::metadata(&canon).map_err(|e| {
-            SecretError::new("secret_read", format!("metadata {}: {e}", canon.display()))
-        })?;
-        check_secret_file_meta(&canon, &meta)?;
-        let bytes = fs::read(&canon).map_err(|e| {
-            SecretError::new("secret_read", format!("read {}: {e}", canon.display()))
-        })?;
-        if bytes.len() > MAX_SECRET_BYTES {
-            return Err(SecretError::new(
-                "secret_size",
-                format!("secret {} exceeds {MAX_SECRET_BYTES} bytes", canon.display()),
-            ));
-        }
+        // fd-based gated read (review M14): O_NOFOLLOW open → fstat the fd (regular + pinned
+        // mode matrix + size) → capped read from the SAME fd. The stat→read swap race is
+        // mitigated, not unit-testable; the 64 KiB+1 cap bounds it.
+        let bytes = read_gated_file(&canon, GatedFile::Secret)?;
         let text = String::from_utf8(bytes).map_err(|e| {
             SecretError::new(
                 "secret_utf8",
@@ -497,7 +774,9 @@ impl SecretResolver {
     }
 
     /// Locate an `env_file:<path>` reference under the declared roots, enforcing containment.
-    /// Ok(None) = not found (missing ref, refusal at resolve); Err = escape/size/type violation.
+    /// Ok(None) = not found (missing ref, refusal at resolve); Err = escape violation. The
+    /// regular/mode/size gates are NOT checked here (review M14): they run on the OPEN fd in
+    /// `read_gated_file`, so no path-based stat sits between open and read.
     fn locate_env_file(&self, ref_path: &str) -> Result<Option<PathBuf>, SecretError> {
         if self.env_file_roots.is_empty() {
             return Ok(None);
@@ -550,26 +829,6 @@ impl SecretResolver {
                 ),
             ));
         }
-        let meta = fs::metadata(&canon).map_err(|e| {
-            SecretError::new("env_file_read", format!("metadata {}: {e}", canon.display()))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(SecretError::new(
-                "env_file_not_regular",
-                format!("env_file {} is not a regular file", canon.display()),
-            ));
-        }
-        if meta.len() > MAX_SECRET_BYTES as u64 {
-            return Err(SecretError::new(
-                "env_file_size",
-                format!(
-                    "env_file {} is {} bytes, cap is {} bytes",
-                    canon.display(),
-                    meta.len(),
-                    MAX_SECRET_BYTES
-                ),
-            ));
-        }
         Ok(Some(canon))
     }
 
@@ -577,19 +836,15 @@ impl SecretResolver {
         let Some(canon) = self.locate_env_file(ref_path)? else {
             return Err(missing_env_file_ref(ref_path));
         };
-        let bytes = fs::read(&canon).map_err(|e| {
-            SecretError::new("env_file_read", format!("read {}: {e}", canon.display()))
-        })?;
-        if bytes.len() > MAX_SECRET_BYTES {
-            return Err(SecretError::new(
-                "env_file_size",
-                format!("env_file {} exceeds {MAX_SECRET_BYTES} bytes", canon.display()),
-            ));
-        }
+        // fd-based gated read (review M14): O_NOFOLLOW open → fstat the fd (regular + size;
+        // env_file carries no mode gate) → capped read from the SAME fd. The race is mitigated,
+        // not unit-testable; the 64 KiB+1 cap bounds ingestion either way.
+        let bytes = read_gated_file(&canon, GatedFile::EnvFile)?;
         let text = String::from_utf8(bytes).map_err(|e| {
             SecretError::new("env_file_utf8", format!("env_file {} is not UTF-8: {e}", canon.display()))
         })?;
-        let parsed = parse_env_file(&text);
+        // pinned grammar (review M13/W3): BOM stripped on read, NUL/malformed lines refused
+        let parsed = parse_env_file(&text)?;
         // conservative scrub rule: EVERY env_file resolved value enters the scrub set
         for v in parsed.values() {
             self.raw_secret_values.push(v.clone());
@@ -892,10 +1147,22 @@ mod tests {
         assert!(!vals.contains(&"plain-literal".to_string()), "plain literal must never enter scrub set");
         assert!(!vals.contains(&"second value".to_string()), "losing duplicate line not resolved");
         assert!(!vals.iter().any(|v| v.trim().is_empty()), "blank value must not enter scrub set");
+        // S12 (tests review): the old `assert_eq!(vals, collect_secret_values(&vals))` compared
+        // the set against a normalization of ITSELF — a tautology that would pass even if
+        // collect_secret_values were the identity. Pinned instead: the EXACT expected vector
+        // (longest-first, then lexicographic; blanks dropped; deduped).
         assert_eq!(
             vals,
-            collect_secret_values(&vals),
-            "secret_values must be normalized dedup sorted longest-first"
+            vec![
+                "  keep spaces  ".to_string(),
+                "plain-from-file".to_string(),
+                "first value  ".to_string(),
+                "secret-value".to_string(),
+                "from-file".to_string(),
+                "carriage".to_string(),
+                "dup one".to_string(),
+            ],
+            "explicit expected scrub-set vector (S12: no self-comparison)"
         );
         for pair in vals.windows(2) {
             assert!(pair[0].len() >= pair[1].len(), "not longest-first: {vals:?}");
@@ -918,13 +1185,21 @@ mod tests {
             ]))
             .unwrap_err();
         assert_eq!(e.code(), "missing_secret");
-        assert_eq!(e.missing, vec!["absent_key".to_string(), "env_file:absent.env".to_string()]);
-        assert_eq!(e.to_string(), "missing_secret: absent_key,env_file:absent.env");
+        // E5 unified shape: EVERY missing entry is prefixed (secret:<name> / env_file:<path>),
+        // sorted and deduped — in the error type AND (via run_bridge) in status.json.
+        assert_eq!(
+            e.missing,
+            vec!["env_file:absent.env".to_string(), "secret:absent_key".to_string()]
+        );
+        assert_eq!(
+            e.to_string(),
+            "missing_secret: env_file:absent.env,secret:absent_key"
+        );
 
         // free wrapper has the same refusal and no partial env result
         let e = resolve_env(&env_map(&[("API_KEY", "secret:absent_key")]), Some(&dir)).unwrap_err();
         assert_eq!(e.code(), "missing_secret");
-        assert_eq!(e.missing, vec!["absent_key".to_string()]);
+        assert_eq!(e.missing, vec!["secret:absent_key".to_string()]);
 
         // None secrets dir: plain env still resolves; secret refs are missing (legacy behavior)
         let e = resolve_env(&env_map(&[("API_KEY", "secret:absent_key")]), None).unwrap_err();
@@ -1037,23 +1312,25 @@ mod tests {
         });
 
         let got = missing_secret_refs(&b, Some(&dir));
+        // E5 unified shape: both kinds listed, prefixed, sorted — but containment violations
+        // (escapes) are ERROR class and NEVER ride the missing/waiting list; resolvable refs
+        // and plain literals are absent too.
         assert_eq!(
             got,
             vec![
                 "env_file:absent.env".to_string(),
-                "secret:../outside".to_string(),
                 "secret:absent_key".to_string(),
             ],
-            "both kinds listed, prefixed, sorted; resolvable refs and plain literals absent"
+            "both kinds listed, prefixed, sorted; escapes are errors (not waiting), resolvable \n             refs and plain literals absent"
         );
-        // no root configured: every ref is unresolvable, still both kinds
+        // no root configured: every NON-escape ref is unresolvable (waiting), both kinds still;
+        // the lexical escape stays ERROR class even without a root
         let all = missing_secret_refs(&b, None);
         assert_eq!(
             all,
             vec![
                 "env_file:absent.env".to_string(),
                 "env_file:present.env".to_string(),
-                "secret:../outside".to_string(),
                 "secret:absent_key".to_string(),
                 "secret:present_key".to_string(),
             ]
@@ -1080,5 +1357,336 @@ mod tests {
         write_with_mode(&dir.join("big.env"), &big_env, 0o600);
         let e = r.resolve_env(&env_map(&[("E", "env_file:big.env")])).unwrap_err();
         assert_eq!(e.code(), "env_file_size");
+    }
+
+    /// E1 (review M13/W3): the env_file grammar, table-driven per case — BOM stripped on read,
+    /// NUL anywhere rejected, lines without '=' and whitespace-in-key rejected WITH line number,
+    /// last line without trailing newline accepted, '=' inside a value kept verbatim.
+    #[test]
+    fn env_file_grammar_table_pins_bom_nul_and_malformed_lines() {
+        // (name, file body, expected)
+        let cases: Vec<(
+            &str,
+            &str,
+            Result<Vec<(&str, &str)>, (&str, Option<usize>)>,
+        )> = vec![
+            (
+                "plain",
+                "KEY=value\n",
+                Ok(vec![("KEY", "value")]),
+            ),
+            (
+                "leading BOM stripped, first key intact",
+                "\u{feff}KEY=value\n",
+                Ok(vec![("KEY", "value")]),
+            ),
+            (
+                "NUL in key rejects",
+                "KEY\u{0000}=value\n",
+                Err(("env_file.nul", None)),
+            ),
+            (
+                "NUL in value rejects",
+                "KEY=a\u{0000}b\n",
+                Err(("env_file.nul", None)),
+            ),
+            (
+                "line without '=' rejects with line number",
+                "just-a-value\n",
+                Err(("env_file.malformed", Some(1))),
+            ),
+            (
+                "malformed line number is 1-based over the whole file",
+                "A=1\nBROKEN LINE\nC=3\n",
+                Err(("env_file.malformed", Some(2))),
+            ),
+            (
+                "trailing whitespace in key rejects",
+                "KEY =value\n",
+                Err(("env_file.malformed", Some(1))),
+            ),
+            (
+                "leading whitespace in key rejects",
+                "  KEY=value\n",
+                Err(("env_file.malformed", Some(1))),
+            ),
+            (
+                "tab inside key rejects",
+                "KE\tY=value\n",
+                Err(("env_file.malformed", Some(1))),
+            ),
+            (
+                "value containing '=' kept verbatim",
+                "KEY=a=b=c\n",
+                Ok(vec![("KEY", "a=b=c")]),
+            ),
+            (
+                "last line without trailing newline accepted",
+                "KEY=value",
+                Ok(vec![("KEY", "value")]),
+            ),
+            (
+                "CRLF line ending, value verbatim",
+                "KEY=value\r\n",
+                Ok(vec![("KEY", "value")]),
+            ),
+            (
+                "comments and blank lines skipped",
+                "# comment\n\n   \nA=1\n",
+                Ok(vec![("A", "1")]),
+            ),
+            (
+                "first occurrence of a key wins",
+                "A=1\nA=2\n",
+                Ok(vec![("A", "1")]),
+            ),
+            (
+                "empty key skipped (no key to merge)",
+                "=value\nA=1\n",
+                Ok(vec![("A", "1")]),
+            ),
+            (
+                "trailing spaces in value survive",
+                "KEY=value with trailing  \n",
+                Ok(vec![("KEY", "value with trailing  ")]),
+            ),
+            (
+                "BOM + malformed line still reports the line number",
+                "\u{feff}A=1\nBROKEN\n",
+                Err(("env_file.malformed", Some(2))),
+            ),
+        ];
+        for (name, body, want) in cases {
+            let got = parse_env_file(body);
+            match (&want, &got) {
+                (Ok(want_pairs), Ok(got_map)) => {
+                    let want: BTreeMap<String, String> = want_pairs
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    assert_eq!(got_map, &want, "case {name:?}");
+                }
+                (Err((want_code, want_line)), Err(got_err)) => {
+                    assert_eq!(got_err.code(), *want_code, "case {name:?}: wrong code");
+                    if let Some(line) = want_line {
+                        assert!(
+                            got_err.message.contains(&format!("line {line}")),
+                            "case {name:?}: message must name line {line}: {}",
+                            got_err.message
+                        );
+                    }
+                }
+                (Ok(_), Err(e)) => panic!("case {name:?}: unexpected error {e}"),
+                (Err(_), Ok(m)) => panic!("case {name:?}: unexpected ok {m:?}"),
+            }
+        }
+        // the malformed/NUL errors ride through load_env_file unchanged (resolve channel)
+        let tmp = TempDir::new("sec-grammar-e2e");
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        write_with_mode(&dir.join("nul.env"), "A=1\u{0000}\n", 0o600);
+        write_with_mode(&dir.join("bad.env"), "A=1\nOOPS\n", 0o600);
+        let mut r = SecretResolver::open(&dir, None).unwrap();
+        assert_eq!(
+            r.resolve_env(&env_map(&[("E", "env_file:nul.env")])).unwrap_err().code(),
+            "env_file.nul"
+        );
+        let e = r.resolve_env(&env_map(&[("E", "env_file:bad.env")])).unwrap_err();
+        assert_eq!(e.code(), "env_file.malformed");
+        assert!(e.message.contains("line 2"), "{}", e.message);
+    }
+
+    /// E2 (review M13): K8s projected-volume layout — dot-named entries (`..data` symlink,
+    /// `..2024_01_01_00_00_00` timestamp dir) are skipped by the scan; the referenced secret is
+    /// a symlink THROUGH `..data` into the payload; resolution succeeds and the mode gate still
+    /// applies to the referenced file wherever it resolves.
+    #[test]
+    fn k8s_projected_volume_layout_resolves_with_mode_gate_still_applying() {
+        let tmp = TempDir::new("sec-k8s");
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        // projected volume: the real payload lives in a timestamp dir; ..data symlinks to it;
+        // the referenced name is a symlink through ..data into the payload.
+        let ts_dir = dir.join("..2024_01_01_00_00_00");
+        fs::create_dir_all(&ts_dir).unwrap();
+        let payload = ts_dir.join("api_key");
+        write_with_mode(&payload, "k8s-resolved-value", 0o400);
+        symlink(&ts_dir, dir.join("..data")).unwrap();
+        symlink(&dir.join("..data/api_key"), dir.join("api_key")).unwrap();
+
+        // open: the dot-named volume internals are skipped; the non-dot referenced entry gets
+        // the full fail-closed scan (canonical containment resolves it THROUGH ..data, still
+        // under the root; regular; 0400; size).
+        let mut r = SecretResolver::open(&dir, Some("api_key")).unwrap();
+        let resolved = r.resolve_env(&env_map(&[("API_KEY", "secret:api_key")])).unwrap();
+        assert_eq!(resolved["API_KEY"], "k8s-resolved-value");
+
+        // the mode gate STILL applies to the referenced file through the volume layout:
+        // payload 0644 ⇒ fail closed at resolve (and a fresh open fails the scan too)
+        fs::set_permissions(&payload, fs::Permissions::from_mode(0o644)).unwrap();
+        let e = r.resolve_env(&env_map(&[("API_KEY", "secret:api_key")])).unwrap_err();
+        assert_eq!(e.code(), "secret_mode", "{e}");
+        assert_eq!(
+            secret_err(SecretResolver::open(&dir, None).unwrap_err()).code(),
+            "secret_mode",
+            "fresh open must fail closed on the 0644 payload through the volume"
+        );
+    }
+
+    /// E3 (review M13/M15): the PINNED §4.4 mode matrix as one consolidated table — accept
+    /// exactly the 0400/0600 class; reject group-readable, exec, specials and write-only.
+    #[test]
+    fn mode_matrix_consolidated_table_pins_the_0400_0600_class() {
+        let tmp = TempDir::new("sec-mode-matrix");
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("matrix_key");
+        // (mode, accepted)
+        let cases: Vec<(u32, bool)> = vec![
+            (0o400, true),  // owner read-only — the canonical secret mode
+            (0o600, true),  // owner read+write
+            (0o040, false), // group-readable — owner-only per §4.4 ⇒ REJECT
+            (0o044, false), // group+other read/write ⇒ REJECT
+            (0o004, false), // other-readable ⇒ REJECT
+            (0o200, false), // owner write-only, unreadable ⇒ REJECT
+            (0o100, false), // owner exec ⇒ REJECT (no exec bits)
+            (0o700, false), // owner rwx ⇒ REJECT (exec bits)
+            (0o707, false), // group/other rwx ⇒ REJECT
+            (0o4600, false), // setuid + rw ⇒ REJECT (specials)
+            (0o2600, false), // setgid + rw ⇒ REJECT (specials)
+            (0o1600, false), // sticky + rw ⇒ REJECT (specials)
+            (0o644, false), // the classic leak ⇒ REJECT
+            (0o440, false), // group-readable ⇒ REJECT
+        ];
+        for &(mode, accept) in &cases {
+            write_with_mode(&file, "value", mode);
+            let res = SecretResolver::open(&dir, None);
+            if accept {
+                assert!(res.is_ok(), "mode {mode:04o} must be accepted");
+                assert!(secret_mode_ok(mode), "secret_mode_ok({mode:04o}) must be true");
+            } else {
+                let e = secret_err(res.unwrap_err());
+                assert_eq!(
+                    e.code(),
+                    "secret_mode",
+                    "mode {mode:04o} must fail closed as secret_mode: {e}"
+                );
+                assert!(!secret_mode_ok(mode), "secret_mode_ok({mode:04o}) must be false");
+            }
+        }
+        // the single-rule formulation of the pin, asserted per exact mode
+        assert_eq!(
+            cases.iter().filter(|(_, a)| *a).count(),
+            2,
+            "the accepted set is exactly {{0400, 0600}}"
+        );
+    }
+
+    /// E4 (review M14): fd-based gated read — a file grown between the fstat gate and the read
+    /// can never ingest more than 64 KiB + 1 bytes, and the capped read fails closed. (The race
+    /// window itself is not unit-testable; growing the file before the read is the simulation.)
+    #[test]
+    fn fd_read_is_capped_at_64kib_plus_one_even_if_file_grows_after_gate() {
+        let tmp = TempDir::new("sec-growth");
+        let path = tmp.path().join("growing.env");
+        // exactly at the cap: passes the fstat size gate
+        write_with_mode(&path, &"x".repeat(MAX_SECRET_BYTES), 0o600);
+        let file = open_nofollow(&path, GatedFile::EnvFile).unwrap();
+        gate_opened_fd(&file, &path, GatedFile::EnvFile).unwrap();
+        // grow the file on disk (same inode) — simulates growth between fstat and read
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all("y".repeat(40 * 1024).as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        // the capped read never ingests more than 64 KiB + 1 bytes and fails the size gate closed
+        let e = read_capped_fd(&file, &path, GatedFile::EnvFile).unwrap_err();
+        assert_eq!(e.code(), "env_file_size", "{e}");
+        assert!(
+            e.message.contains(&MAX_SECRET_BYTES.to_string()),
+            "message must name the cap: {}",
+            e.message
+        );
+        // a file BELOW the cap reads fine from the same fd path
+        let small = tmp.path().join("small.env");
+        write_with_mode(&small, "K=V\n", 0o600);
+        let bytes = read_gated_file(&small, GatedFile::EnvFile).unwrap();
+        assert_eq!(bytes, b"K=V\n");
+
+        // end-to-end: a secret at exactly the cap resolves; the same file grown on disk fails
+        // closed at resolve (the fstat gate catches the growth before any read)
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("cap_key");
+        write_with_mode(&sp, &"x".repeat(MAX_SECRET_BYTES), 0o400);
+        let mut r = SecretResolver::open(&dir, None).unwrap();
+        assert!(
+            r.resolve_env(&env_map(&[("S", "secret:cap_key")])).is_ok(),
+            "exactly-64-KiB secret must resolve"
+        );
+        {
+            // grow on disk (the 0400 gate file needs a write mode to append; the size gate —
+            // not the mode — is what this simulates hitting)
+            fs::set_permissions(&sp, fs::Permissions::from_mode(0o600)).unwrap();
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&sp).unwrap();
+            f.write_all("z".repeat(1024).as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        let e = r.resolve_env(&env_map(&[("S", "secret:cap_key")])).unwrap_err();
+        assert_eq!(e.code(), "secret_size", "{e}");
+    }
+
+    /// E6 (review): two env_file directives merge in CARRIER-KEY order (desired.env is a JSON
+    /// object; serde_json::Map default = BTreeMap ⇒ alphabetical by env KEY, never declaration
+    /// order). When two files set the same KEY, the alphabetically-first carrier's file wins.
+    #[test]
+    fn two_env_file_directives_merge_in_carrier_key_order_first_wins() {
+        let tmp = TempDir::new("sec-two-envfiles");
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        write_with_mode(&dir.join("a.env"), "X=from-a\nY=only-a\n", 0o600);
+        write_with_mode(&dir.join("b.env"), "X=from-b\n", 0o600);
+        let mut r = SecretResolver::open(&dir, None).unwrap();
+        let resolved = r
+            .resolve_env(&env_map(&[("A", "env_file:a.env"), ("B", "env_file:b.env")]))
+            .unwrap();
+        assert_eq!(
+            resolved["X"], "from-a",
+            "carrier A sorts before B ⇒ a.env wins X (first-wins in carrier-key order)"
+        );
+        assert_eq!(resolved["Y"], "only-a");
+
+        // alphabetical, NOT insertion/declaration order: carriers ZED/AUL — AUL sorts first
+        // regardless of which file was "listed first" in any authoring view
+        write_with_mode(&dir.join("z.env"), "X=from-zed\n", 0o600);
+        write_with_mode(&dir.join("aul.env"), "X=from-aul\n", 0o600);
+        let resolved2 = r
+            .resolve_env(&env_map(&[("ZED", "env_file:z.env"), ("AUL", "env_file:aul.env")]))
+            .unwrap();
+        assert_eq!(
+            resolved2["X"], "from-aul",
+            "merge order is alphabetical by carrier key, not declaration order"
+        );
+    }
+
+    /// E7 (review): a bare `secret:` / `env_file:` prefix with an empty name/path is refused
+    /// DEFENSIVELY at the secrets layer (validate.rs refuses it earlier with `desired.ref_empty`).
+    #[test]
+    fn empty_secret_and_env_file_refs_refuse_defensively_at_secrets_layer() {
+        let tmp = TempDir::new("sec-empty-refs");
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        let mut r = SecretResolver::open(&dir, None).unwrap();
+        let e = r.resolve_env(&env_map(&[("S", "secret:")])).unwrap_err();
+        assert_eq!(e.code(), "secret_escape", "empty secret name refused defensively: {e}");
+        let e = r.resolve_env(&env_map(&[("E", "env_file:")])).unwrap_err();
+        assert_eq!(e.code(), "env_file_escape", "empty env_file path refused defensively: {e}");
+        // and the waiting channel classifies them as errors, never as missing/waiting
+        assert!(
+            r.missing_refs(&env_map(&[("S", "secret:"), ("E", "env_file:")])).is_empty(),
+            "empty refs are error class, never waiting_for_secret"
+        );
     }
 }

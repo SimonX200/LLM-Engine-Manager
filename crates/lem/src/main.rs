@@ -156,6 +156,15 @@ fn open_store(a: &[String]) -> R<Store> {
     Store::open(&store_path(a))
 }
 
+/// User-editable config files are read BOM-stripped (AGENTS.md rule: strip a UTF-8 BOM when
+/// READING such files; `lem_proto::strip_utf8_bom` is the single-source helper). Every store
+/// read that feeds a TOML parse or a bundle payload goes through here; raw-byte reads
+/// (revision hashes, the committed extract.toml bytes on `definition commit --from`) do not —
+/// git carries the user's bytes, readers strip.
+fn read_user_str(store: &Store, rel: &str) -> R<String> {
+    Ok(lem_proto::strip_utf8_bom(&store.read_str(rel)?).to_string())
+}
+
 fn dispatch(a: &[String]) -> R<()> {
     let cmd = a.first().map(|s| s.as_str()).unwrap_or("");
     let sub = a.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -247,7 +256,11 @@ fn c_definition_commit(a: &[String]) -> R<()> {
     let from = PathBuf::from(
         opt(a, "--from").ok_or_else(|| CliFail::new("usage", "usage: --from <dir>"))?,
     );
-    let def_src = std::fs::read_to_string(from.join("definition.toml"))?;
+    let def_src_raw = std::fs::read_to_string(from.join("definition.toml"))?;
+    // BOM-stripped for the parse (user-editable config rule); the committed definition.toml is
+    // re-serialized below anyway. extract.toml bytes are written RAW (git carries the user's
+    // bytes; readers strip on read).
+    let def_src = lem_proto::strip_utf8_bom(&def_src_raw);
     let ext_src = std::fs::read_to_string(from.join("extract.toml"))?;
     let v: toml::Value = def_src.parse()?;
     let name = v
@@ -267,7 +280,8 @@ fn c_definition_commit(a: &[String]) -> R<()> {
     let mut v = v;
     if store.exists(&def_rel) {
         // every accepted edit bumps the revision (§4.3)
-        let old: toml::Value = store.read_str(&def_rel)?.parse()?;
+        let old_src = read_user_str(&store, &def_rel)?;
+        let old: toml::Value = old_src.parse()?;
         if let Some(toml::Value::Integer(cur)) = old.get("id").and_then(|i| i.get("version")) {
             if let Some(toml::Value::Table(t)) = v.get_mut("id") {
                 t.insert("version".into(), toml::Value::Integer(cur + 1));
@@ -302,14 +316,15 @@ fn c_extract_append(a: &[String]) -> R<()> {
     if !store.exists(&rel) {
         return Err(format!("no extract.toml for {name} (commit the definition first)").into());
     }
-    let mut cur = store.read_str(&rel)?;
+    let cur_src = read_user_str(&store, &rel)?;
+    let mut cur = cur_src;
     cur.push_str("\n");
     cur.push_str(&block);
     cur.push('\n');
     store.write_uncommitted(&rel, cur.as_bytes())?;
     // the definition revision bumps with its extraction rules too (§5.2)
     let drel = format!("definitions/{name}/definition.toml");
-    if let Ok(mut dv) = store.read_str(&drel) {
+    if let Ok(mut dv) = read_user_str(&store, &drel) {
         if let Ok(mut v) = dv.parse::<toml::Value>() {
             if let Some(toml::Value::Table(t)) = v.get_mut("id") {
                 let cur_v = t
@@ -433,7 +448,8 @@ fn c_bridge_set(a: &[String]) -> R<()> {
     // Atomic rejection: reject invalid actor/reason before reading or mutating; the full
     // subject (which includes user-supplied change text) is validated again before the write.
     validate_commit_meta(&format!("bridge {bridge}: set"), &actor, &reason)?;
-    let mut v: toml::Value = store.read_str(&rel)?.parse()?;
+    let desired_src = read_user_str(&store, &rel)?;
+    let mut v: toml::Value = desired_src.parse()?;
     let mut changed = vec![];
     {
         let t = v.as_table_mut().ok_or("desired.toml is not a table")?;
@@ -552,7 +568,8 @@ fn toml_ulimit_pairs(v: Option<&toml::Value>) -> Vec<(String, String)> {
 /// desired config and expected references.
 fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     let drel = format!("bridges/{bridge}/desired.toml");
-    let d: toml::Value = store.read_str(&drel)?.parse()?;
+    let d_src = read_user_str(store, &drel)?;
+    let d: toml::Value = d_src.parse()?;
     let g = |path: &[&str]| -> Option<String> {
         let mut cur = &d;
         for p in path {
@@ -562,12 +579,15 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     };
     let def_name = g(&["definition", "name"]).ok_or("definition.name missing")?;
     let drel_def = format!("definitions/{def_name}/definition.toml");
-    let def_v: toml::Value = store.read_str(&drel_def)?.parse()?;
+    let def_src = read_user_str(store, &drel_def)?;
+    let def_v: toml::Value = def_src.parse()?;
     // P2/T1 canonical definition revision: sha256(definition.toml ++ extract.toml)[:16], read
     // from the store working tree by lem-store. `[id].version` is display metadata only; the
     // bridge receives the hash inside the bundle and never computes a revision from git.
     let definition_rev = store.definition_unit_rev(&def_name)?;
-    let extraction_spec = store.read_str(&format!("definitions/{def_name}/extract.toml"))?;
+    // BOM-stripped on read (user-editable config rule): the bundle carries clean spec text;
+    // the bridge's parse_spec never sees a BOM from this path.
+    let extraction_spec = read_user_str(store, &format!("definitions/{def_name}/extract.toml"))?;
 
     // concrete desired launch (spike shape) → expected references + cfg view for launch templates
     let concrete_exe = g(&["launch", "exe"]).ok_or("launch.exe missing")?;
@@ -678,11 +698,11 @@ fn build_bundle(store: &Store, bridge: &str) -> R<Bundle> {
     // actions.toml / probe.toml ship with definitions optionally (§4.3); carry raw when present.
     let actions_toml = {
         let rel = format!("definitions/{def_name}/actions.toml");
-        store.exists(&rel).then(|| store.read_str(&rel)).transpose()?
+        store.exists(&rel).then(|| read_user_str(store, &rel)).transpose()?
     };
     let probe_toml = {
         let rel = format!("definitions/{def_name}/probe.toml");
-        store.exists(&rel).then(|| store.read_str(&rel)).transpose()?
+        store.exists(&rel).then(|| read_user_str(store, &rel)).transpose()?
     };
 
     Ok(Bundle {

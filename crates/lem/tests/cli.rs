@@ -2149,3 +2149,140 @@ fn cli_bridge_run_refuses_symlink_escape_dotdot_secret_and_env_file_traversal() 
     assert!(stderr.contains("escapes") || stderr.contains("symlink"), "{stderr:?}");
     assert!(!marker.exists(), "engine spawned despite symlink escape refusal");
 }
+
+/// E1 (AGENTS.md user-config rule): a UTF-8 BOM in user-editable config files is stripped on
+/// READ at every door — `definition commit --from` (parses definition.toml BOM-free), `bridge
+/// push` (build_bundle reads desired.toml + extract.toml BOM-free; the bundle carries clean
+/// spec text), `config get` (lem-registry door) and `bridge set` (parses the BOM'd desired.toml).
+/// The committed extract.toml bytes keep the user's BOM in git (readers strip, git carries).
+#[test]
+fn cli_strips_utf8_bom_when_reading_user_config_files() {
+    let tmp = TempDir::new("t4-bom-cli");
+    let store = init_store(&tmp);
+    let store_s = store.to_str().unwrap().to_string();
+
+    // definition source carrying a BOM in BOTH user files
+    let def_src = tmp.path().join("bom-def-src");
+    std::fs::create_dir_all(&def_src).unwrap();
+    std::fs::write(
+        def_src.join("definition.toml"),
+        "\u{feff}[id]\nname = \"bom-def\"\nversion = 1\n\n\
+         [[schema.env]]\nname = \"K\"\ntype = \"string\"\n\n\
+         [[schema.env]]\nname = \"K2\"\ntype = \"string\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        def_src.join("extract.toml"),
+        "\u{feff}[level.default]\nregex = 'x'\n",
+    )
+    .unwrap();
+    let seed = run(&[
+        "definition",
+        "commit",
+        "--store",
+        &store_s,
+        "--from",
+        def_src.to_str().unwrap(),
+        "--reason",
+        "bom probe",
+    ]);
+    assert!(
+        seed.status.success(),
+        "BOM'd definition.toml/extract.toml must commit: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    // git carries the user's extract.toml bytes (BOM intact); definition.toml is re-serialized
+    let ext_in_store = git_text(&store, &["show", "HEAD:definitions/bom-def/extract.toml"]);
+    assert!(
+        ext_in_store.starts_with('\u{feff}'),
+        "raw commit keeps the user's BOM bytes: {ext_in_store:?}"
+    );
+
+    let state = tmp.path().join("state");
+    let state_s = state.to_str().unwrap().to_string();
+    let created = run(&[
+        "bridge", "new",
+        "--store", &store_s,
+        "--bridge", "bom-probe",
+        "--definition", "bom-def",
+        "--model", "none",
+        "--exe", "/bin/sh",
+        "--cwd", "/",
+        "--argv", "-c",
+        "--argv", "true",
+        "--env", "K=v",
+        "--heartbeat", "3.0",
+    ]);
+    assert!(
+        created.status.success(),
+        "bridge new failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    // inject a BOM'd desired.toml (overwrite + raw git commit — the store is a plain git repo)
+    let desired_rel = "bridges/bom-probe/desired.toml";
+    let desired_path = store.join(desired_rel);
+    let clean = std::fs::read(&desired_path).unwrap();
+    let mut bommed = vec![0xef, 0xbb, 0xbf];
+    bommed.extend_from_slice(&clean);
+    std::fs::write(&desired_path, &bommed).unwrap();
+    git_raw(&store, &["add", "-A"]);
+    git_raw(&store, &["commit", "-m", "inject BOM'd desired.toml (test fixture)"]);
+
+    // PUSH door: build_bundle must parse the BOM'd desired.toml and carry BOM-free spec text
+    let pushed = cli_push_bridge(&store_s, &state_s, "bom-probe");
+    assert!(
+        pushed.status.success(),
+        "push with BOM'd desired.toml/extract.toml failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    let bundle: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join("bridges/bom-probe/bundle.json")).unwrap(),
+    )
+    .unwrap();
+    let spec = bundle["extraction_spec"].as_str().unwrap();
+    assert!(
+        !spec.starts_with('\u{feff}'),
+        "bundle extraction_spec must be BOM-free: {spec:?}"
+    );
+    assert!(spec.starts_with("[level.default]"), "{spec:?}");
+    assert_eq!(bundle["desired"]["env"]["K"], serde_json::json!("v"));
+
+    // config.get door (lem-registry): desired_toml comes back BOM-free
+    let cfg = run(&["config", "get", "--store", &store_s, "--bridge", "bom-probe"]);
+    assert!(
+        cfg.status.success(),
+        "config get failed: {}",
+        String::from_utf8_lossy(&cfg.stderr)
+    );
+    let rec = parse_single_record(&cfg.stdout);
+    let toml_text = rec["desired_toml"].as_str().unwrap();
+    assert!(
+        !toml_text.starts_with('\u{feff}'),
+        "config.get desired_toml must be BOM-free: {toml_text:?}"
+    );
+
+    // bridge set door: parses the BOM'd desired.toml and rewrites it BOM-free
+    let set = run(&[
+        "bridge", "set",
+        "--store", &store_s,
+        "--bridge", "bom-probe",
+        "--env", "K2=v2",
+        "--reason", "bom probe set",
+    ]);
+    assert!(
+        set.status.success(),
+        "bridge set on BOM'd desired.toml failed: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let after = std::fs::read(&desired_path).unwrap();
+    assert!(
+        !after.starts_with(&[0xef, 0xbb, 0xbf]),
+        "desired.toml must be rewritten BOM-free after set"
+    );
+    assert!(
+        String::from_utf8_lossy(&after).contains("K2"),
+        "set must have applied: {:?}",
+        String::from_utf8_lossy(&after)
+    );
+}

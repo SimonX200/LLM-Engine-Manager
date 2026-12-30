@@ -354,7 +354,8 @@ pub fn run_bridge(
         Ok(pair) => pair,
         Err(e) if e.code == "missing_secret" => {
             // waiting_for_secret, not a crash loop (§4.4); wire string from BridgeState.
-            // `e.missing` keeps the legacy bare secret names + `env_file:<path>` entries.
+            // `e.missing` carries the UNIFIED prefixed shape (review E5): every entry is
+            // `secret:<name>` or `env_file:<path>`, sorted and deduped.
             let missing = e.missing.clone();
             let status = paths.dir(&b.bridge).join("status.json");
             std::fs::write(
@@ -1038,9 +1039,15 @@ name = "ghost_metric"
         b.bridge = "secret-test".into();
         let marker = tmp.path().join("engine-spawn-marker");
         b.launch.args = vec!["-c".into(), format!("touch {}", marker.display())];
+        // both kinds of missing ref: the unified status.json shape (review E5) must list them
+        // prefixed, sorted and deduped — `secret:<name>` AND `env_file:<path>`
         set_env_ref(&mut b, "API_KEY", "secret:absent_key");
+        set_env_ref(&mut b, "ENV_FILE_REF", "env_file:absent.env");
         let e = run_bridge(&b, &paths, None).unwrap_err().to_string();
-        assert!(e.contains("missing_secret: absent_key"), "{e}");
+        assert!(
+            e.contains("missing_secret: env_file:absent.env,secret:absent_key"),
+            "{e}"
+        );
 
         // refusal happens before spawn: no marker, no pid, no WAL directory or files
         assert!(!marker.exists(), "engine was spawned despite missing secret");
@@ -1061,13 +1068,19 @@ name = "ghost_metric"
             "status.json state must equal the BridgeState enum wire string: {st}"
         );
         assert_eq!(st["state"], serde_json::json!("waiting_for_secret"));
-        assert_eq!(st["missing"], serde_json::json!(["absent_key"]));
+        // E5 unified shape: EVERY status.json missing entry is prefixed, sorted, deduped
+        assert_eq!(
+            st["missing"],
+            serde_json::json!(["env_file:absent.env", "secret:absent_key"]),
+            "status.json missing must carry the unified prefixed shape: {st}"
+        );
         // rendered argv keeps the reference, never a resolved value
         let rendered: serde_json::Value = serde_json::from_slice(
             &std::fs::read(paths.rendered("secret-test")).unwrap(),
         )
         .unwrap();
         assert_eq!(rendered["env"]["API_KEY"], "secret:absent_key");
+        assert_eq!(rendered["env"]["ENV_FILE_REF"], "env_file:absent.env");
     }
 
     fn state_files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
