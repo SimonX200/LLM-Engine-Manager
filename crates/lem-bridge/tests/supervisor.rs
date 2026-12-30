@@ -2032,6 +2032,16 @@ fn complete_lines_of(bytes: &[u8]) -> usize {
     bytes.iter().filter(|b| **b == b'\n').count()
 }
 
+/// RAII: restore a wal dir made read-only by a drill (TempDir cleanup and the next
+/// boot both need it writable — a panicked drill must not leak a 0500 dir into /tmp).
+struct WalDirWritableGuard(PathBuf);
+impl Drop for WalDirWritableGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// P2/T5 target 1 — ROTATION CRASH WINDOW: SIGKILL the supervisor DURING heavy
 /// rotation (the 1 MiB §4.4 floor cap + a fast ~4 KiB-line stream ⇒ a part rotates
 /// every ~245 records). After the kill, `WalReader` over the interrupted run must:
@@ -2180,3 +2190,226 @@ fn kill9_during_heavy_rotation_leaves_recoverable_parts() {
     );
 }
 
+/// P2/T5 target 6 — CONCURRENT READER DURING A LIVE SESSION: while the supervised
+/// engine streams, `WalReader::open` + iterate the LIVE run, then re-open after a
+/// clean stop → complete. Reader-vs-writer consistency, pinned here: the writer is
+/// APPEND-ONLY + unbuffered + sync-at-closeout. A regular-file `read()` at the
+/// append position returns EOF immediately (it does NOT tail like a pipe), so a
+/// reader opened mid-session converges on a CONSISTENT PREFIX of the run — every
+/// record it yields is complete and valid, and the prefix never rewrites. A torn
+/// tail mid-read is possible by design only if the writer is mid-`write()` at that
+/// instant (the crash drills pin that damage); the torn-tail FLAG is an open-time
+/// snapshot. After a clean stop, a fresh open sees every line complete: no torn
+/// tail, records == physical complete lines, and the snapshot is exactly the
+/// prefix the live reader saw.
+#[test]
+fn live_wal_reader_mid_read_then_complete_after_stop() {
+    let tmp = TempDir::new("liveread");
+    let state = tmp.path().join("state");
+    let bridge = "sup-liveread";
+    // 600 lines × 20 ms ≈ 12 s engine; heartbeat 300 s → no gap markers, seq stays
+    // contiguous from 1.
+    let script = "i=0; while [ $i -lt 600 ]; do echo live-read-line-$i; sleep 0.02; i=$((i+1)); done";
+    let b = drill_bundle(bridge, sh_args(&script), 300.0, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+
+    let log = tmp.path().join("liveread.stderr");
+    let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor never became ready; stderr: {}", stderr_text(&log)));
+
+    let run_ids = lem_bridge::wal::runs(&state, bridge);
+    assert_eq!(run_ids.len(), 1, "exactly one live run: {run_ids:?}");
+    let run = run_ids[0].clone();
+    let wal_dir = state.join("bridges").join(bridge).join("wal");
+
+    // (A) live open: must succeed whatever the tail state is at this instant.
+    let live = lem_bridge::wal::WalReader::open(&state, bridge, &run)
+        .expect("a live WAL must open (torn tail at open is tolerated, never an error)");
+    assert_eq!(live.parts(), 1, "no rotation at the 64 MiB default cap");
+    let live_tail_at_open = live.truncated_tail(); // either value is legal; not asserted
+
+    // (B) mid-read snapshot: wait for a non-trivial stream, then open + drain while
+    // the engine is still streaming. Regular-file EOF semantics: the snapshot ends
+    // at the writer's current position — never an error, never a partial record.
+    assert!(
+        wait_until(Duration::from_secs(10), || wal_complete_lines(&wal_dir) >= 40),
+        "the live WAL never grew; stderr: {}",
+        stderr_text(&log)
+    );
+    let snap = lem_bridge::wal::WalReader::open(&state, bridge, &run)
+        .expect("the live WAL must open mid-stream");
+    let snap_tail_at_open = snap.truncated_tail();
+    let snap_recs = snap
+        .records()
+        .expect("a mid-read snapshot must never yield a hard error or a partial record");
+    assert!(
+        snap_recs.len() >= 30,
+        "the snapshot should hold the streamed prefix, got {}",
+        snap_recs.len()
+    );
+    for (i, r) in snap_recs.iter().enumerate() {
+        assert_eq!(r.seq, i as u64 + 1, "snapshot seq contiguous from 1 at record {i}");
+        assert_eq!(r.run_id, run);
+    }
+    let _ = live_tail_at_open;
+
+    // (C) stop cleanly — the writer's close-out syncs the part; every line lands
+    // newline-terminated. A short sleep first: the engine keeps streaming (~20 ms/
+    // line) so the final run MUST have grown past the snapshot.
+    std::thread::sleep(Duration::from_millis(200));
+    let stop_out = stop_supervisor(&state, bridge);
+    assert_eq!(
+        stop_out.status.code(),
+        Some(0),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let sup_exit = sup
+        .wait(Duration::from_secs(15))
+        .expect("supervisor did not exit after stop");
+    assert_eq!(sup_exit.code(), Some(0), "stderr: {}", stderr_text(&log));
+    let status = read_status(&state, bridge).expect("status.json must survive");
+    assert_eq!(status["state"], serde_json::json!("stopped"), "{status}");
+    assert!(proc_gone(engine_pid), "the drained engine must be gone after the stop");
+    assert!(
+        !state.join("bridges").join(bridge).join("engine.pid").exists(),
+        "the clean stop must clear engine.pid"
+    );
+
+    // (D) post-stop re-open: complete, no torn tail, and the live snapshot is
+    // exactly its prefix (append-only: nothing rewritten, nothing lost).
+    let final_reader = lem_bridge::wal::WalReader::open(&state, bridge, &run).unwrap();
+    assert!(
+        !final_reader.truncated_tail(),
+        "a clean stop leaves every line complete"
+    );
+    let final_recs = final_reader.records().unwrap();
+    let physical = wal_complete_lines(&wal_dir);
+    assert_eq!(
+        final_recs.len(),
+        physical,
+        "the replayed records must equal the physical complete lines"
+    );
+    assert!(
+        final_recs.len() > snap_recs.len() && final_recs.len() >= 30,
+        "the run must have grown past the snapshot, got {} vs snapshot {}",
+        final_recs.len(),
+        snap_recs.len()
+    );
+    assert_eq!(
+        &final_recs[..snap_recs.len()],
+        &snap_recs[..],
+        "the mid-read snapshot must be exactly the final run's prefix"
+    );
+    for (i, r) in final_recs.iter().enumerate() {
+        assert_eq!(r.seq, i as u64 + 1, "seq contiguous from 1 at record {i}");
+        assert_eq!(r.run_id, run);
+    }
+    let _ = snap_tail_at_open; // open-time snapshot; legal true or false
+}
+
+/// P2/T5 target 7 — ROTATION-OPEN FAILURE PATH: make the wal dir read-only (chmod
+/// 0500) AFTER part 1 passes cap/2 (timing-tolerant: the cap is the 1 MiB floor,
+/// the stream needs ~245 records to rotate, the chmod lands ~125 records early).
+/// The next rotation's open fails → the WalStream goes dead → every further record
+/// is refused (W4: keeps its seq, never counted) → the session fails at close-out:
+/// the engine is reaped (run_session reaps BEFORE the WAL error surfaces), the
+/// supervisor writes a terminal status and exits fatal. The WAL keeps part 1
+/// COMPLETE (line-terminated, seq contiguous from 1) and NO part 2 is ever created
+/// (the failed open mints nothing).
+#[test]
+fn rotation_open_failure_midrun_is_fatal_and_keeps_part1() {
+    let tmp = TempDir::new("rotfail");
+    let state = tmp.path().join("state");
+    let bridge = "sup-rotfail";
+    const CAP: u64 = 1 << 20;
+    // 400 lines × ~4.3 KiB ≈ 1.7 MiB: part 1 rotates at ~record 245; 5 ms cadence.
+    let script = "pad=$(head -c 4000 /dev/zero | tr '\\0' 'x'); i=0; while [ $i -lt 400 ]; do echo \"$pad\"; sleep 0.005; i=$((i+1)); done";
+    let b = drill_bundle_cap(bridge, sh_args(&script), 300.0, (0.1, 1.0, 2.0, 3), 2.0, None, CAP);
+    persist(&state, &b);
+
+    let dir = state.join("bridges").join(bridge);
+    let wal_dir = dir.join("wal");
+    let log = tmp.path().join("rotfail.stderr");
+    let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor never became ready; stderr: {}", stderr_text(&log)));
+
+    // timing-tolerant trigger: chmod the moment part 1 crosses cap/2 — still ~125
+    // records (~0.7 s) short of the rotation that must then fail.
+    assert!(
+        wait_until(Duration::from_secs(20), || wal_parts(&wal_dir)
+            .first()
+            .is_some_and(|(_, _, s, _)| *s >= CAP / 2)),
+        "part 1 never crossed cap/2; stderr: {}",
+        stderr_text(&log)
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _restore = WalDirWritableGuard(wal_dir.clone()); // RAII: writable again on any exit
+
+    // the engine runs to its bound; the session then fails at close-out (the first
+    // WAL error wins) — the supervisor must exit FATAL with a terminal status.
+    let sup_exit = sup
+        .wait(Duration::from_secs(30))
+        .expect("supervisor never exited after the rotation failure");
+    assert_eq!(
+        sup_exit.code(),
+        Some(1),
+        "the session must fail fatal (EXIT_FATAL=1): {sup_exit:?}; stderr: {}",
+        stderr_text(&log)
+    );
+    let status = read_status(&state, bridge).expect("status.json must survive the fatal path");
+    assert_eq!(
+        status["state"],
+        serde_json::json!("stopped"),
+        "the terminal status must not leave ready/running standing: {status}"
+    );
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("WAL persistence failed")),
+        "the terminal detail must name the WAL failure: {status}"
+    );
+    assert!(
+        !dir.join("engine.pid").exists(),
+        "the fatal path must clear engine.pid (the engine is reaped before the WAL error surfaces)"
+    );
+    assert!(proc_gone(engine_pid), "the engine must be gone (reaped before the WAL error surfaces)");
+
+    // the WAL: part 1 ONLY, complete and contiguous — the failed rotation minted
+    // no part 2, and every record after the dead stream was refused (W4).
+    let parts = wal_parts(&wal_dir);
+    assert_eq!(parts.len(), 1, "the failed rotation must create no part 2: {parts:?}");
+    let (no, _path, size, bytes) = &parts[0];
+    assert_eq!(*no, 1);
+    assert!(
+        *size <= CAP + 8192,
+        "part 1 must respect the cap + one-line slack: {size}"
+    );
+    assert_eq!(
+        bytes.last(),
+        Some(&b'\n'),
+        "part 1 must stay complete (the record that crossed the cap stays in it)"
+    );
+    let run_ids = lem_bridge::wal::runs(&state, bridge);
+    assert_eq!(run_ids.len(), 1, "{run_ids:?}");
+    let recs = lem_bridge::wal::WalReader::open(&state, bridge, &run_ids[0])
+        .expect("part 1 must open")
+        .records()
+        .expect("part 1 must replay cleanly");
+    assert!(
+        recs.len() < 400,
+        "records after the dead stream must be refused (W4), got {} of 400",
+        recs.len()
+    );
+    assert!(
+        recs.len() >= 150,
+        "part 1 must hold a full cap's worth of records before the failure, got {}",
+        recs.len()
+    );
+    for (i, r) in recs.iter().enumerate() {
+        assert_eq!(r.seq, i as u64 + 1, "seq contiguous from 1 at record {i}");
+    }
+}

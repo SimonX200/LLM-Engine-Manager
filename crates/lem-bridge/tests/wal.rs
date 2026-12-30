@@ -672,3 +672,229 @@ fn torn_tail_matrix_positions_and_empty_parts() {
     assert_eq!(recs.len(), 2);
 }
 
+/// Listing hygiene (P2/T5 target 4): garbage and part-SHAPE fakes must not enter
+/// `runs()`, must not fool `latest()` via mtime, and a symlinked run-id file must
+/// be skipped in the listing while `WalReader::open` refuses it LOUDLY (ELOOP via
+/// O_NOFOLLOW — an attack marker must not masquerade as "no WAL here").
+#[test]
+fn listing_hygiene_garbage_fakes_and_symlinks() {
+    let (_tmp, state) = fresh("hygiene", "wal-hygiene");
+    let dir = state.join("bridges").join("wal-hygiene").join("wal");
+    let run_a = "wal-hygiene-aaaaaaaaaa";
+    let run_b = "wal-hygiene-bbbbbbbbbb";
+    let run_c = "wal-hygiene-cccccccccc"; // fakes only — must never be offered
+    let run_d = "wal-hygiene-dddddddddd"; // symlinked — loud refusal, never listed
+    let run_e = "wal-hygiene-eeeeeeeeee"; // a DIRECTORY named like a part
+
+    // real runs: A base only, B base + rotated part (B newest among REAL runs)
+    std::fs::write(
+        dir.join(format!("{run_a}.jsonl")),
+        format!("{}\n", rec(run_a, 1, "a")).as_bytes(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(
+        dir.join(format!("{run_b}.jsonl")),
+        format!("{}\n", rec(run_b, 1, "a")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_b}.jsonl.2")),
+        format!("{}\n", rec(run_b, 2, "b")).as_bytes(),
+    )
+    .unwrap();
+
+    // garbage + part-shaped fakes — written LAST so their mtimes are the newest;
+    // `latest()` must still not be fooled by them.
+    std::fs::write(dir.join("README.md"), b"# not a wal\n").unwrap();
+    std::fs::write(dir.join("notes.tmp"), b"scratch\n").unwrap();
+    std::fs::write(dir.join(".hidden.tmp"), b"scratch\n").unwrap();
+    std::fs::write(
+        dir.join(format!("{run_a}.jsonl.01")), // leading zeros: not writer-minted
+        format!("{}\n", rec(run_a, 2, "fake")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_a}.jsonl.0")), // 0 is not a part shape
+        format!("{}\n", rec(run_a, 2, "fake")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_c}.jsonl.bak")), // wrong suffix entirely
+        format!("{}\n", rec(run_c, 1, "fake")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{run_c}.jsonl.1")), // stray .1: never writer-minted
+        format!("{}\n", rec(run_c, 1, "fake")).as_bytes(),
+    )
+    .unwrap();
+    std::fs::create_dir(dir.join(format!("{run_e}.jsonl"))).unwrap(); // dir, not a file
+
+    // symlinked run-id file → a victim OUTSIDE the wal dir
+    let victim = state.join("victim.jsonl");
+    std::fs::write(&victim, format!("{}\n", rec(run_d, 1, "victim")).as_bytes()).unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join(format!("{run_d}.jsonl"))).unwrap();
+
+    // runs(): ONLY the real runs, sorted — fakes, dirs and the symlink never appear
+    assert_eq!(
+        runs(&state, "wal-hygiene"),
+        vec![run_a.to_string(), run_b.to_string()],
+        "runs() must list only real runs: garbage, .01/.0/.1/.bak fakes, dirs and symlinks are not runs"
+    );
+
+    // latest(): the fakes carry the NEWEST mtimes (written last) — latest() must
+    // still pick the real run whose newest part was modified most recently (B).
+    assert_eq!(
+        latest(&state, "wal-hygiene").as_deref(),
+        Some(run_b),
+        "latest() must not be fooled by mtime-fresh fakes"
+    );
+
+    // the symlinked run: skipped in the listing (above), but opening it is LOUD —
+    // the NOFOLLOW open refuses the symlink (ELOOP), never "no WAL here".
+    let err = WalReader::open(&state, "wal-hygiene", run_d).unwrap_err();
+    match err {
+        WalError::Io { ref path, ref source } => {
+            assert!(
+                path.ends_with(format!("{run_d}.jsonl")),
+                "the refusal must name the symlinked part: {err}"
+            );
+            assert_eq!(
+                source.raw_os_error(),
+                Some(libc::ELOOP),
+                "the symlink refusal must be ELOOP: {err}"
+            );
+        }
+        other => panic!("a symlinked run id must be refused LOUDLY, not as NoParts: {other}"),
+    }
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        format!("{}\n", rec(run_d, 1, "victim")).as_bytes(),
+        "the victim was read through the symlink!"
+    );
+
+    // a DIRECTORY named like a part: not a run, and opening it is NoParts (the
+    // listing skips non-regular entries), never a panic.
+    assert!(!runs(&state, "wal-hygiene").contains(&run_e.to_string()));
+    let err = WalReader::open(&state, "wal-hygiene", run_e).unwrap_err();
+    assert!(matches!(err, WalError::NoParts { .. }), "{err}");
+}
+
+/// Seq contract corners (P2/T5 target 5): same-seq multi-updates (`update_idx`
+/// 0,1,2 — §6.1) keep their write order through the reader; a seq HOLE at a
+/// rotation boundary (a refused write, T4 W4) is tolerated; and the first record
+/// of part N+1 may carry a seq EQUAL to the last of part N (equal, never a
+/// rewind).
+#[test]
+fn seq_contract_corners_updates_holes_and_boundaries() {
+    let run = "wal-seq-0123456789";
+    let bridge = "wal-seq";
+
+    /// A record line carrying an explicit `update_idx` (the `rec` helper omits it
+    /// when 0; the wire shape keeps it when non-zero).
+    fn rec_u(run_id: &str, seq: u64, update_idx: u32, raw: &str) -> String {
+        format!(
+            r#"{{"run_id":"{run_id}","engine_id":"wal-test","config_rev":"deadbeefdeadbeef","definition_rev":"0123456789abcdef","seq":{seq},"update_idx":{update_idx},"ingest_ts":"2026-01-01T00:00:00.000Z","mono_ns":1,"kind":"line","ts_source":"ingest","level":"info","raw":"{raw}"}}"#
+        )
+    }
+
+    // (a) same-seq multi-update WITHIN one part: update_idx 0,1,2 in write order —
+    // the reader does not reorder them, and equal seqs are never a rewind.
+    let (_tmp, state) = fresh("seq-a", bridge);
+    let body = format!(
+        "{}\n{}\n{}\n",
+        rec_u(run, 5, 0, "u0"),
+        rec_u(run, 5, 1, "u1"),
+        rec_u(run, 5, 2, "u2")
+    );
+    write_part(&state, bridge, &format!("{run}.jsonl"), body.as_bytes());
+    let recs = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .expect("same-seq updates must not error");
+    let got: Vec<(u64, u32, String)> = recs
+        .iter()
+        .map(|r| (r.seq, r.update_idx, r.raw.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (5, 0, "u0".to_string()),
+            (5, 1, "u1".to_string()),
+            (5, 2, "u2".to_string())
+        ],
+        "same-seq updates must keep their write order"
+    );
+
+    // (b) the SAME seq straddling a part boundary: part 1 ends on seq 7 idx 1,
+    // part 2 opens on seq 7 idx 2 — equal across parts is legal (not a rewind).
+    let (_tmp, state) = fresh("seq-b", bridge);
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl"),
+        format!(
+            "{}\n{}\n",
+            rec_u(run, 7, 0, "p1u0"),
+            rec_u(run, 7, 1, "p1u1")
+        )
+        .as_bytes(),
+    );
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl.2"),
+        format!("{}\n", rec_u(run, 7, 2, "p2u2")).as_bytes(),
+    );
+    let recs = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .expect("an equal seq across the boundary must not error");
+    assert_eq!(
+        recs.iter().map(|r| (r.seq, r.update_idx)).collect::<Vec<_>>(),
+        vec![(7, 0), (7, 1), (7, 2)]
+    );
+
+    // (c) a HOLE at the rotation boundary (W4 refused write, then rotate): seqs
+    // 8 and 9 never landed — holes are tolerated, the stream continues at 10.
+    let (_tmp, state) = fresh("seq-c", bridge);
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl"),
+        format!("{}\n{}\n", rec(run, 6, "a"), rec(run, 7, "b")).as_bytes(),
+    );
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl.2"),
+        format!("{}\n{}\n", rec(run, 10, "c"), rec(run, 11, "d")).as_bytes(),
+    );
+    let recs = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .expect("a seq hole must not error");
+    assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![6, 7, 10, 11]);
+
+    // (d) first record of part N+1 seq EQUAL to the last of part N (idx 0): the
+    // boundary rule is "equal or greater", never a rewind.
+    let (_tmp, state) = fresh("seq-d", bridge);
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl"),
+        format!("{}\n", rec(run, 10, "a")).as_bytes(),
+    );
+    write_part(
+        &state,
+        bridge,
+        &format!("{run}.jsonl.2"),
+        format!("{}\n", rec(run, 10, "b")).as_bytes(),
+    );
+    let recs = WalReader::open(&state, bridge, run)
+        .unwrap()
+        .records()
+        .expect("an equal seq at the boundary must not error");
+    assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![10, 10]);
+}
