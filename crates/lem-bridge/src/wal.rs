@@ -480,7 +480,12 @@ impl Iterator for WalReader {
             self.line_no += 1;
             if buf.last() != Some(&b'\n') {
                 // Torn tail (last part only — pre-checked at open): everything
-                // before it was already recovered; stop here, never error.
+                // before it was already recovered; stop here, never error. A LIVE file
+                // may have grown an unterminated record since open — flag AND count it
+                // so truncated_tail()/bytes stay consistent (T5 review).
+                if !self.truncated_tail {
+                    self.truncated_tail_bytes = buf.len() as u64;
+                }
                 self.truncated_tail = true;
                 self.finished = true;
                 return None;

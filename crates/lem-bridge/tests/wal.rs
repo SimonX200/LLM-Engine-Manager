@@ -898,3 +898,58 @@ fn seq_contract_corners_updates_holes_and_boundaries() {
         .expect("an equal seq at the boundary must not error");
     assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![10, 10]);
 }
+
+#[test]
+fn interior_empty_part_is_legal_and_records_survive() {
+    // T5 review probe-1: strictly-interior 0-byte part (writer-unreachable but reader-legal
+    // per the uniform rule at wal.rs) — a mutation rejecting ONLY interior empties must die.
+    let (_tmp, state) = fresh("wal-mid-empty", "lt-b");
+    let run = "run_mid";
+    write_part(&state, "lt-b", "run_mid.jsonl", format!("{}\n", rec(run, 1, "a")).as_bytes());
+    write_part(&state, "lt-b", "run_mid.jsonl.2", b"");
+    write_part(
+        &state,
+        "lt-b",
+        "run_mid.jsonl.3",
+        format!("{}\n", rec(run, 2, "b")).as_bytes(),
+    );
+    let mut rd = WalReader::open(&state, "lt-b", run).expect("interior empty part is legal");
+    // records() consumes the reader — snapshot the metadata first.
+    let (parts, tail) = (rd.parts(), rd.truncated_tail());
+    let recs = rd.records().unwrap();
+    let raws: Vec<&str> = recs.iter().map(|r| r.raw.as_str()).collect();
+    assert_eq!(raws, vec!["a", "b"]);
+    assert_eq!(parts, 3);
+    assert!(!tail);
+}
+
+#[test]
+fn latest_picks_mtime_newest_not_lexicographic_greatest() {
+    // T5 review nit: in the older test the lexicographic winner was ALSO mtime-newest,
+    // so mtime was never separated from the tie-break. Here the newest run sorts FIRST.
+    let (_tmp, state) = fresh("wal-latest-mtime", "lt-b");
+    write_part(
+        &state,
+        "lt-b",
+        "run_z.jsonl",
+        format!("{}\n", rec("run_z", 1, "z")).as_bytes(),
+    );
+    write_part(
+        &state,
+        "lt-b",
+        "run_a.jsonl",
+        format!("{}\n", rec("run_a", 1, "a")).as_bytes(),
+    );
+    use std::fs::FileTimes;
+    let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let wal = state.join("bridges/lt-b/wal");
+    let fz = std::fs::OpenOptions::new().write(true).open(wal.join("run_z.jsonl")).unwrap();
+    fz.set_times(FileTimes::new().set_modified(older)).unwrap();
+    let fa = std::fs::OpenOptions::new().write(true).open(wal.join("run_a.jsonl")).unwrap();
+    fa.set_times(FileTimes::new().set_modified(SystemTime::now())).unwrap();
+    assert_eq!(
+        latest(&state, "lt-b").as_deref(),
+        Some("run_a"),
+        "latest() must trust mtime over the lexicographic tie-break"
+    );
+}

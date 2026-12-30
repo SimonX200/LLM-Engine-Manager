@@ -108,7 +108,14 @@ impl WalStream {
                 return Err(e);
             }
         }
-        writeln!(self.file, "{line}")?;
+        // T5 review: a FAILED writeln! can leave PARTIAL bytes in the stream (ENOSPC/EIO).
+        // Continuing would later append behind a half-line and mint a corrupt concatenated
+        // record that readers hard-error on — so ANY write error kills the stream. The
+        // first error still wins upstream (wal_errs), and the failed line is not counted.
+        if let Err(e) = writeln!(self.file, "{line}") {
+            self.dead = true;
+            return Err(e);
+        }
         self.bytes += line.len() as u64 + 1;
         Ok(())
     }
