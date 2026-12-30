@@ -16,3 +16,14 @@ lem-proto.workspace = true
 # rustix/errno — this adds a dependency edge, not a new crate version.
 libc = "0.2"
 
+# §19.2: the production per-engine bridge binary. The `lem` CLI keeps its transitional
+# in-process one-shot (`bridge push` / `bridge run` via this crate's lib); T8's transport
+# completes the separation.
+[[bin]]
+name = "lem-bridge"
+path = "src/main.rs"
+# No unit-test harness for the thin composition root (its logic lives in the lib and is
+# unit-tested there; the supervisor drills are integration tests under tests/). `test = false`
+# also keeps `cargo test --workspace` from emitting a second `lem_bridge` unittest row that
+# would collide with the lib row in verify.sh's per-harness pin.
+test = false

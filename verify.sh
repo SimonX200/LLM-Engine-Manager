@@ -61,13 +61,15 @@ for line in txt.splitlines():
 assert rows, "cargo test produced no 'test result:' lines"
 bad = [r for r in rows if r[1] != "ok" or r[3] != 0]
 assert not bad, f"failing test harnesses: {bad}"
-# Per-harness exact expected pins covering all 11 cargo-test harness rows (7 test binaries +
+# Per-harness exact expected pins covering all 12 cargo-test harness rows (8 test binaries +
 # 4 Doc-tests rows). Update when adding tests deliberately; drift fails loudly naming the harness.
+# (lem-bridge's bin is `test = false` — thin composition root, no unit-test harness row.)
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli": 18,          # crates/lem/tests/cli.rs (13 T2 + 3 T3: push/load degraded, secret mode/env_file, escape refusals + E1 BOM user-config doors + G4 65-rule cap push refusal)
     "mcp": 6,           # crates/lem/tests/mcp.rs
     "lem_bridge": 72,   # crates/lem-bridge/src/lib.rs (15 base + 12 render T2 (+1 G1 grammar table) + 13 validate T2 (+1 E7 empty-ref, +1 G2 dotted path) + 12 bundle_store (7 T3 + 5 S+I hardening) + 11 secrets T3 + 6 E secrets hardening + 3 G §7 caps)
+    "supervisor": 7,    # crates/lem-bridge/tests/supervisor.rs (T4b drills S1-S7, driven through the real lem-bridge binary)
     "lem_proto": 15,    # crates/lem-proto/src/lib.rs (16th test is the deliberate W1 ignored probe; +1 E1 strip_utf8_bom)
     "lem_registry": 9,  # crates/lem-registry/src/lib.rs
     "lem_store": 14,    # crates/lem-store/src/lib.rs
@@ -115,7 +117,7 @@ assert passed == sum(EXPECTED.values()), (
 print(f"cargo test: {passed} passed across {len(rows)} harness rows, per-harness exact pins matched ({ignored} ignored; deliberate EXPECTED_IGNORED={EXPECTED_IGNORED})")
 EOF
 then die "unit tests summary gate"; fi
-ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (11 rows, 137 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
+ok "workspace builds, cargo test gate green: per-harness exact expected counts matched (12 rows, 144 passed), 0 failed, 1 ignored (deliberate W1 probe in lem_proto; EXPECTED_IGNORED pinned)"
 
 echo "== 1. fresh store, definition + interfaces (M0 §17.1/§17.5) =="
 if ! rm -rf store store.hidden artifacts bridge-state; then die "clean runtime roots"; fi
