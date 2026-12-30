@@ -61,7 +61,7 @@ for line in txt.splitlines():
 assert rows, "cargo test produced no 'test result:' lines"
 bad = [r for r in rows if r[1] != "ok" or r[3] != 0]
 assert not bad, f"failing test harnesses: {bad}"
-# Per-harness exact expected pins covering all 24 cargo-test harness rows (20 test binaries +
+# Per-harness exact expected pins covering all 25 cargo-test harness rows (21 test binaries +
 # 4 Doc-tests rows). Update when adding tests deliberately; drift fails loudly naming the harness.
 # (lem-bridge's bin is `test = false` — thin composition root, no unit-test harness row.)
 # T4c move-only test extraction: lem-bridge's former single 84-test inline surface is now split
@@ -93,6 +93,14 @@ assert not bad, f"failing test harnesses: {bad}"
 # symlink refusal, traversal refusal, runs/latest listing + the §6 max_log_bytes rotation drill
 # against the real one-shot session), supervisor +2 (kill9_mid_stream_leaves_no_phantom_records,
 # concurrent_two_bridges_no_collision — PLAN-02 exit #5). Total 179 -> 196 (T5 coder +10, T5 tester +7), rows 23 -> 24.
+# P2/T6 (WAL replay driver): NEW harness `replay` +7 (dedup contract (run_id, seq, update_idx):
+# exact-dup first-wins incl. retry-stamp observability, same-seq \r updates as distinct keys,
+# same-key payload conflict hard error + truncation bound + cross-part, torn-tail/hole inheritance,
+# cross-part/cross-run determinism + caller-slice order + byte-stability, refusal gates incl.
+# symlink ELOOP-loud, REAL one-shot session CR-update replay == physical WAL), supervisor +1
+# (replay_after_kill9_matches_live_stream — PLAN-02 exit #1 "replay by run id": post-SIGKILL
+# replay == physical complete lines, dupes_dropped == 0, then planted exact-dup + torn tail ->
+# dupes_dropped == 1, stream byte-identical). Total 198 -> 206 (replay harness +7, supervisor +1), rows 24 -> 25.
 EXPECTED = {
     "lem": 3,           # bin unit tests crates/lem/src/main.rs
     "cli_store": 2,     # crates/lem/tests/cli_store.rs (T4c domain split: interface-commit + extract/unit-rev drills)
@@ -106,7 +114,8 @@ EXPECTED = {
     "secrets": 15,      # crates/lem-bridge/tests/secrets.rs (public resolver surface: open/resolve/containment/mode/missing-refs + T4 K8s broken-..data symlink class)
     "session_run": 12,  # crates/lem-bridge/tests/session_run.rs (one-shot run_bridge: seq/gap/truncation/secret-scrub/env_file/persist + T4 final-line race & WAL-orphan proofs)
     "validate": 20,     # crates/lem-bridge/tests/validate.rs (public validate-before-apply surface + policy ceilings/dry-run/shape + T4 ceiling/floor boundaries)
-    "supervisor": 21,   # crates/lem-bridge/tests/supervisor.rs (T4b drills S1-S8 + T4 hardening S9 WAL-orphan / S10 SIGKILL lock-release / S11 status-shape cross-check / S12 status-stop doors / crash-floor pin + T4 review a_daemon_inheriting_the_pipe_cannot_hang_the_drain / s13 prepare-refusal terminal status / s14 symlinked state-site refusal + P2/T5 kill9 mid-stream durability drill / concurrent two-bridge no-collision drill; driven through the real lem-bridge binary + P2/T5 tester wave: kill9-during-rotation crash window, live-reader mid-read snapshot vs post-stop completeness, rotation-open failure fatal path)
+    "supervisor": 22,   # crates/lem-bridge/tests/supervisor.rs (T4b drills S1-S8 + T4 hardening S9 WAL-orphan / S10 SIGKILL lock-release / S11 status-shape cross-check / S12 status-stop doors / crash-floor pin + T4 review a_daemon_inheriting_the_pipe_cannot_hang_the_drain / s13 prepare-refusal terminal status / s14 symlinked state-site refusal + P2/T5 kill9 mid-stream durability drill / concurrent two-bridge no-collision drill + P2/T6 replay_after_kill9_matches_live_stream; driven through the real lem-bridge binary + P2/T5 tester wave: kill9-during-rotation crash window, live-reader mid-read snapshot vs post-stop completeness, rotation-open failure fatal path)
+    "replay": 7,        # crates/lem-bridge/tests/replay.rs (P2/T6 WAL replay driver: (run_id, seq, update_idx) dedup first-wins + retry-stamp observability, same-seq \r updates distinct keys, same-key payload conflict hard error + truncation, torn-tail/hole inheritance, cross-part/cross-run determinism + caller-slice order + byte-stability, refusal gates, real one-shot session CR-update replay == physical WAL)
     "wal": 14,         # crates/lem-bridge/tests/wal.rs (P2/T5 WAL reader surface: torn-tail recovery, corrupt mid-file hard errors, seq rewind within/across parts, run_id mismatch, symlink refusal, traversal refusal, runs/latest listing + the max_log_bytes rotation drill vs the real session + P2/T5 tester wave: numeric part-order 13 parts, torn-tail position matrix (multibyte/escaped-quote/empty parts), listing hygiene (garbage/part-shape fakes/symlink ELOOP-loud), seq corners (same-seq updates, boundary holes, equal-at-boundary))
     "lem_proto": 1,     # crates/lem-proto src/internal_tests/civil.rs (civil_from_days roundtrip — private-machinery unit test only after T4c)
     "wire": 14,         # crates/lem-proto/tests/wire.rs (public wire surface: bundle/record/frame serde, sha pinning, enum wire names; carries the deliberate W1 #[ignore] probe — see EXPECTED_IGNORED)

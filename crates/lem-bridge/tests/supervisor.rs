@@ -1823,6 +1823,167 @@ fn kill9_mid_stream_leaves_no_phantom_records() {
     assert!(!dir.join("supervisor.pid").exists());
 }
 
+/// P2/T6 replay drill (PLAN-02 exit #1 "replay by run id"): SIGKILL the
+/// supervisor mid-stream (the kill9_mid_stream machinery), then REPLAY the killed
+/// run through the T6 driver and demand equality with the physical WAL:
+/// replayed count == WalReader complete count, `dupes_dropped == 0` (the writer
+/// never duplicated on a clean flush), and NO record lost vs the physical
+/// newline-terminated lines. Then plant an artificial exact-duplicate line + a
+/// torn tail and replay again: `dupes_dropped == 1`, the record set still equals
+/// the physical distinct keys, and first-wins leaves the stream byte-identical.
+#[test]
+fn replay_after_kill9_matches_live_stream() {
+    let tmp = TempDir::new("replay9");
+    let state = tmp.path().join("state");
+    let bridge = "sup-replay9";
+    // chatty bounded engine: one line every 50 ms, 200-line cap (10 s ceiling)
+    let script = "i=0; while [ $i -lt 200 ]; do echo replay9-line-$i; sleep 0.05; i=$((i+1)); done";
+    let b = drill_bundle(bridge, sh_args(&script), 1.0, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+
+    let wal_dir = state.join("bridges").join(bridge).join("wal");
+    let log_a = tmp.path().join("replay9-a.stderr");
+    let mut sup_a = ChildGuard::new(spawn_supervisor(&state, bridge, &log_a));
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor never became ready; stderr: {}", stderr_text(&log_a)));
+
+    // per-record durability: ≥ 5 records physically on disk before the kill
+    assert!(
+        wait_until(Duration::from_secs(10), || wal_complete_lines(&wal_dir) >= 5),
+        "the WAL never showed ≥ 5 complete lines; stderr: {}",
+        stderr_text(&log_a)
+    );
+
+    // SIGKILL (not TERM) mid-stream: no userspace cleanup runs.
+    if let Some(p) = rustix::process::Pid::from_raw(sup_a.pid() as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+    }
+    let a_exit = sup_a
+        .wait(Duration::from_secs(5))
+        .expect("A did not exit after SIGKILL");
+    assert_eq!(a_exit.signal(), Some(9), "A must have died by SIGKILL: {a_exit:?}");
+
+    // the orphaned engine: TERM + bounded wait (kill9 pattern)
+    if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || proc_gone(engine_pid)),
+        "the orphaned engine did not die"
+    );
+
+    // exactly one run so far
+    let run_ids = lem_bridge::wal::runs(&state, bridge);
+    assert_eq!(run_ids.len(), 1, "expected exactly one run: {run_ids:?}");
+    let run_a = run_ids[0].clone();
+
+    // physical ground truth: complete (newline-terminated) lines, seq/raw pairs
+    let bytes = std::fs::read(wal_dir.join(format!("{run_a}.jsonl"))).unwrap();
+    assert!(!bytes.is_empty(), "the WAL must hold the streamed records");
+    let ends_nl = *bytes.last().unwrap() == b'\n';
+    let mut complete: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    complete.pop(); // trailing empty segment (ends_nl) or the torn tail (!ends_nl)
+    let torn_len = if ends_nl {
+        0
+    } else {
+        bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| bytes.len() - i - 1)
+    };
+    let mut physical: Vec<(u64, String)> = Vec::new();
+    for (i, line) in complete.iter().enumerate() {
+        let s = std::str::from_utf8(line)
+            .unwrap_or_else(|e| panic!("complete line {} is not UTF-8: {e}", i + 1));
+        let v: serde_json::Value = serde_json::from_str(s)
+            .unwrap_or_else(|e| panic!("complete line {} is not valid JSON ({e}): {s}", i + 1));
+        assert_eq!(v["run_id"], serde_json::json!(run_a));
+        assert_eq!(v["seq"], serde_json::json!(i as u64 + 1), "seq contiguous at line {}", i + 1);
+        physical.push((
+            v["seq"].as_u64().unwrap(),
+            v["raw"].as_str().unwrap().to_string(),
+        ));
+    }
+
+    // REPLAY the killed run: equality with the physical WAL, exactly.
+    let r1 = lem_bridge::replay(&state, bridge, &run_a)
+        .expect("the killed run's WAL must replay cleanly");
+    assert_eq!(
+        r1.records().len(),
+        physical.len(),
+        "replayed count == complete physical line count (no record lost)"
+    );
+    assert_eq!(
+        r1.stats().dupes_dropped, 0,
+        "the writer never duplicated on a clean flush: {:?}",
+        r1.stats()
+    );
+    assert_eq!(
+        r1.stats().torn_tail,
+        !ends_nl,
+        "the torn-tail flag must match the physical file"
+    );
+    if !ends_nl {
+        assert_eq!(r1.stats().truncated_tail_bytes, torn_len as u64);
+    }
+    let replayed: Vec<(u64, String)> = r1
+        .records()
+        .iter()
+        .map(|x| (x.seq, x.raw.clone()))
+        .collect();
+    assert_eq!(
+        replayed, physical,
+        "(seq, raw) pairs match the physical lines, in order"
+    );
+    assert!(
+        r1.records().iter().all(|x| x.run_id == run_a && x.engine_id == bridge),
+        "every replayed record carries this run's identity"
+    );
+
+    // plant an artificial exact-duplicate of the LAST complete line + a torn tail
+    // (a double-write + a crash mid-append), then replay again.
+    let last_line = complete.last().expect("≥ 5 lines were on disk before the kill");
+    let planted_tail = b"{\"seq\":99,\"raw\":\"planted-torn";
+    let mut appended = Vec::new();
+    appended.extend_from_slice(last_line);
+    appended.push(b'\n');
+    appended.extend_from_slice(planted_tail);
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(wal_dir.join(format!("{run_a}.jsonl")))
+        .unwrap();
+    f.write_all(&appended).unwrap();
+    f.flush().unwrap();
+
+    let r2 = lem_bridge::replay(&state, bridge, &run_a)
+        .expect("the planted dupe + torn tail must replay, not error");
+    assert_eq!(
+        r2.stats().dupes_dropped, 1,
+        "the planted exact duplicate is dropped first-wins: {:?}",
+        r2.stats()
+    );
+    assert_eq!(
+        r2.records().len(),
+        physical.len(),
+        "the record set still equals the physical distinct keys"
+    );
+    assert!(r2.stats().torn_tail, "the planted torn tail must be flagged");
+    assert_eq!(r2.stats().truncated_tail_bytes, planted_tail.len() as u64);
+    let replayed2: Vec<(u64, String)> = r2
+        .records()
+        .iter()
+        .map(|x| (x.seq, x.raw.clone()))
+        .collect();
+    assert_eq!(
+        replayed2, physical,
+        "first-wins: the planted dupe leaves the stream byte-identical"
+    );
+
+    // no orphans: the engine died before the replays, the supervisor was reaped
+    assert!(proc_gone(engine_pid));
+}
+
 /// P2/T5 (review carry-over; PLAN-02 exit #5): two supervised bridges under ONE
 /// state root running SIMULTANEOUSLY — WAL dirs and status documents stay separate,
 /// `runs()` listings are disjoint, no record crosses over, both replay cleanly, and
