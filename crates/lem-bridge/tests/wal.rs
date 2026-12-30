@@ -374,3 +374,157 @@ fn runs_lists_sorted_and_latest_picks_newest() {
     let err = WalReader::open(&state, "wal-list", "wal-list-zzzzzzzzzz").unwrap_err();
     assert!(matches!(err, WalError::NoParts { .. }), "{err}");
 }
+
+/// §6 hard-cap rotation drill (P2/T5) against the REAL one-shot session: the
+/// smallest cap a validated bundle can carry (1 MiB — the §4.4 validation floor,
+/// `PolicyLimits::default().min_max_log_bytes`; `run_bridge` refuses less, so the
+/// task's "tiny cap (e.g. 4 KiB)" is unreachable through the public door — the
+/// floor IS the tiny cap here) streams ~17× that in records. The WAL must rotate
+/// into many numbered parts, the reader must reassemble the FULL ordered stream
+/// across them (seq contiguous, raws exact), and every part must stay ≤ cap + one
+/// record line of slack (the pinned WalStream decision: rotation is checked
+/// BETWEEN records, so the record that crosses the cap stays in the part it
+/// crossed). ≥ 10 parts also pins the reader's NUMERIC part ordering: a
+/// lexicographic sort would read `.jsonl.10` before `.jsonl.2` and trip the
+/// cross-part seq check.
+#[test]
+fn rotation_keeps_seq_monotonic_and_loses_nothing() {
+    use lem_bridge::{run_bridge, BridgePaths};
+    use lem_proto::{ApplyPolicy, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
+
+    const CAP: u64 = 1 << 20; // the §4.4 validation floor — the smallest enforceable cap
+    const LINES: u32 = 48_000;
+    let tmp = TempDir::new("wal-rotation");
+    let state = tmp.path().join("state");
+    let bridge = "wal-rotation";
+
+    // source: 48k short lines (~78 B raw each ≈ 350 B as JSON records ≈ 17 MiB of
+    // WAL → ≥ 10 parts at the 1 MiB cap)
+    let mut src = String::new();
+    for i in 0..LINES {
+        src.push_str(&format!("rotation-drill-line-{i:06}-{}\n", "p".repeat(50)));
+    }
+    let src_path = tmp.path().join("source.jsonl");
+    std::fs::write(&src_path, &src).unwrap();
+    let src_arg = src_path.to_string_lossy().into_owned();
+
+    let b = Bundle {
+        bridge: bridge.into(),
+        definition: "unit-def".into(),
+        definition_rev: "0123456789abcdef".into(),
+        config_rev: "deadbeefdeadbeef".into(),
+        launch: LaunchTemplate {
+            exe: "/bin/cat".into(),
+            args: vec![src_arg.clone()],
+            cwd: "/".into(),
+            env_file: None,
+            user: None,
+            ulimits: vec![],
+            pid_match: None,
+        },
+        schema: serde_json::json!({"args": [], "env": [], "request": []}),
+        desired: serde_json::json!({"bridge": bridge, "env": {}}),
+        extraction_spec: "[level.default]\nregex = 'zzz-no-match-zzz'\n".into(),
+        model: ModelRef {
+            name: "test".into(),
+            sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
+            path: None,
+        },
+        policy: Policy {
+            start_delay_s: 0.0,
+            // cat finishes in about a second: no gap marker can interleave, and the
+            // huge heartbeat makes that structurally true, not timing-luck
+            heartbeat_s: 300.0,
+            max_line_bytes: 4096,
+            max_log_bytes: CAP,
+            drain_timeout_s: 2.0,
+            restart_backoff: RestartBackoff {
+                initial_s: 1.0,
+                max_s: 60.0,
+                factor: 2.0,
+                crash_loop_limit: 5,
+            },
+            apply: ApplyPolicy::OnRestart,
+        },
+        capabilities: serde_json::json!({}),
+        actions_toml: None,
+        probe_toml: None,
+        expected_rendered: serde_json::json!({
+            "exe": "/bin/cat",
+            "args": [src_arg],
+            "cwd": "/",
+            "env": {},
+        }),
+        grant: None,
+    };
+    let paths = BridgePaths {
+        state_root: state.clone(),
+    };
+    let out = run_bridge(&b, &paths, None).expect("the session must succeed");
+    assert_eq!(
+        out.records,
+        LINES as u64,
+        "every source line must be persisted across the rotated parts"
+    );
+
+    // parts on disk: base first, then numbered — and the base name still works for
+    // consumers that read `<run_id>.jsonl` (verify.sh M0 semantics unchanged)
+    let wal_dir = state.join("bridges").join(bridge).join("wal");
+    let mut parts: Vec<(u32, std::path::PathBuf, u64)> = std::fs::read_dir(&wal_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let no: u32 = if name.ends_with(".jsonl") {
+                1
+            } else {
+                name.rsplit('.').next().unwrap().parse().unwrap()
+            };
+            let size = e.metadata().unwrap().len();
+            (no, e.path(), size)
+        })
+        .collect();
+    parts.sort_by_key(|(no, _, _)| *no);
+    assert!(
+        parts.len() >= 10,
+        "expected ≥ 10 rotated parts at the 1 MiB cap, got {}",
+        parts.len()
+    );
+    assert_eq!(
+        parts[0].1,
+        wal_dir.join(format!("{}.jsonl", out.run_id)),
+        "the base name must stay part 1"
+    );
+
+    // the reader reassembles the FULL ordered stream across parts
+    let reader =
+        WalReader::open(&state, bridge, &out.run_id).expect("the rotated WAL must open");
+    assert!(!reader.truncated_tail());
+    assert_eq!(reader.parts(), parts.len());
+    let recs = reader
+        .records()
+        .expect("the rotated stream must scan cleanly");
+    assert_eq!(recs.len(), LINES as usize);
+    for (i, r) in recs.iter().enumerate() {
+        assert_eq!(
+            r.seq,
+            i as u64 + 1,
+            "seq must stay contiguous across parts at record {i}"
+        );
+        assert_eq!(r.run_id, out.run_id);
+        let expect = format!("rotation-drill-line-{i:06}-{}", "p".repeat(50));
+        assert_eq!(r.raw, expect, "raws must match the source exactly at {i}");
+    }
+
+    // per-part size: ≤ cap + one record line of slack (pinned decision); every part
+    // but the last reached the cap (rotation fires between records, never within one)
+    for (i, (no, _path, size)) in parts.iter().enumerate() {
+        assert!(
+            *size <= CAP + 8192,
+            "part {no} exceeds cap + one-line slack: {size}"
+        );
+        if i + 1 < parts.len() {
+            assert!(*size >= CAP, "part {no} closed below the cap: {size}");
+        }
+    }
+}

@@ -15,7 +15,9 @@
 //! terminal status (W3), symlinked state-site refusal (W5).
 
 use lem_bridge::{run_bridge, BridgePaths};
-use lem_proto::{ApplyPolicy, BridgeState, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
+use lem_proto::{
+    ApplyPolicy, BridgeState, Bundle, LaunchTemplate, ModelRef, Policy, RecordKind, RestartBackoff,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -310,6 +312,27 @@ fn wal_dir_is_empty(state: &Path, bridge: &str) -> bool {
         Ok(mut rd) => rd.next().is_none(),
         Err(_) => true,
     }
+}
+
+/// Count newline-terminated (COMPLETE) lines across every regular file in a wal
+/// dir — the P2/T5 drills' "what physically hit the disk" oracle. A torn tail
+/// (unterminated final segment) is NOT counted, by construction.
+fn wal_complete_lines(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut n = 0;
+    for e in rd.filter_map(|e| e.ok()) {
+        let Ok(ft) = e.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(e.path()) else {
+            continue;
+        };
+        n += bytes.iter().filter(|b| **b == b'\n').count();
+    }
+    n
 }
 
 fn wal_raws(state: &Path, bridge: &str) -> Vec<String> {
@@ -1570,4 +1593,370 @@ fn a_daemon_inheriting_the_pipe_cannot_hang_the_drain() {
         wait_until(Duration::from_secs(2), || !proc_cmdline_contains(&marker)),
         "the daemonized holder outlived the drill"
     );
+}
+
+// ---------------------------------------------------------------- P2/T5 durability drills
+
+/// P2/T5 durability drill: SIGKILL the supervisor MID-STREAM. The WAL must hold
+/// ONLY complete, valid records (no phantoms, no partial JSON), seq must be
+/// contiguous from 1, and the successor must start fresh (the flock died with the
+/// killed process) with `runs()` showing old + new run ids. The torn-tail flag is
+/// tolerated true OR false (kill timing decides it); what is NOT tolerated is a
+/// record the reader cannot explain, or a count that disagrees with the physical
+/// newline-terminated lines on disk.
+#[test]
+fn kill9_mid_stream_leaves_no_phantom_records() {
+    let tmp = TempDir::new("kill9");
+    let state = tmp.path().join("state");
+    let bridge = "sup-kill9";
+    // chatty bounded engine: one line every 50 ms, 400-line cap (20 s ceiling —
+    // the ChildGuard safety net and the explicit TERM below bound it either way)
+    let script = "i=0; while [ $i -lt 400 ]; do echo kill9-line-$i; sleep 0.05; i=$((i+1)); done";
+    let b = drill_bundle(bridge, sh_args(&script), 1.0, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+
+    let dir = state.join("bridges").join(bridge);
+    let wal_dir = dir.join("wal");
+    let log_a = tmp.path().join("kill9-a.stderr");
+    let mut sup_a = ChildGuard::new(spawn_supervisor(&state, bridge, &log_a));
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor never became ready; stderr: {}", stderr_text(&log_a)));
+
+    // wait until ≥ 5 records are physically on disk — per-record durability: the
+    // unbuffered writes hit the file as they are ingested (a buffered writer would
+    // time this out instead — that is exactly what this wait pins)
+    assert!(
+        wait_until(Duration::from_secs(10), || wal_complete_lines(&wal_dir) >= 5),
+        "the WAL never showed ≥ 5 complete lines; stderr: {}",
+        stderr_text(&log_a)
+    );
+
+    // SIGKILL (not TERM) mid-stream: no userspace cleanup runs.
+    if let Some(p) = rustix::process::Pid::from_raw(sup_a.pid() as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+    }
+    let a_exit = sup_a
+        .wait(Duration::from_secs(5))
+        .expect("A did not exit after SIGKILL");
+    assert_eq!(a_exit.signal(), Some(9), "A must have died by SIGKILL: {a_exit:?}");
+
+    // the orphaned engine: its pipe read-end died with the supervisor, so its next
+    // echo gets SIGPIPE — but do not rely on that: TERM + bounded wait (s10 pattern)
+    if let Some(p) = rustix::process::Pid::from_raw(engine_pid as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || proc_gone(engine_pid)),
+        "the orphaned engine did not die"
+    );
+
+    // exactly one run so far
+    let run_ids = lem_bridge::wal::runs(&state, bridge);
+    assert_eq!(run_ids.len(), 1, "expected exactly one run: {run_ids:?}");
+    let run_a = run_ids[0].clone();
+
+    // manual scan: complete lines = newline-terminated segments. The final segment
+    // is EITHER the empty string after a trailing '\n' OR the torn tail — never a
+    // record either way. Every complete line must be valid JSON carrying this run's
+    // id, and seq must be contiguous from 1 (no phantoms, no holes).
+    let bytes = std::fs::read(wal_dir.join(format!("{run_a}.jsonl"))).unwrap();
+    assert!(!bytes.is_empty(), "the WAL must hold the streamed records");
+    let ends_nl = *bytes.last().unwrap() == b'\n';
+    let mut complete: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    complete.pop(); // trailing empty segment (ends_nl) or the torn tail (!ends_nl)
+    let torn_len = if ends_nl {
+        0
+    } else {
+        bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| bytes.len() - i - 1)
+    };
+    for (i, line) in complete.iter().enumerate() {
+        let s = std::str::from_utf8(line)
+            .unwrap_or_else(|e| panic!("complete line {} is not UTF-8: {e}", i + 1));
+        let v: serde_json::Value = serde_json::from_str(s)
+            .unwrap_or_else(|e| panic!("complete line {} is not valid JSON ({e}): {s}", i + 1));
+        assert_eq!(
+            v["run_id"],
+            serde_json::json!(run_a),
+            "line {} carries a foreign run_id",
+            i + 1
+        );
+        assert_eq!(
+            v["seq"],
+            serde_json::json!(i as u64 + 1),
+            "seq must be contiguous from 1 (line {})",
+            i + 1
+        );
+    }
+
+    // the reader agrees with the manual scan — exactly, tail flag and bytes included
+    let reader = lem_bridge::wal::WalReader::open(&state, bridge, &run_a).unwrap();
+    assert_eq!(
+        reader.truncated_tail(),
+        !ends_nl,
+        "the torn-tail flag must match the physical file"
+    );
+    if !ends_nl {
+        assert_eq!(reader.truncated_tail_bytes(), torn_len as u64);
+    }
+    let recs = reader
+        .records()
+        .expect("the killed session's WAL must replay cleanly");
+    assert_eq!(
+        recs.len(),
+        complete.len(),
+        "the reader recovers exactly the complete lines"
+    );
+    for (i, r) in recs.iter().enumerate() {
+        assert_eq!(r.seq, i as u64 + 1, "seq contiguous at record {i}");
+        assert_eq!(r.run_id, run_a);
+        if r.kind == RecordKind::Gap {
+            continue; // an incidental gap under load is still a valid record
+        }
+        assert!(
+            r.raw.starts_with("kill9-line-"),
+            "unexpected raw at record {i}: {}",
+            r.raw
+        );
+    }
+
+    // successor starts fresh: the lock died with A (flock), the stale engine.pid is
+    // removed by B's boot (s10 pattern), and a NEW run id appears alongside A's.
+    // Poll for a FRESH engine.pid, NOT wait_ready: A's stale status.json still says
+    // "ready" with the OLD pid and would false-pass (s10 note).
+    let log_b = tmp.path().join("kill9-b.stderr");
+    let mut sup_b = ChildGuard::new(spawn_supervisor(&state, bridge, &log_b));
+    let fresh = wait_until(Duration::from_secs(10), || {
+        read_pid(&state, bridge)
+            .map(|p| p != engine_pid)
+            .unwrap_or(false)
+    });
+    assert!(
+        fresh,
+        "the successor never spawned a fresh engine; stderr: {}",
+        stderr_text(&log_b)
+    );
+    let engine_pid_b = read_pid(&state, bridge).expect("fresh engine.pid");
+    let run_b = wait_until(Duration::from_secs(10), || {
+        read_status(&state, bridge)
+            .and_then(|s| s["run_id"].as_str().map(str::to_string))
+            .is_some_and(|r| r != run_a)
+    })
+    .then(|| {
+        read_status(&state, bridge)
+            .unwrap()
+            .get("run_id")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .expect("a status with a foreign run_id must carry one")
+    })
+    .expect("the successor never published a new run_id");
+    assert_ne!(run_b, run_a);
+
+    // let B stream a few lines so its WAL is non-trivial, then stop it cleanly
+    assert!(
+        wait_until(Duration::from_secs(10), || wal_complete_lines(&wal_dir) >= 8),
+        "B's WAL never grew; stderr: {}",
+        stderr_text(&log_b)
+    );
+    let stop_out = stop_supervisor(&state, bridge);
+    assert_eq!(
+        stop_out.status.code(),
+        Some(0),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let b_exit = sup_b
+        .wait(Duration::from_secs(10))
+        .expect("B did not exit after stop");
+    assert_eq!(b_exit.code(), Some(0), "stderr: {}", stderr_text(&log_b));
+
+    // runs() shows old + new; A's WAL is unchanged by B; B replays cleanly
+    let run_ids = lem_bridge::wal::runs(&state, bridge);
+    assert_eq!(
+        run_ids.len(),
+        2,
+        "runs() must show the killed run + the successor: {run_ids:?}"
+    );
+    assert!(run_ids.contains(&run_a) && run_ids.contains(&run_b));
+    let recs_a = lem_bridge::wal::WalReader::open(&state, bridge, &run_a)
+        .unwrap()
+        .records()
+        .unwrap();
+    assert_eq!(recs_a.len(), complete.len(), "A's WAL must be unchanged by B");
+    let recs_b = lem_bridge::wal::WalReader::open(&state, bridge, &run_b)
+        .unwrap()
+        .records()
+        .unwrap();
+    assert!(!recs_b.is_empty());
+    assert!(recs_b.iter().all(|r| r.run_id == run_b && r.engine_id == bridge));
+
+    // no orphans: both engines gone, B's clean stop cleared its pid records
+    assert!(proc_gone(engine_pid));
+    assert!(!pid_alive(engine_pid_b), "B's engine must be gone after the drain");
+    assert!(!dir.join("engine.pid").exists());
+    assert!(!dir.join("supervisor.pid").exists());
+}
+
+/// P2/T5 (review carry-over; PLAN-02 exit #5): two supervised bridges under ONE
+/// state root running SIMULTANEOUSLY — WAL dirs and status documents stay separate,
+/// `runs()` listings are disjoint, no record crosses over, both replay cleanly, and
+/// a clean stop of both leaves no orphans.
+#[test]
+fn concurrent_two_bridges_no_collision() {
+    let tmp = TempDir::new("conc2");
+    let state = tmp.path().join("state");
+    let bridge_a = "conc-chatty"; // chatty: a line every 20 ms
+    let bridge_b = "conc-slow"; // slow: a line every 500 ms (gap markers ride along)
+    // bounded engines (16 s / 20 s ceilings): they must outlive the ~2-4 s overlap
+    // so neither supervisor restarts into a second run before the stop
+    let script_a = "i=0; while [ $i -lt 800 ]; do echo conc-a-$i; sleep 0.02; i=$((i+1)); done";
+    let script_b = "i=0; while [ $i -lt 40 ]; do echo conc-b-$i; sleep 0.5; i=$((i+1)); done";
+    let b_a = drill_bundle(bridge_a, sh_args(&script_a), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    let b_b = drill_bundle(bridge_b, sh_args(&script_b), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b_a);
+    persist(&state, &b_b);
+
+    let log_a = tmp.path().join("conc2-a.stderr");
+    let log_b = tmp.path().join("conc2-b.stderr");
+    let mut sup_a = ChildGuard::new(spawn_supervisor(&state, bridge_a, &log_a));
+    let mut sup_b = ChildGuard::new(spawn_supervisor(&state, bridge_b, &log_b));
+    let pid_a = wait_ready(&state, bridge_a, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("A never became ready; stderr: {}", stderr_text(&log_a)));
+    let pid_b = wait_ready(&state, bridge_b, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("B never became ready; stderr: {}", stderr_text(&log_b)));
+    assert_ne!(pid_a, pid_b);
+
+    // let both streams run SIMULTANEOUSLY until each has a meaningful volume
+    // (A: ≥ 100 lines ≈ 2 s; B: ≥ 4 lines ≈ 2 s — bounded poll, no fixed sleep)
+    let dir_a = state.join("bridges").join(bridge_a);
+    let dir_b = state.join("bridges").join(bridge_b);
+    let wal_a = dir_a.join("wal");
+    let wal_b = dir_b.join("wal");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            wal_complete_lines(&wal_a) >= 100 && wal_complete_lines(&wal_b) >= 4
+        }),
+        "the concurrent streams never reached volume; A stderr: {} B stderr: {}",
+        stderr_text(&log_a),
+        stderr_text(&log_b)
+    );
+    // both supervisors still alive mid-flight (a crash would restart into a 2nd run)
+    assert!(
+        sup_a.try_wait().is_none(),
+        "A exited early; stderr: {}",
+        stderr_text(&log_a)
+    );
+    assert!(
+        sup_b.try_wait().is_none(),
+        "B exited early; stderr: {}",
+        stderr_text(&log_b)
+    );
+
+    // WAL dirs separate; runs() listings disjoint; exactly one run each
+    let runs_a = lem_bridge::wal::runs(&state, bridge_a);
+    let runs_b = lem_bridge::wal::runs(&state, bridge_b);
+    assert_eq!(runs_a.len(), 1, "A must have exactly one run: {runs_a:?}");
+    assert_eq!(runs_b.len(), 1, "B must have exactly one run: {runs_b:?}");
+    assert!(
+        runs_a.iter().all(|r| !runs_b.contains(r)),
+        "run ids must not collide: {runs_a:?} vs {runs_b:?}"
+    );
+    // each wal dir holds only its own run's file(s) — no cross writes
+    assert_eq!(
+        std::fs::read_dir(&wal_a).unwrap().count(),
+        runs_a.len(),
+        "A's wal dir holds foreign files"
+    );
+    assert_eq!(
+        std::fs::read_dir(&wal_b).unwrap().count(),
+        runs_b.len(),
+        "B's wal dir holds foreign files"
+    );
+
+    // no record crosses over: every record carries its own bridge's identity
+    let recs_a = lem_bridge::wal::WalReader::open(&state, bridge_a, &runs_a[0])
+        .unwrap()
+        .records()
+        .unwrap();
+    assert!(recs_a.len() >= 100);
+    assert!(recs_a
+        .iter()
+        .all(|r| r.engine_id == bridge_a && r.run_id == runs_a[0]));
+    assert!(recs_a.iter().all(|r| {
+        r.kind == RecordKind::Gap || r.raw.starts_with("conc-a-")
+    }));
+    let recs_b = lem_bridge::wal::WalReader::open(&state, bridge_b, &runs_b[0])
+        .unwrap()
+        .records()
+        .unwrap();
+    assert!(recs_b
+        .iter()
+        .all(|r| r.engine_id == bridge_b && r.run_id == runs_b[0]));
+    // B's slow cadence (0.5 s) against the 0.25 s heartbeat MUST surface gap markers
+    assert!(
+        recs_b.iter().any(|r| r.kind == RecordKind::Gap),
+        "B's silence must surface as gap markers"
+    );
+    assert!(recs_b.iter().all(|r| {
+        r.kind == RecordKind::Gap || r.raw.starts_with("conc-b-")
+    }));
+
+    // status documents independent: each carries its OWN pid + run id
+    let st_a = read_status(&state, bridge_a).expect("A status");
+    let st_b = read_status(&state, bridge_b).expect("B status");
+    assert_eq!(st_a["pid"], serde_json::json!(pid_a));
+    assert_eq!(st_b["pid"], serde_json::json!(pid_b));
+    assert_eq!(st_a["run_id"], serde_json::json!(runs_a[0]));
+    assert_eq!(st_b["run_id"], serde_json::json!(runs_b[0]));
+
+    // clean stop of both: drain → exit 0, pid records cleared, engines gone
+    let stop_a = stop_supervisor(&state, bridge_a);
+    assert_eq!(
+        stop_a.status.code(),
+        Some(0),
+        "stop A failed: {}",
+        String::from_utf8_lossy(&stop_a.stderr)
+    );
+    let stop_b = stop_supervisor(&state, bridge_b);
+    assert_eq!(
+        stop_b.status.code(),
+        Some(0),
+        "stop B failed: {}",
+        String::from_utf8_lossy(&stop_b.stderr)
+    );
+    let ea = sup_a
+        .wait(Duration::from_secs(10))
+        .expect("A did not exit after stop");
+    assert_eq!(ea.code(), Some(0), "A stderr: {}", stderr_text(&log_a));
+    let eb = sup_b
+        .wait(Duration::from_secs(10))
+        .expect("B did not exit after stop");
+    assert_eq!(eb.code(), Some(0), "B stderr: {}", stderr_text(&log_b));
+
+    // no orphans: both engines reaped by their sessions, pid records cleared
+    assert!(
+        wait_until(Duration::from_secs(5), || proc_gone(pid_a)),
+        "A's engine orphaned"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || proc_gone(pid_b)),
+        "B's engine orphaned"
+    );
+    assert!(!dir_a.join("engine.pid").exists());
+    assert!(!dir_b.join("engine.pid").exists());
+    assert!(!dir_a.join("supervisor.pid").exists());
+    assert!(!dir_b.join("supervisor.pid").exists());
+    // both still replay cleanly after the stop
+    let recs_a2 = lem_bridge::wal::WalReader::open(&state, bridge_a, &runs_a[0])
+        .unwrap()
+        .records()
+        .unwrap();
+    assert!(recs_a2.len() >= recs_a.len());
+    let recs_b2 = lem_bridge::wal::WalReader::open(&state, bridge_b, &runs_b[0])
+        .unwrap()
+        .records()
+        .unwrap();
+    assert!(recs_b2.len() >= recs_b.len());
 }
