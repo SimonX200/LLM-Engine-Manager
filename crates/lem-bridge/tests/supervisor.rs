@@ -10,7 +10,9 @@
 //! S5 adopt happy · S6 adopt mismatch (exit 3, proc stays alive) · S7 invalid persisted
 //! bundle refused at the boot gate · S8 clean-instant exit storm parks · S9 WAL-open
 //! failure is fatal and orphans no engine · S10 SIGKILL releases the lock + stale
-//! engine.pid removal · crash-classification boundary pins (T4 hardening wave).
+//! engine.pid removal · crash-classification boundary pins (T4 hardening wave) ·
+//! T4 review wave: daemon-inherited-pipe drain bound (CRITICAL-1), prepare-fatal
+//! terminal status (W3), symlinked state-site refusal (W5).
 
 use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::{ApplyPolicy, BridgeState, Bundle, LaunchTemplate, ModelRef, Policy, RestartBackoff};
@@ -1303,4 +1305,140 @@ fn s8_clean_but_instant_exits_also_park_the_restart_loop() {
     let st = read_status(&state, bridge).expect("status.json after park");
     assert_eq!(st["state"], serde_json::json!("crash_loop"), "{st}");
     assert_eq!(st["generation"], serde_json::json!(3), "parked at the limit: {st}");
+}
+
+// ---------------------------------------------------------------- T4 review wave
+
+/// Find every live pid whose /proc cmdline carries `marker` (the daemonized pipe-holder
+/// outlives the engine that forked it; the drill TERMs them explicitly so no stray
+/// holder survives the test).
+fn pids_with_cmdline_marker(marker: &str) -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.filter_map(|e| e.ok()) {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if raw
+                .split(|b| *b == 0)
+                .any(|a| String::from_utf8_lossy(a).contains(marker))
+            {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// T4 review CRITICAL-1: a child that daemonized/forked a worker inheriting the stdout/stderr
+/// pipe write-ends keeps them open past its own exit — the reader threads never see EOF, so
+/// `Disconnected` never arrives and an unbounded post-reap drain would spin forever (the
+/// supervisor's stop check would never run again; TERM would be useless). The drain is bounded
+/// by `DRAIN_GRACE` (2 s) and polls the stop flag, so BOTH bounds are drilled here:
+/// - one-shot (`--once`, no stop flag): the session must END by the grace bound alone;
+/// - supervised: after the engine daemonizes, `stop` (TERM) must still be answered promptly.
+/// The holder sleeps 8 s (the drill convention's self-cap) — beyond the 5 s deadlines, so an
+/// unbounded drain CANNOT pass: pre-fix the session only ends when the holder's pipe write-end
+/// finally closes, i.e. after the drill already gave up.
+#[test]
+fn a_daemon_inheriting_the_pipe_cannot_hang_the_drain() {
+    let tmp = TempDir::new("daemon-drain");
+    let state = tmp.path().join("state");
+    let bridge = "sup-daemon-drain";
+    // The backgrounded holder inherits BOTH pipe write-ends (explicit `>&1` plus the
+    // inherited stderr); the main engine exits immediately after one line. `exec -a` makes
+    // the holder BE the marked `sleep` itself (argv[0] = the unique marker), so the hygiene
+    // TERM at the end kills the holder directly — no orphaned child, and the marker scan can
+    // never hit a stranger's plain `sleep 8`.
+    let marker = format!("lem-drain-holder-{}", std::process::id());
+    let script = format!("sh -c 'exec -a {marker} sleep 8' >&1 & echo hi; exit 0");
+    let b = drill_bundle(bridge, sh_args(&script), 0.25, (0.1, 1.0, 2.0, 3), 2.0, None);
+    persist(&state, &b);
+
+    // ---- phase 1: one-shot door — the grace bound alone must end the session ----
+    let t0 = Instant::now();
+    let out = std::process::Command::new(BIN)
+        .args([
+            "run",
+            "--state",
+            &state.display().to_string(),
+            "--bridge",
+            bridge,
+            "--once",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "one-shot session hung past the drain grace ({:?}) — CRITICAL-1 regression",
+        elapsed
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "one-shot with a cleanly-exiting engine must exit 0; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(line["exit_code"], serde_json::json!(0), "{line}");
+    assert_eq!(line["crash_class"], serde_json::json!("ok"), "{line}");
+    // the one line the engine printed before daemonizing must still be in the WAL
+    let raws = wal_raws(&state, bridge);
+    assert!(raws.contains(&"hi".to_string()), "the pre-daemon line must persist: {raws:?}");
+
+    // ---- phase 2: supervised door — TERM must still be answered ----
+    let log = tmp.path().join("daemon-drain-sup.stderr");
+    let mut sup = ChildGuard::new(spawn_supervisor(&state, bridge, &log));
+    // wait until the engine spawned (ready status carries the pid); the engine daemonizes
+    // and exits within ~ms, so the session is in (or past) the bounded drain by then.
+    let engine_pid = wait_ready(&state, bridge, Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("supervisor never became ready; stderr: {}", stderr_text(&log)));
+    assert!(engine_pid > 0, "the ready status must carry the spawned engine pid");
+    // let the session reach the post-reap drain (bounded, spinning on the held pipe).
+    // 300 ms is far inside the 2 s drain grace, so the stop flag is ALWAYS observed by the
+    // drain before the grace bound could end the session on its own.
+    std::thread::sleep(Duration::from_millis(300));
+    let stop_out = stop_supervisor(&state, bridge);
+    assert_eq!(
+        stop_out.status.code(),
+        Some(0),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let t1 = Instant::now();
+    let exit = sup
+        .wait(Duration::from_secs(5))
+        .expect("supervisor hung after TERM — the drain never re-checked the stop flag (CRITICAL-1)");
+    let elapsed = t1.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "supervisor took {:?} to answer TERM",
+        elapsed
+    );
+    assert_eq!(
+        exit.code(),
+        Some(0),
+        "a TERM-answered stop is clean, not a crash; stderr: {}",
+        stderr_text(&log)
+    );
+    let st = read_status(&state, bridge).expect("status.json after the stop");
+    assert_eq!(st["state"], serde_json::json!("stopped"), "{st}");
+
+    // ---- hygiene: end the daemonized holders explicitly (they sleep 8 s) ----
+    for pid in pids_with_cmdline_marker(&marker) {
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+        }
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || !proc_cmdline_contains(&marker)),
+        "the daemonized holder outlived the drill"
+    );
 }

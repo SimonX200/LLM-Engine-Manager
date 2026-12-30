@@ -18,6 +18,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// §4.2 post-reap drain grace (T4 review CRITICAL-1). After the engine child is reaped, the
+/// session drains whatever the reader threads still hold from the pipes. `Disconnected` alone
+/// is NOT a guarantee that this drain ends: the readers disconnect only when EVERY write-end of
+/// the stdout/stderr pipes is closed, and a child that daemonized/forked a worker inheriting
+/// those fds keeps a write-end open past its own exit — the readers then never see EOF and an
+/// unbounded drain would spin forever (the supervisor's stop check would never run again, and
+/// TERM would be useless). The drain is therefore BOUNDED: it ends at `DRAIN_GRACE` after the
+/// reap, or as soon as the stop flag is observed — whichever comes first. `Disconnected` stays
+/// the fast path, so a well-behaved engine adds no latency.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// §6 line cap: BYTE-based and UTF-8-safe. A line longer than `max_line_bytes` is cut at the
 /// largest char boundary ≤ the cap (never mid-character), and the marker reports the number of
 /// bytes removed. Returns `(truncated, raw)`.
@@ -444,13 +455,26 @@ pub(crate) fn run_session(req: SessionRequest<'_>) -> R<SessionOutcome> {
                 // Child gone: drain EVERYTHING the reader threads still hold, then stop.
                 // T4b repair — the spliced `rx.recv().is_err()` probe CONSUMED (and dropped)
                 // one final line when it raced the readers: a log line may never be lost at
-                // session end. The readers disconnect once the child's pipe write-ends close
-                // (guaranteed post-exit), so Disconnected always terminates this drain.
+                // session end. `Disconnected` is the fast path — but NOT a guarantee: a child
+                // that daemonized/forked a worker inheriting the pipe write-ends keeps them
+                // open past its own exit, so the readers never EOF (T4 CRITICAL-1). The drain
+                // is therefore bounded: `DRAIN_GRACE` after the reap, or the stop flag, ends
+                // it (see `DRAIN_GRACE`).
+                let reaped_at = Instant::now();
                 loop {
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(buf) => handle_physical!(buf),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if reaped_at.elapsed() > DRAIN_GRACE {
+                                break;
+                            }
+                            if let Some(flag) = stop {
+                                if flag.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 // The drain loop's final `last_emit` update is intentionally never read: the
