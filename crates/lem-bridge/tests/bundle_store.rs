@@ -8,7 +8,6 @@ use lem_bridge::bundle_store::{
 };
 use lem_bridge::test_fixtures::{valid_bundle, TempDir};
 use lem_bridge::validate::{validate_bundle, PolicyLimits};
-use lem_bridge::{run_bridge, BridgePaths};
 use lem_proto::Bundle;
 use std::path::PathBuf;
 
@@ -254,13 +253,10 @@ fn apply_bundle_refuses_what_persist_bundle_accepts() {
     );
 }
 
-/// T4 hardening (component-guard scope pin): the round-2 MAJOR-3 guard covers `bridges`
-/// and `bridges/<name>` ONLY. The per-bridge `wal/` dir is created LATER by persist_bundle
-/// (`create_dir_all`) and is NOT component-checked: a `wal` symlink planted before persist
-/// is FOLLOWED, and a session's WAL writes land in the symlink target — OUTSIDE the state
-/// root. This test PINS THAT ACTUAL BEHAVIOR (a passing pin, not an aspiration); the gap
-/// is flagged for review in the T4 hardening report (the 0700 dir modes mitigate, they do
-/// not eliminate it — same threat class the bridges/<name> guard closes).
+
+/// T4 review closed this gap: the component guard now ALSO covers bridges/<name>/wal, so a
+/// planted wal symlink is refused and the victim dir stays untouched (c56d0b3; earlier
+/// revision of this test pinned the gap — see git log).
 #[test]
 fn wal_component_symlink_guard_refuses_planted_wal_symlink() {
     // T4 tester pinned the GAP; T4 review closed it: the component guard now covers

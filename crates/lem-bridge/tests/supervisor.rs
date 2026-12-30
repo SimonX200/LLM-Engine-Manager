@@ -593,7 +593,7 @@ fn s4_waiting_for_secret_is_a_stable_wait_then_recovers_when_planted() {
     );
     assert!(wal_dir_is_empty(&state, bridge), "no session WAL while waiting");
 
-    std::thread::sleep(Duration::from_millis(900)); // ≈3+ retry cycles at min(heartbeat,2s)=0.25s
+    std::thread::sleep(Duration::from_millis(1600)); // ≈3+ retry cycles at min(heartbeat,2s)=0.25s
     let st2 = read_status(&state, bridge).unwrap();
     assert_eq!(
         st2["state"],
@@ -620,6 +620,13 @@ fn s4_waiting_for_secret_is_a_stable_wait_then_recovers_when_planted() {
     );
     let st3 = read_status(&state, bridge).unwrap();
     assert_eq!(st3["state"], serde_json::json!("ready"), "{st3}");
+    // T4 test review: status frame VALUE pin — the identity hash must be the bundle's own
+    // content_sha256, not merely a present key (drift/identity contract consumed by servers).
+    assert_eq!(
+        st3["bundle_sha256"],
+        serde_json::json!(b.content_sha256()),
+        "status must carry the exact bundle content hash: {st3}"
+    );
     assert_eq!(st3["generation"], serde_json::json!(1), "first session only: {st3}");
 
     // clean stop
